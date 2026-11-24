@@ -1,4 +1,5 @@
 import type { Candidate, EventInfo, Intent } from './types.ts';
+import { matchEventTitle, matchesEventEdition } from './event-search.ts';
 import { cleanText, fetchLuma, fingerprint, lumaUrl, personName } from './luma.ts';
 import { modelJson } from './models.ts';
 
@@ -15,21 +16,32 @@ async function exa(query: string, numResults: number, domains?:string[]): Promis
   const data = await res.json() as {results?:Hit[]};
   return (data.results ?? []).filter(r => publicUrl(r.url)).slice(0,numResults);
 }
-const words = (s: string):string[] => cleanText(s).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 export async function resolveEvents(intent: Intent): Promise<EventInfo[]> {
   if (intent.eventUrl) return [(await fetchLuma(intent.eventUrl)).event];
   if (!intent.eventName || !process.env.EXA_API_KEY) return [];
-  const found = await exa([intent.eventName,intent.city,intent.date].filter(Boolean).join(' '),8,['luma.com','lu.ma']);
-  const urls = [...new Set(found.map(r => lumaUrl(r.url)).filter(Boolean))].slice(0,5);
-  const pages = await Promise.allSettled(urls.map(fetchLuma));
-  const relevant = new Map<string,EventInfo>(), nameWords = words(intent.eventName);
-  for (const page of pages) if (page.status === 'fulfilled') {
-    const e = page.value.event;
-    if (!nameWords.length || !nameWords.every(w => words(e.name).includes(w))) continue;
-    if (intent.city && e.city && !e.city.toLowerCase().includes(intent.city.toLowerCase())) continue;
-    relevant.set(e.id,e);
+  const search = (name: string, limit: number) => exa([name, intent.city, intent.date].filter(Boolean).join(' '), limit, ['luma.com','lu.ma']);
+  const visited = new Set<string>(), relevant = new Map<string, EventInfo>();
+  async function verify(hits: Hit[]) {
+    const urls = [...new Set(hits.map(hit => lumaUrl(hit.url)).filter(Boolean))].filter(url => !visited.has(url)).slice(0, 5);
+    for (const url of urls) visited.add(url);
+    const pages = await Promise.allSettled(urls.map(fetchLuma));
+    for (const page of pages) if (page.status === 'fulfilled') {
+      const event = page.value.event;
+      if (matchEventTitle(intent.eventName, event.name) && matchesEventEdition(event, intent)) relevant.set(event.id, event);
+    }
   }
-  return [...relevant.values()].slice(0,3);
+  await verify(await search(intent.eventName, 8));
+  if (!relevant.size) {
+    const title = intent.eventName.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+    if (title.length >= 3) {
+      // Give the provider a few shorter queries when the misspelling yields no verified event.
+      const variants = new Set([title.length - 1, 0, Math.floor(title.length / 2)]
+        .map(omit => title.filter((_, index) => index !== omit).join(' ')));
+      const results = await Promise.allSettled([...variants].map(name => search(name, 4)));
+      await verify(results.flatMap(result => result.status === 'fulfilled' ? result.value : []));
+    }
+  }
+  return [...relevant.values()];
 }
 type XPost = {id:string;author_id:string;text:string;created_at:string;referenced_tweets?:{type:string}[]; entities?:{urls?:{expanded_url:string}[]}};
 type XUser = {id:string;name:string;username:string;description?:string};

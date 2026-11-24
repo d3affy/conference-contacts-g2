@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { directory } from './db.ts';
 import { resolveEvents, collectEvent, enrichProfiles } from './discovery.ts';
+import { matchEventTitle, matchesEventEdition } from './event-search.ts';
 import { parseIntent } from './models.ts';
 import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
 import { lumaUrl } from './luma.ts';
@@ -33,20 +34,29 @@ export async function runOne(db:Pool, services=research) {
     if (!event) {
       if (!intent) throw Error('Event not found. Choose a conference first.');
       await stage('Finding the event');
-      if (intent.eventUrl && !lumaUrl(intent.eventUrl)) throw Error('Enter a public Luma event link.');
-      const cached=await db.query(`SELECT info, collected_at > now()-interval '6 hours' AS fresh FROM events WHERE ($1 <> '' AND info->>'url'=$1) OR
-        ($1='' AND length($2)>=3 AND position(lower($2) IN lower(info->>'name'))>0 AND ($3='' OR lower(info->>'city')=lower($3))) ORDER BY info->>'start' DESC LIMIT 3`,[lumaUrl(intent.eventUrl),intent.eventName,intent.city]);
-      // A title can recur across editions. Always supplement cached titles when web discovery is available.
-      let options:EventInfo[]=cached.rows.filter(r=>r.fresh).map(r=>r.info);
-      if (!intent.eventUrl && !process.env.EXA_API_KEY && !options.length) {
-        for (const row of cached.rows) options.push(...await services.resolveEvents({...intent,eventUrl:row.info.url}));
+      const requested=intent, url=lumaUrl(requested.eventUrl);
+      if (requested.eventUrl && !url) throw Error('Enter a public Luma event link.');
+      let options:EventInfo[]=[];
+      if (url) {
+        const cached=await db.query<{info: EventInfo}>(`SELECT info FROM events WHERE info->>'url'=$1
+          AND collected_at > now()-interval '6 hours' ORDER BY collected_at DESC LIMIT 1`,[url]);
+        options=cached.rows.map(row=>row.info);
+      } else if (requested.eventName.trim().length>=3) {
+        const cached=await db.query<{info: EventInfo}>('SELECT info FROM events');
+        options=cached.rows.map(row=>row.info)
+          .filter(info=>matchEventTitle(requested.eventName,info.name) && matchesEventEdition(info,requested))
+          .sort((a,b)=>b.start.localeCompare(a.start) || a.id.localeCompare(b.id));
       }
-      if (!options.length || (!intent.eventUrl && process.env.EXA_API_KEY)) {
+      // A title can recur across editions. Include public web results when the provider is available.
+      if (!options.length || (!url && process.env.EXA_API_KEY)) {
         try { options.push(...await services.resolveEvents(intent)); } catch(error) { if (!options.length) throw error; }
       }
-      options=[...new Map(options.map(e=>[e.id,e])).values()];
-      if (intent.date && /^\d{4}-\d{2}-\d{2}$/.test(intent.date))
-        options=options.filter(e=>e.start && new Intl.DateTimeFormat('sv-SE',{timeZone:e.timezone||'UTC'}).format(new Date(e.start))===intent.date);
+      const edition={city:url?'':requested.city,date:requested.date};
+      options=[...new Map(options.map(e=>[e.id,e])).values()].filter(e=>matchesEventEdition(e,edition));
+      if (!url) {
+        const exact=options.filter(e=>matchEventTitle(requested.eventName,e.name)==='exact');
+        if (exact.length) options=exact;
+      }
       const current=options.filter(e=>!e.end && !e.start || Date.parse(e.end||e.start)>=Date.now());
       if (intent.upcoming && current.length) options=current;
       if (!options.length) throw Error('Event not found. Paste a public Luma link and your goal.');

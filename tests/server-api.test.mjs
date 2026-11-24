@@ -148,6 +148,41 @@ test('past edition needs confirmation, then only its owner can save and read a p
   const rows=(await api.inject({method:'GET',url:path+'/attendees',headers:auth(a)})).json();
   assert.equal(rows[0].contact.note,'My private follow-up');
 });
+
+test('a typed event typo finds an imported event and keeps multiple plausible editions selectable', describeSkip, async () => {
+  const token = await session();
+  const { parseIntent } = await vite.ssrLoadModule('/server/models.ts');
+  const demoDay = { ...event('super-demo-2026'), name: '2026 Super Demo Day' };
+  const deps = {
+    ...services([person('seed-investor')]), parseIntent, resolveEvents: async () => [],
+    rankPeople: async (people, intent) => {
+      assert.ok(intent.roles.includes('investor'));
+      assert.ok(intent.stages.includes('seed'));
+      return services([]).rankPeople(people);
+    },
+  };
+  await directory(db, demoDay, deps);
+  const search = async name => {
+    const created = await api.inject({ method: 'POST', url: '/api/searches', headers: auth(token),
+      payload: { text: 'Find seed investors at ' + name } });
+    assert.equal(created.statusCode, 202);
+    await runOne(db, deps);
+    return (await api.inject({ method: 'GET', url: '/api/searches/' + created.json().id, headers: auth(token) })).json();
+  };
+  const match = await search('Super Demo Daz');
+  assert.equal(match.status, 'done');
+  assert.equal(match.eventId, demoDay.id);
+  assert.equal((await search('Super Demo Dy')).eventId, demoDay.id);
+
+  const alternate = { ...event('super-demo-2027'), name: '2027 Super Demo Day', start: '2099-02-01T10:00:00Z' };
+  await directory(db, alternate, deps);
+  const ambiguous = await search('Super Dmeo Day');
+  assert.equal(ambiguous.status, 'choice');
+  assert.deepEqual(ambiguous.choices.map(choice => choice.id).sort(), [demoDay.id, alternate.id]);
+  const exactEdition = await search('2026 Super Demo Day');
+  assert.equal(exactEdition.eventId, demoDay.id);
+  assert.equal((await search('2028 Super Demo Day')).status, 'failed');
+});
 test('shared professional identity reuses its public profile but never a different event slot',describeSkip,async()=>{
   const first={...person('stable'),socials:{linkedin:'same-public-slug'},place:'11:00',bio:'Partner at Example Capital'};
   const other={...first,id:'new-provider-id',bio:'',place:'15:30'};

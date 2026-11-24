@@ -44,6 +44,28 @@ function html(data = pageData()) {
 }
 function response(body, status = 200, headers = {}) { return new Response(body, { status, headers }); }
 
+test('finds the verified Luma title after a spelling error and rejects unrelated titles', async t => {
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = String(input);
+    if (url === 'https://api.exa.ai/search') {
+      const { query } = JSON.parse(init.body);
+      const results = query.includes('Daz') ? [] : [
+        { url: 'https://luma.com/unrelated' }, { url: eventUrl },
+      ];
+      return response(JSON.stringify({ results }));
+    }
+    const data = pageData();
+    data.event.name = url === eventUrl ? '2026 Super Demo Day' : 'Super Design Summit';
+    data.event.api_id = url === eventUrl ? event.id : 'evt_unrelated';
+    return response(html(data));
+  });
+  process.env.EXA_API_KEY = 'test-exa';
+  try {
+    const matches = await discovery.resolveEvents({ eventName: 'Super Demo Daz', eventUrl: '', city: 'Berlin', date: '' });
+    assert.deepEqual(matches.map(match => match.name), ['2026 Super Demo Day']);
+  } finally { delete process.env.EXA_API_KEY; }
+});
+
 test('parses anonymous Luma agenda plus host and featured fields, without fake hidden count', () => {
   const result = luma.parseLumaPage(html(), eventUrl);
   assert.deepEqual(result.people.map(p => p.name), ['Ada Lovelace', 'Grace Hopper', 'Alan Turing', 'Ada Lovelace', 'Grace Hopper']);
