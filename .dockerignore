@@ -1,0 +1,10 @@
+node_modules
+npm-debug.log*
+dist
+.git
+.env
+*.g2
+coverage
+artifacts
+.env.*
+!.env.example

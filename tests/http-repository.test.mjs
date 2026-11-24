@@ -1,0 +1,29 @@
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+import { createServer } from 'vite';
+const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true, hmr: false, watch: null } });
+after(()=>vite.close());
+const { HttpConferenceRepository } = await vite.ssrLoadModule('/src/http-repository.ts');
+
+test('http repository installs once and sends bearer per origin', async () => {
+  const calls=[];
+  const storage = new Map();
+  const fetcher = async (url, init={}) => { calls.push([url,init]); if (url.endsWith('/sessions')) return new Response(JSON.stringify({token:'t'}),{status:200}); return new Response(JSON.stringify([])); };
+  const repo = new HttpConferenceRepository('http://x/api', fetcher, {getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)});
+  await repo.listConferences(); await repo.listConferences();
+  assert.equal(calls.filter(c=>c[0].endsWith('/sessions')).length,1);
+  assert.equal(calls[1][1].headers.get('Authorization'),'Bearer t');
+});
+test('default fetch keeps the browser receiver and renews an expired installation once',async()=>{
+  const native=globalThis.fetch, store=new Map([['even-session-token/https://local/api','expired']]);
+  let installs=0;
+  globalThis.fetch=async function(url,opts) {
+    assert.equal(this,globalThis);
+    if (url.endsWith('/sessions')) { installs++;return Response.json({token:'fresh'}); }
+    return opts.headers.get('Authorization')==='Bearer fresh'?Response.json([]):new Response('',{status:401});
+  };
+  try {
+    const repo=new HttpConferenceRepository('https://local/api',undefined,{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)});
+    assert.deepEqual(await repo.listConferences(),[]);assert.equal(installs,1);
+  } finally {globalThis.fetch=native;}
+});

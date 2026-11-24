@@ -1,0 +1,43 @@
+export interface Facets {
+  roles: string[];
+  topics: string[];
+  stages: string[];
+  geographies: string[];
+}
+export interface Intent extends Facets {
+  eventName: string;
+  eventUrl: string;
+  city: string;
+  date: string;
+  goal: string;
+  upcoming: boolean;
+  requiredRoles: string[];
+}
+export interface EventInfo {
+  id: string;
+  name: string;
+  detail: string;
+  url: string;
+  start: string;
+  end: string;
+  city: string;
+  timezone: string;
+}
+export interface Evidence { url: string; label: string; quote: string; retrievedAt?:string }
+export interface Candidate {
+  id: string;
+  name: string;
+  role: string;
+  company: string;
+  bio: string;
+  socials: { telegram?: string; x?: string; linkedin?: string };
+  place: string;
+  locationSource: string;
+  sources: Evidence[];
+  profileSources?: Evidence[];
+  attendance: 'host' | 'featured' | 'speaker' | 'announced';
+  facets?: Facets;
+}
+export interface MatchCriterion { dimension: keyof Facets; term: string }
+export interface GoalMatch { supported: MatchCriterion[]; unconfirmed: MatchCriterion[] }
+export interface Ranked { id: string; reason: string; opener: string; match?: GoalMatch }
