@@ -13,7 +13,7 @@ const event = (id = `event-${randomUUID()}`) => ({ id, name: 'G2', detail: 'Conf
 const person = (id, name = id) => ({ id, name, role: 'Founder', company: 'Acme', bio: 'Builds useful products', socials: {}, place: 'Berlin', locationSource: 'public profile', attendance: 'speaker', sources: [{ url: 'https://example.test/profile', label: 'Public profile', quote: 'Builds useful products' }] });
 const services = (entries) => ({
   collectEvent: async () => entries,
-  enrichProfiles: async xs => xs,
+  enrichProfiles: async () => ({ verified: [], deferred: [] }),
   normalizeFacets: c => ({ roles: [c.role], topics: [], stages: [], geographies: [c.place] }),
   parseIntent: async () => ({ eventName: 'G2', eventUrl: '', city: 'Berlin', date: '', goal: 'meet founders', upcoming: true, requiredRoles: [], roles: ['Founder'], topics: [], stages: [], geographies: [] }),
   resolveEvents: async () => [event()],
@@ -83,7 +83,7 @@ test('choice selection is exact and survives repeated confirmation', describeSki
 
 test('directory imports one public event once under concurrent jobs', describeSkip, async () => {
   let collects = 0, enriches = 0; const e = event('shared'); const entries = [person('p1')];
-  const research = { collectEvent: async () => { collects++; await new Promise(r => setTimeout(r, 10)); return entries; }, enrichProfiles: async x => { enriches++; return x; }, normalizeFacets: c => ({ roles: [c.role], topics: [], stages: [], geographies: [] }) };
+  const research = { collectEvent: async () => { collects++; await new Promise(r => setTimeout(r, 10)); return entries; }, enrichProfiles: async () => { enriches++; return { verified: [], deferred: [] }; }, normalizeFacets: c => ({ roles: [c.role], topics: [], stages: [], geographies: [] }) };
   const [a, b] = await Promise.all([directory(db, e, research), directory(db, e, research)]);
   assert.deepEqual(a.map(x => x.id), ['p1']); assert.deepEqual(b.map(x => x.id), ['p1']); assert.equal(collects, 1); assert.equal(enriches, 1);
 });
@@ -127,7 +127,7 @@ test('runOne reclaims an expired working lease', describeSkip, async () => {
   const owner = (await db.query('SELECT id FROM installations ORDER BY created_at DESC LIMIT 1')).rows[0].id; const id = randomUUID();
   await db.query("UPDATE searches SET status='done' WHERE status IN ('queued','working')");
   await db.query("INSERT INTO searches(id,owner,query,profile,status,stage,lease,lease_until,attempts) VALUES($1,$2,'q','', 'working','Old',$3,now()-interval '1 minute',0)", [id, owner, randomUUID()]);
-  const ok = await runOne(db, { parseIntent: async () => ({ eventName: 'x', eventUrl: '', city: '', date: '', goal: 'x', upcoming: true, requiredRoles: [], roles: [], topics: [], stages: [], geographies: [] }), resolveEvents: async () => [event('lease')], collectEvent: async () => [], enrichProfiles: async x => x, normalizeFacets: () => ({ roles: [], topics: [], stages: [], geographies: [] }), rankPeople: async () => [] });
+  const ok = await runOne(db, { ...services([]), parseIntent: async () => ({ eventName: 'x', eventUrl: '', city: '', date: '', goal: 'x', upcoming: true, requiredRoles: [], roles: [], topics: [], stages: [], geographies: [] }), resolveEvents: async () => [event('lease')] });
   assert.equal(ok, true); assert.equal((await db.query('SELECT status,attempts FROM searches WHERE id=$1', [id])).rows[0].attempts, 1);
 });
 test('past edition needs confirmation, then only its owner can save and read a private note',describeSkip,async()=>{
@@ -187,10 +187,69 @@ test('shared professional identity reuses its public profile but never a differe
   const first={...person('stable'),socials:{linkedin:'same-public-slug'},place:'11:00',bio:'Partner at Example Capital'};
   const other={...first,id:'new-provider-id',bio:'',place:'15:30'};
   let enriched=0;
-  const importAt=async(e,p)=>directory(db,e,{...services([p]),enrichProfiles:async list=>{enriched+=list.length;return list;}});
+  const importAt=async(e,p)=>directory(db,e,{...services([p]),enrichProfiles:async list=>{enriched+=list.length;return { verified: [], deferred: [] };}});
   const [one]=await importAt(event('first-'+randomUUID()),first);
   const [two]=await importAt(event('other-'+randomUUID()),other);
   assert.equal(enriched,1);assert.equal(two.id,one.id);assert.equal(two.place,'15:30');assert.equal(two.bio,first.bio);
+});
+
+test('rechecks a day-old public profile inside a fresh event and keeps its existing identity', describeSkip, async () => {
+  const e = event('daily-profile-refresh');
+  const first = { ...person('luma:daily-profile'), bio: 'Previous bio', socials: { linkedin: 'previous-profile' }, place: '12:30' };
+  const changed = { ...first, bio: 'New bio', socials: { linkedin: 'new-profile' } };
+  let entry = first, calls = 0;
+  const deps = { ...services([]), collectEvent: async () => { calls++; return [entry]; } };
+  const [original] = await directory(db, e, deps);
+  entry = changed;
+  const [cached] = await directory(db, e, deps);
+  assert.equal(cached.bio, first.bio);
+  assert.equal(calls, 1);
+
+  await db.query("UPDATE people SET refreshed_at=now()-interval '25 hours' WHERE id=$1", [original.id]);
+  const [refreshed] = await directory(db, e, deps);
+  assert.equal(calls, 2);
+  assert.equal(refreshed.id, original.id);
+  assert.equal(refreshed.place, first.place);
+  assert.equal(refreshed.bio, changed.bio);
+  assert.deepEqual(refreshed.socials, changed.socials);
+  const { rows: [stored] } = await db.query("SELECT profile, refreshed_at > now()-interval '1 minute' AS checked FROM people WHERE id=$1", [original.id]);
+  assert.equal(stored.profile.bio, changed.bio);
+  assert.equal(stored.checked, true);
+});
+
+test('an unavailable profile source keeps verified data and leaves the previous check time in place', describeSkip, async () => {
+  const e = event('failed-profile-refresh');
+  const lumaEntry = { ...person('luma:external-profile'), attendance: 'host', bio: '', socials: { linkedin: 'external-profile' } };
+  const previous = { url: 'https://linkedin.com/in/external-profile', label: 'Public professional profile', quote: 'Previously verified bio' };
+  const updated = { ...previous, quote: 'Updated public bio' };
+  let attempts = 0;
+  const deps = {
+    ...services([lumaEntry]),
+    enrichProfiles: async () => {
+      attempts++;
+      if (attempts === 2) return { verified: [], deferred: [] };
+      const source = attempts === 1 ? previous : updated;
+      return { verified: [{ ...lumaEntry, bio: source.quote, profileSources: [source], sources: [...lumaEntry.sources, source] }], deferred: [] };
+    },
+  };
+  const [initial] = await directory(db, e, deps);
+  const { rows: [old] } = await db.query("UPDATE people SET refreshed_at=now()-interval '25 hours' WHERE id=$1 RETURNING refreshed_at", [initial.id]);
+  const [cached] = await directory(db, e, deps);
+  assert.equal(attempts, 2);
+  assert.equal(cached.bio, previous.quote);
+  const { rows: [stored] } = await db.query('SELECT profile, refreshed_at FROM people WHERE id=$1', [initial.id]);
+  assert.equal(stored.profile.bio, previous.quote);
+  assert.equal(stored.refreshed_at.getTime(), old.refreshed_at.getTime());
+  await directory(db, e, deps);
+  assert.equal(attempts, 2);
+
+  await db.query("UPDATE people SET refresh_failed_at=now()-interval '2 hours' WHERE id=$1", [initial.id]);
+  const [retried] = await directory(db, e, deps);
+  assert.equal(attempts, 3);
+  assert.equal(retried.bio, updated.quote);
+  const { rows: [success] } = await db.query('SELECT refresh_failed_at, refreshed_at FROM people WHERE id=$1', [initial.id]);
+  assert.equal(success.refresh_failed_at, null);
+  assert.ok(success.refreshed_at > old.refreshed_at);
 });
 
 test('an empty match can browse the same event without replacing the goal results or exposing another installation', describeSkip, async () => {

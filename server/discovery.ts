@@ -1,4 +1,4 @@
-import type { Candidate, EventInfo, Intent } from './types.ts';
+import type { Candidate, EventInfo, Intent, ProfileChecks } from './types.ts';
 import { matchEventTitle, matchesEventEdition } from './event-search.ts';
 import { cleanText, fetchLuma, fingerprint, lumaUrl, personName } from './luma.ts';
 import { modelJson } from './models.ts';
@@ -130,12 +130,13 @@ export async function collectEvent(event:EventInfo):Promise<Candidate[]> {
   const extras=await Promise.allSettled([fromWeb(event),fromX(event),otherAgendaNames(event,agenda,people)]);
   return [...people,...extras.flatMap(r=>r.status==='fulfilled'?r.value:[])];
 }
-export async function enrichProfiles(candidates:Candidate[]):Promise<Candidate[]> {
-  if (!process.env.EXA_API_KEY) return candidates;
+export async function enrichProfiles(candidates:Candidate[]):Promise<ProfileChecks> {
+  if (!process.env.EXA_API_KEY) return {verified:[],deferred:[]};
   const output = new Map<string,Candidate>();
-  // Bound external searches per event. Keep every unqueried candidate available to ranking.
-  const needed=candidates.filter(p=>!p.bio && (p.company || p.socials.linkedin)).slice(0,8);
-  for (const person of needed) {
+  const needed=candidates.filter(p=>!p.bio && (p.company || p.socials.linkedin));
+  // Bound requests per event and let the next search pick up the remaining profiles.
+  const limit=8;
+  for (const person of needed.slice(0,limit)) {
     try {
       const hits=await exa([person.name,person.company,person.socials.linkedin].filter(Boolean).join(' '),3);
       for (const hit of hits) {
@@ -147,5 +148,5 @@ export async function enrichProfiles(candidates:Candidate[]):Promise<Candidate[]
       }
     } catch { /* independent optional provider */ }
   }
-  return candidates.map(p=>output.get(p.id)??p);
+  return {verified:[...output.values()],deferred:needed.slice(limit).map(person=>person.id)};
 }

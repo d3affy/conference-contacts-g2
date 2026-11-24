@@ -12,7 +12,7 @@ With local PostgreSQL, create a development database, put its connection URL in 
 
 A public Luma event URL works without paid provider keys. OpenAI powers voice transcription, intent parsing, additional program extraction and evidence-based reranking. Exa resolves new event names and searches public announcements and profiles. X is optional. Set `X_FULL_ARCHIVE=true` only with archive access. Historical events outside the recent-search window otherwise use the other sources. Without OpenAI, typed requests use local facet extraction and deterministic ranking. Name searches without Exa can reuse previously imported events by title.
 
-Event imports are shared for six hours and professional profiles for 30 days. Event search uses only public organizer listings and attributed public announcements. The HUD shows a published session time when available. Results are capped at ten. Goals, saved cards and notes belong to the installation that created them.
+Event imports are shared for six hours. The next search rechecks known public profiles last verified 24 hours ago or earlier. After an unsuccessful profile check, the previous evidence remains available and a new search can retry after an hour. Event search uses only public organizer listings and attributed public announcements. The HUD shows a published session time when available. Results are capped at ten. Goals, saved cards and notes belong to the installation that created them.
 
 ## Local demo
 

@@ -38,6 +38,7 @@ export interface Candidate {
   attendance: 'host' | 'featured' | 'speaker' | 'announced';
   facets?: Facets;
 }
+export interface ProfileChecks { verified: Candidate[]; deferred: string[] }
 export interface MatchCriterion { dimension: keyof Facets; term: string }
 export interface GoalMatch { supported: MatchCriterion[]; unconfirmed: MatchCriterion[] }
 export interface Ranked { id: string; reason: string; opener: string; match?: GoalMatch }

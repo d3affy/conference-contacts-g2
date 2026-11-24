@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS people (
   id text PRIMARY KEY, profile jsonb NOT NULL, refreshed_at timestamptz
 );
+ALTER TABLE people ADD COLUMN IF NOT EXISTS refresh_failed_at timestamptz;
 CREATE TABLE IF NOT EXISTS person_keys (
   key text PRIMARY KEY, person_id text NOT NULL REFERENCES people(id)
 );
