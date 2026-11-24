@@ -1,6 +1,7 @@
 import type { Candidate, EventInfo, Intent, ProfileChecks } from './types.ts';
 import { matchEventTitle, matchesEventEdition } from './event-search.ts';
 import { cleanText, fetchLuma, fingerprint, lumaUrl, personName } from './luma.ts';
+import { linkedLumaInvestors } from './luma-programs.ts';
 import { modelJson } from './models.ts';
 
 type Hit = {url:string; title?:string; highlights?:string[]};
@@ -125,10 +126,10 @@ async function otherAgendaNames(event:EventInfo,lines:string[],listed:Candidate[
   return output;
 }
 export async function collectEvent(event:EventInfo):Promise<Candidate[]> {
-  const {event:verified,people,agenda}=await fetchLuma(event.url);
-  if (verified.id!==event.id) throw Error('The event link has changed. Start another search.');
-  const extras=await Promise.allSettled([fromWeb(event),fromX(event),otherAgendaNames(event,agenda,people)]);
-  return [...people,...extras.flatMap(r=>r.status==='fulfilled'?r.value:[])];
+  const page=await fetchLuma(event.url);
+  if (page.event.id!==event.id) throw Error('The event link has changed. Start another search.');
+  const extras=await Promise.allSettled([linkedLumaInvestors(page),fromWeb(event),fromX(event),otherAgendaNames(event,page.agenda,page.people)]);
+  return [...page.people,...extras.flatMap(r=>r.status==='fulfilled'?r.value:[])];
 }
 export async function enrichProfiles(candidates:Candidate[]):Promise<ProfileChecks> {
   if (!process.env.EXA_API_KEY) return {verified:[],deferred:[]};

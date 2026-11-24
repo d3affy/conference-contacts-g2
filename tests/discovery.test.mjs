@@ -117,6 +117,50 @@ test('Luma roster descriptions complete existing profiles and support investor m
   assert.ok(matches.every(match => match.reason.includes('500 Global')));
 });
 
+test('links a public workshop investor list to the reception named in its program', async t => {
+  const reception = { ...event, name: 'Founder & Investor Reception', start: '2026-11-24T12:00:00Z', end: '2026-11-24T13:00:00Z' };
+  const workshopUrl = 'https://luma.com/pitch-workshop';
+  const unrelatedUrl = 'https://luma.com/other-workshop';
+  const oldUrl = 'https://luma.com/last-year';
+  const paragraph = (...content) => ({ type: 'paragraph', content: content.map(item => typeof item === 'string' ? { text: item } : item) });
+  const link = (text, href) => ({ text, marks: [{ type: 'link', attrs: { href } }] });
+  const document = (...content) => ({ type: 'doc', content });
+  const buildPage = (info, description) => ({ ...pageData({ description_mirror: description }),
+    event: { api_id: info.id, name: info.name, start_at: info.start, end_at: info.end,
+      timezone: info.timezone, geo_address_info: { city: info.city } } });
+  const target = buildPage(reception, document(paragraph('Date & Time: November 24, 2026 · 2:00pm – 3:00pm'),
+    paragraph('After ', link('Pitch workshop', workshopUrl), '. Also see ',
+    link('another workshop', unrelatedUrl), ' and ', link('last year', oldUrl), '. https://example.com/elsewhere')));
+  const statedParticipation = 'After the rotations, the founders join our investors at the networking reception.';
+  const workshop = (id, name, participation, start = '2026-11-24T11:00:00Z', end = reception.end) => buildPage(
+    { ...reception, id, name: 'Pitch Workshop', start, end },
+    document(paragraph('Hour 2: Founder–Investor Reception (2:00pm – 3:00pm)', { type: 'hard_break' }, participation),
+      paragraph('Investor list (subject to change):'), { type: 'ordered_list', content: [
+        { type: 'list_item', content: [paragraph(link(name, 'https://www.linkedin.com/in/' + id), ' (Example Ventures) Expertise on AI')] },
+      ] }, paragraph(link('Other event', 'https://luma.com/third-hop'))));
+  const pages = new Map([[eventUrl, target], [workshopUrl, workshop('workshop', 'Jane Doe', statedParticipation)],
+    [unrelatedUrl, workshop('unrelated', 'Other Person', 'The reception is a chance to meet people.')],
+    [oldUrl, workshop('old', 'Past Person', statedParticipation, '2025-11-24T11:00:00Z', '2025-11-24T13:00:00Z')]]);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push(String(url));
+    const headers = new Headers(options.headers);
+    assert.equal(headers.has('authorization') || headers.has('cookie'), false);
+    assert.ok(pages.has(String(url)), 'Only directly linked Luma events should be read');
+    return response(html(pages.get(String(url))));
+  });
+  const people = await discovery.collectEvent(reception);
+  assert.deepEqual(calls.sort(), [...pages.keys()].sort());
+  assert.deepEqual(people.map(person => person.name), ['Ada Lovelace', 'Grace Hopper', 'Jane Doe']);
+  const investor = people[2];
+  assert.equal(investor.attendance, 'announced');
+  assert.equal(investor.role, 'Investor');
+  assert.equal(investor.company, 'Example Ventures');
+  assert.equal(investor.socials.linkedin, 'workshop');
+  assert.ok(investor.sources.some(source => source.url === workshopUrl && source.quote.includes('Jane Doe')));
+  assert.ok(investor.sources.some(source => source.url === workshopUrl && source.quote.includes(statedParticipation)));
+});
+
 test('rejects explicit non-Luma URLs before making a network request', async () => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; throw Error('network should not be called'); };

@@ -12,19 +12,33 @@ export function lumaUrl(raw: string) {
   } catch { return ''; }
 }
 interface Profile { api_id?: string; name?: string; bio_short?: string; linkedin_handle?: string; twitter_handle?: string; telegram_handle?:string; website?:string }
-interface RichNode { type?: string; text?: string; content?: RichNode[] }
-type DescriptionLine = { text: string; heading: boolean };
+interface RichNode {
+  type?: string;
+  text?: string;
+  content?: RichNode[];
+  marks?: { type?: string; attrs?: { href?: string } }[];
+}
+type DescriptionLink = { url: string; text: string };
+type DescriptionLine = { text: string; heading: boolean; listItem: boolean; links: DescriptionLink[] };
 
-function descriptionRows(text: string, heading: boolean): DescriptionLine[] {
-  return text.split(/\r?\n/).map(cleanText).filter(Boolean).map(text => ({text, heading}));
+function descriptionRows(text: string, heading: boolean, listItem: boolean, links: DescriptionLink[]): DescriptionLine[] {
+  return text.split(/\r?\n/).map(cleanText).filter(Boolean).map(text => ({text, heading, listItem, links}));
 }
 
-function descriptionLines(node: RichNode, lines: DescriptionLine[] = []): DescriptionLine[] {
+function descriptionLines(node: RichNode, lines: DescriptionLine[] = [], listItem = false): DescriptionLine[] {
   if (!node || typeof node !== 'object') return lines;
   if (node.type === 'paragraph' || node.type === 'heading') {
-    const text = (n: RichNode): string => n.type === 'hard_break' ? '\n' : n.text || (n.content ?? []).map(text).join('');
-    lines.push(...descriptionRows(text(node), node.type === 'heading'));
-  } else for (const child of node.content ?? []) descriptionLines(child, lines);
+    const links: DescriptionLink[] = [];
+    function text(n: RichNode): string {
+      if (n.type === 'hard_break') return '\n';
+      if (!n.text) return (n.content ?? []).map(text).join('');
+      for (const mark of n.marks ?? []) {
+        if (mark.type === 'link' && mark.attrs?.href) links.push({url:mark.attrs.href,text:cleanText(n.text)});
+      }
+      return n.text;
+    }
+    lines.push(...descriptionRows(text(node), node.type === 'heading', listItem, links));
+  } else for (const child of node.content ?? []) descriptionLines(child, lines, listItem || node.type === 'list_item');
   return lines;
 }
 
@@ -92,10 +106,12 @@ export function parseLumaPage(html: string, url: string) {
     }
   }
   const description = d.description_mirror ? descriptionLines(d.description_mirror) :
-    $('.event-about-card .spark-content').find('p, h1, h2, h3, h4, h5, h6').toArray().flatMap(el => {
+    $('.event-about-card .spark-content').find('p, h1, h2, h3, h4, h5, h6, li').toArray().flatMap(el => {
       const block = $(el).clone();
+      if (el.tagName === 'li' && block.find('p, li').length) return [];
+      const links = block.find('a[href]').toArray().map(anchor => ({url:$(anchor).attr('href') ?? '',text:cleanText($(anchor).text())}));
       block.find('br').replaceWith('\n');
-      return descriptionRows(block.text(), el.tagName !== 'p');
+      return descriptionRows(block.text(), /^h[1-6]$/.test(el.tagName), el.tagName === 'li' || $(el).closest('li').length > 0, links);
     });
   const enriched = enrichListedProfiles([...people.values()], description, event.url);
   const lines = description.map(line => line.text);
@@ -119,7 +135,7 @@ export function parseLumaPage(html: string, url: string) {
     if (same) { same.sources.push(source); same.place ||= slot; if (slot) same.locationSource='Agenda · local time'; same.company ||= company; }
     else people.set(id,{id,name,company,role,bio:'',place:slot,locationSource:slot ? 'Agenda · local time' : '',sources:[source],socials:{},attendance:'speaker'});
   }
-  return {event,people:[...people.values()],agenda:lines};
+  return {event,people:[...people.values()],agenda:lines,description};
 }
 export async function fetchLuma(url: string) {
   let target = lumaUrl(url);
