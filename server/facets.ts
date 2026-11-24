@@ -30,6 +30,9 @@ export function isKnownFacet(key: keyof Facets, term: string) {
 }
 
 function statesInvestorRole(person: Candidate) {
+  const partner = /^(?:(?:managing|founding|venture|investment)\s+)?partner$/iu.test(person.role.trim());
+  // 500 Global identifies itself as a venture capital firm at https://500.co/.
+  if (partner && /(?:^500 global$|\b(?:ventures|venture capital|venture fund)$)/iu.test(person.company.trim())) return true;
   const title = /^(?:(?:early[- ]stage|seed|pre[- ]seed|angel|venture capital)\s+)*investor\b(?=$|[,/&:]|\s+(?:@|(?:at|and|with|in|backing|investing|focused)\b))|^(?:venture capitalist|general partner)\b|^vc(?:$|[,:/@]|\s+(?:at\b|@))|^(?:gp|partner) at\b[^;]{0,90}\b(?:capital|ventures|fund|partners)\b|^(?:венчурный\s+)?инвестор(?:$|[\s,:/])/iu;
   const named = person.name.trim().toLowerCase() + ' is ';
   return [person.role, person.bio].some(text => text.split(/[.!?\n;|]/u).some(segment => {

@@ -84,6 +84,39 @@ test('merges an agenda row only when the profile corroborates the company', () =
   assert.equal(result.people.find(p => p.name === 'Ada Lovelace').sources.length, 2);
 });
 
+test('Luma roster descriptions complete existing profiles and support investor matching', async () => {
+  const data = pageData({ description_mirror: { type: 'doc', content: [
+    { type: 'heading', content: [{ text: '🎙️ Hosts' }] },
+    { type: 'paragraph', content: [
+      { text: 'Santiago Zavala · Managing Partner, 500 Global' }, { type: 'hard_break' },
+      { text: 'Regina Zurutuza · Partner, 500 Global' }, { type: 'hard_break' },
+      { text: 'Ada Lovelace — Partner at Acme Law' },
+    ] },
+    { type: 'heading', content: [{ text: 'About the venue' }] },
+    { type: 'paragraph', content: [{ text: 'Ada Lovelace · Partner, 500 Global' }] },
+  ] } });
+  data.hosts.push(
+    { api_id: 'host-2', name: 'Santiago Zavala', bio_short: '', linkedin_handle: 'santiago' },
+    { api_id: 'host-3', name: 'Regina Zurutuza', bio_short: '' },
+  );
+  const { people } = luma.parseLumaPage(html(data), eventUrl);
+  const hosts = people.filter(person => person.attendance === 'host');
+  assert.deepEqual(hosts.map(person => [person.id, person.role, person.company]), [
+    ['luma:host-1', 'Partner', 'Acme Law'],
+    ['luma:host-2', 'Managing Partner', '500 Global'],
+    ['luma:host-3', 'Partner', '500 Global'],
+  ]);
+  assert.equal(hosts[0].bio, 'Acme host');
+  assert.equal(hosts[1].socials.linkedin, 'santiago');
+
+  const { parseIntent } = await vite.ssrLoadModule('/server/models.ts');
+  const { rankPeople } = await vite.ssrLoadModule('/server/ranking.ts');
+  const intent = await parseIntent(eventUrl + ' Find investors', '');
+  const matches = await rankPeople(people, intent, '', async () => null);
+  assert.deepEqual(matches.map(match => match.id), ['luma:host-2', 'luma:host-3']);
+  assert.ok(matches.every(match => match.reason.includes('500 Global')));
+});
+
 test('rejects explicit non-Luma URLs before making a network request', async () => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; throw Error('network should not be called'); };
