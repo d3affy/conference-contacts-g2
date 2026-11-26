@@ -5,7 +5,8 @@ export type Brief = { id:string; subject:string; title:string; thread_id?:string
   facts?:{text:string;evidence_id:string;kind:string;date?:string}[];
   candidates?:{id:string;name:string;organization:string;url?:string}[];
 } };
-export type Meeting = {id:string;title:string;starts_at:string;provider:string};
+export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null};
+export type HomeEvent = {event_id?:string;title:string;url:string;starts_at?:string;ends_at?:string;city?:string;timezone?:string;seen_at:string};
 export type Connection = {id:string;provider:string;coverage:string};
 export type Bookmark = {id:string;brief_id:string;pinned:boolean;version:number;brief:Brief};
 export type History = {id:string;thread_id:string;question:string;created_at:string;channel:string;brief:Brief};
@@ -45,15 +46,4 @@ export async function beforehiRequest<T>(base:string,token:string,path:string,me
   const json = await response.json().catch(()=>({}));
   if (!response.ok) throw new BeforehiError(response.status,json);
   return json as T;
-}
-
-export async function waitForJob(load:()=>Promise<Job>, update:(job:Job)=>void=()=>{}) {
-  const start=Date.now();
-  while (Date.now()-start<45_000) {
-    const job=await load();
-    if (!['queued','running'].includes(job.state)) return job;
-    update(job);
-    await new Promise(resolve=>setTimeout(resolve,500));
-  }
-  throw new Error('Still preparing your brief. Wait a moment and try opening it again.');
 }

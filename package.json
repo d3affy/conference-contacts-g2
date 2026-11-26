@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@evenrealities/even_hub_sdk": "0.0.16",
+    "@evenrealities/pretext": "0.1.4",
     "@fastify/cors": "^11.4.3",
     "cheerio": "^1.1.2",
     "csv-parse": "7.0.3",
@@ -26,6 +27,7 @@
   "devDependencies": {
     "@evenrealities/evenhub-cli": "^0.2.0",
     "@evenrealities/evenhub-simulator": "0.9.5",
+    "@phosphor-icons/core": "2.1.1",
     "@types/node": "^24.19.2",
     "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",

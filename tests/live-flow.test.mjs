@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {after,test} from 'node:test';
 import {createServer} from 'vite';
+import {getTextWidth} from '@evenrealities/pretext';
 import {validWav} from '../server/api.ts';
 import {parseIntent} from '../server/models.ts';
 
@@ -178,6 +179,81 @@ test('a first glasses tap stays on the card until the bookmark is confirmed', as
   tap();
   await flush();
   assert.ok(page.listObject[0].itemContainer.itemName.includes('Remove from saved'));
+});
+
+test('a rapid swipe skips superseded card art and sends the newest name and socials together', async t => {
+  const people = ['Alpha', 'Bravo', 'Charlie'].map(name => ({
+    id: name, name, role: 'Founder', company: name + ' Labs', opener: 'How did it start?',
+    reason: '', place: '', locationSource: '', socials: { telegram:'example', x:'example' },
+  }));
+  let view, redraw, releaseRebuild;
+  const art = [], rendered = [];
+  const viewOf = index => ({ events:[], eventId:'demo', mode:'people', person:people[index],
+    position:index+1, total:people.length, demo:true, agendaOpen:false });
+  view = viewOf(0);
+  let heading;
+  const ctx = { font:'', fillRect(){}, beginPath(){}, moveTo(){}, lineTo(){}, closePath(){}, fill(){}, stroke(){},
+    rect(){}, save(){}, restore(){}, translate(){}, arc(){}, strokeRect(){},
+    measureText:name=>({width:name.length*20}),
+    fillText(name){if(this.font.includes('35px')) heading=name;},
+  };
+  Object.defineProperty(globalThis, 'document', { configurable:true, value:{
+    addEventListener(){}, createElement:()=>({getContext:()=>ctx, toBlob:callback=>callback(new Blob([heading]))}),
+  } });
+  t.after(()=>{delete globalThis.document;});
+  const bridge = {
+    createStartUpPageContainer: async () => 0,
+    rebuildPageContainer: async page => {
+      rendered.push(page);
+      if (rendered.length===1) await new Promise(resolve=>{releaseRebuild=resolve;});
+      return true;
+    },
+    updateImageRawData: async image => {
+      const page = rendered.at(-1);
+      assert.equal(page.imageObject?.[0]?.containerID, image.containerID);
+      assert.equal(page.imageObject.length, 1);
+      art.push(new TextDecoder().decode(image.imageData));
+      assert.ok(page.textObject.some(text=>text.content.includes(art.at(-1) + ' Labs')));
+      assert.ok(page.textObject.every(text=>!text.content.includes('Telegram · X')));
+      return 'success';
+    },
+    onEvenHubEvent: () => {},
+  };
+  redraw = await connectHud(bridge,()=>view,()=>{},()=>{});
+  const work = redraw();
+  await flush();
+  assert.ok(releaseRebuild, 'the first graphic page is waiting for the bridge');
+  view=viewOf(1); void redraw();
+  view=viewOf(2); void redraw();
+  releaseRebuild();
+  await work;
+  assert.deepEqual(art, ['Charlie']);
+  assert.notEqual(rendered[0].imageObject[0].containerID, rendered.at(-1).imageObject[0].containerID);
+});
+
+test('the location box fits the time and place and stays at the right edge', async () => {
+  let page;
+  const view = { events:[], eventId:'demo', mode:'people', position:1, total:1, demo:true,
+    person:{ id:'person', name:'Mira Lee', role:'Tech Lead', company:'Runbook', socials:{}, opener:'',
+      place:'12:30 · Booth A3', locationSource:'Booth map' } };
+  const redraw = await connectHud({
+    createStartUpPageContainer: async initial=>{page=initial;return 0;},
+    rebuildPageContainer: async next=>{page=next;return true;},
+    onEvenHubEvent:()=>{},
+  },()=>view,()=>{},()=>{});
+  const box=page.textObject.find(text=>text.borderWidth===1);
+  const room=box.width-2*(box.borderWidth+box.paddingLength);
+  assert.equal(box.xPosition+box.width,565);
+  assert.equal(box.content,'12:30 · Booth A3');
+  const slack=room-getTextWidth(box.content);
+  assert.ok(slack>=0 && slack<=3, `the box had ${slack} px of extra room`);
+
+  view.person.place='12:30 · Northern Pavilion, Demo Booth A3';
+  await redraw();
+  const longBox=page.textObject.find(text=>text.borderWidth===1);
+  assert.ok(longBox.width>box.width && longBox.width<=211);
+  assert.equal(longBox.xPosition+longBox.width,565);
+  assert.match(longBox.content,/^12:30.*\.{3}$/);
 });
 test('confirming an edition polls the original job and saved-only people stay in the saved view',async()=>{
   const calls=[]; let choice=false;

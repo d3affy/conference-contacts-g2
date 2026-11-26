@@ -1,13 +1,20 @@
 import {
-  CreateStartUpPageContainer, ListContainerProperty, ListItemContainerProperty,
+  CreateStartUpPageContainer, ImageContainerProperty, ImageRawDataUpdate, ImageRawDataUpdateResult, ListContainerProperty, ListItemContainerProperty,
   OsEventTypeList as Gesture, RebuildPageContainer, StartUpPageCreateResult,
   TextContainerProperty, type EvenAppBridge, type List_ItemEvent,
 } from '@evenrealities/even_hub_sdk';
+import { getTextWidth, pxTruncate } from '@evenrealities/pretext';
 import type { Act, PhoneView } from './view';
 import { createVoiceCapture } from './voice';
 import { attendanceLabel, contactEvidence, contactOpener, criterionLabel, meetingPlace } from './contact-context';
+import { cardArtwork, cardArtSize, renderCardArtwork, socialLabels, type CardArtwork } from './hud-card-art';
 
 type Screen = 'card' | 'actions' | 'notes' | 'about' | 'people-list';
+type HudFrame = {
+  page: CreateStartUpPageContainer;
+  art?: CardArtwork;
+  graphicPage?: (image: ImageContainerProperty) => CreateStartUpPageContainer;
+};
 
 const brightness = { primary: 4, secondary: 2, muted: 0 } as const;
 const transcribing = 'Transcribing…';
@@ -57,7 +64,18 @@ function line(id: number, y: number, height: number, content: string, options: P
   });
 }
 
-function listPage(title: string, labels: string[], hint: string) {
+function locationBox(label: string) {
+  const paddingLength = 6;
+  const borderWidth = 1;
+  const horizontalInset = 2 * (paddingLength + borderWidth) + 2;
+  const content = pxTruncate(label.replace(/\s+/gu, ' ').trim(), 211 - horizontalInset);
+  const width = getTextWidth(content) + horizontalInset;
+  return line(5, 42, 47, content, {
+    xPosition: 565 - width, width, paddingLength, borderWidth, borderColor: 5, borderRadius: 8, textColor: brightness.secondary,
+  });
+}
+
+function listPage(title: string, labels: string[], hint: string): HudFrame {
   const list = new ListContainerProperty({
     containerID: 2, containerName: 'choices', xPosition: 12, yPosition: 44,
     width: 552, height: 198, isEventCapture: 1,
@@ -65,14 +83,14 @@ function listPage(title: string, labels: string[], hint: string) {
       itemCount: labels.length, itemWidth: 540, itemName: labels, isItemSelectBorderEn: 1,
     }),
   });
-  return new CreateStartUpPageContainer({
+  return { page: new CreateStartUpPageContainer({
     containerTotalNum: 3, listObject: [list],
     textObject: [line(1, 4, 39, hudCopy(title, 552)), line(3, 247, 37, hint, { textColor: brightness.secondary })],
-  });
+  }) };
 }
 
-function textPage(lines: TextContainerProperty[]) {
-  return new CreateStartUpPageContainer({ containerTotalNum: lines.length, textObject: lines });
+function textPage(lines: TextContainerProperty[]): HudFrame {
+  return { page: new CreateStartUpPageContainer({ containerTotalNum: lines.length, textObject: lines }) };
 }
 
 function actions(view: PhoneView) {
@@ -124,7 +142,7 @@ function selectedIndex(list: List_ItemEvent | undefined, labels: string[]) {
   return index === undefined ? 0 : -1;
 }
 
-function pageFor(view: PhoneView, screen: Screen, peoplePage = 0) {
+function pageFor(view: PhoneView, screen: Screen, peoplePage = 0): HudFrame {
   const beforehi=view.beforehi;
   if(beforehi?.active) {
     if(!beforehi.busy&&!beforehi.error&&!beforehi.voice&&beforehi.rows.length) return listPage(beforehi.title,
@@ -241,7 +259,8 @@ function pageFor(view: PhoneView, screen: Screen, peoplePage = 0) {
         : 'Tap to go back', { textColor: brightness.muted }),
     ]);
   }
-  const socials = [p.socials.telegram && 'Telegram', p.socials.x && 'X', p.socials.linkedin && 'LinkedIn'].filter(Boolean);
+  const art = cardArtwork(p);
+  const socials = art.socials.map(social => socialLabels[social]);
   const section = view.mode === 'saved' ? 'Saved contacts' : view.results?.mode === 'browse' ? 'Public profiles' : conference?.name ?? '';
   const removal = view.undoRemoval;
   const removalStatus = removal?.id === p.id ? 'Removed from saved contacts'
@@ -254,26 +273,35 @@ function pageFor(view: PhoneView, screen: Screen, peoplePage = 0) {
   const counter = `${view.position} / ${view.total}`;
   const counterWidth = Math.max(72, counter.length * 12);
   const identity = [p.role, p.company].filter(Boolean).join(' at ');
-  const contextBox = [place?.value, place?.label === 'Published local time' ? 'Published time' : place?.label || attendance]
-    .filter((label): label is string => Boolean(label));
-  const identityWidth = contextBox.length ? 326 : 548;
+  const location = place?.value || attendance;
+  const identityWidth = location ? 326 : 548;
   const tapHint = !view.saved ? 'Tap to save contact'
     : status ? 'Tap for contact actions' : view.met ? 'Met · Tap for contact actions' : 'Saved · Tap for contact actions';
   const opener = hudCopy(contactOpener(p), 548, 2);
   const browseHint = view.mode === 'people' && view.results?.mode === 'browse';
   const footerHint = tapHint + '\n' + (browseHint ? 'Hold for matches · Double-tap for saved' : doubleTapHint);
-  return textPage([
+  const base = textPage([
     line(1, 2, 34, hudCopy(section, 540 - counterWidth), { xPosition: 14, width: 540 - counterWidth, textColor: brightness.secondary, isEventCapture: 1 }),
     line(2, 2, 34, counter, { xPosition: 562 - counterWidth, width: counterWidth, textColor: brightness.secondary }),
     line(3, 42, 85, [hudCopy(p.name, identityWidth), hudCopy(identity, identityWidth, 2)].filter(Boolean).join('\n'), { xPosition: 14, width: identityWidth }),
     ...(socials.length ? [line(4, 125, 27, socials.join(' · '), { xPosition: 14, textColor: brightness.muted })] : []),
-    ...(contextBox.length ? [line(5, 42, contextBox.length === 1 ? 47 : 77, contextBox.map(label => hudCopy(label, 192)).join('\n'), {
-      xPosition: 354, width: 211, borderWidth: 1, borderColor: 5, borderRadius: 8, paddingLength: 6, textColor: brightness.secondary,
-    })] : []),
+    ...(location ? [locationBox(location)] : []),
     line(6, 146, 59, opener, { xPosition: 14, width: 548 }),
     ...(status ? [line(7, 200, 30, hudCopy(status, 548), { xPosition: 14 })] : []),
     line(8, 230, 58, footerHint, { xPosition: 14, textColor: brightness.muted }),
   ]);
+  return { ...base, art, graphicPage: image => {
+    const lines = (base.page.textObject ?? []).filter(text => text.containerID !== 4).map((text, index) => {
+      const layer = { zOrderIndex: index + 2 };
+      if (text.containerID === 3) return line(3, 82, 52, hudCopy(identity, identityWidth, 2), {
+        xPosition: 14, width: identityWidth, ...layer,
+      });
+      if (text.containerID === 6) return new TextContainerProperty({ ...text, yPosition: 153, ...layer });
+      if (text.containerID === 7) return new TextContainerProperty({ ...text, yPosition: 205, ...layer });
+      return new TextContainerProperty({ ...text, ...layer });
+    });
+    return new CreateStartUpPageContainer({ containerTotalNum: lines.length + 1, textObject: lines, imageObject: [image] });
+  } };
 }
 
 export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView, act: Act, onStatus: (status: string) => void, transcribe?: (audio:ArrayBuffer)=>Promise<string>) {
@@ -282,7 +310,8 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
   let showingAgenda = Boolean(getView().agendaOpen);
   let owner = '';
   const currentOwner = (v: PhoneView) => JSON.stringify([v.eventId, v.mode, v.person?.id, Boolean(v.agendaOpen)]);
-  const firstPage = pageFor(getView(), screen);
+  const firstFrame = pageFor(getView(), screen);
+  const firstPage = firstFrame.page;
   const startup = await bridge.createStartUpPageContainer(firstPage);
   if (startup !== StartUpPageCreateResult.success) {
     // The simulator can retain our native page across a WebView reload.
@@ -291,10 +320,23 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
     if (!restored) throw new Error('G2 page creation failed: ' + startup);
   }
   onStatus('Even G2 connected');
-  let lastPage = JSON.stringify(firstPage);
+  let lastPage = firstFrame.art ? '' : JSON.stringify(firstPage);
   let busy = false;
   let pending = false;
+  let requestedFrame = 0;
+  let imageSequence = 0;
+  const artworkCache = new Map<string, Uint8Array>();
+  async function imageBytes(key: string, art: CardArtwork) {
+    const bytes = artworkCache.get(key) ?? await renderCardArtwork(art).catch(() => undefined);
+    if (bytes) {
+      artworkCache.delete(key);
+      artworkCache.set(key, bytes);
+      if (artworkCache.size > 12) artworkCache.delete(artworkCache.keys().next().value!);
+    }
+    return bytes;
+  }
   async function redraw() {
+    ++requestedFrame;
     pending = true;
     if (busy) return;
     busy = true;
@@ -309,10 +351,33 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
         }
         if (owner !== currentOwner(view)) screen = 'card';
         owner = currentOwner(view);
-        const page = pageFor(view, screen, peoplePage);
-        const signature = JSON.stringify(page);
+        const frame = pageFor(view, screen, peoplePage);
+        const artKey = frame.art ? JSON.stringify(frame.art) : '';
+        const signature = JSON.stringify(frame.page) + artKey;
         if (signature === lastPage) continue; // Preserve native list focus on unrelated phone edits.
-        if (await bridge.rebuildPageContainer(new RebuildPageContainer(page))) lastPage = signature;
+        const revision = requestedFrame;
+        const pixels = frame.art && typeof bridge.updateImageRawData === 'function' ? await imageBytes(artKey, frame.art) : undefined;
+        if (revision !== requestedFrame) continue;
+        if (pixels && frame.graphicPage) {
+          // Each rebuilt card gets a new image target. A previous upload never shares its slot.
+          const id = 20 + (++imageSequence % 1000);
+          const name = 'heading' + id;
+          const image = new ImageContainerProperty({
+            containerID: id, containerName: name, xPosition: 14, yPosition: 36, zOrderIndex: 1, ...cardArtSize,
+          });
+          if (await bridge.rebuildPageContainer(new RebuildPageContainer(frame.graphicPage(image)))) {
+            lastPage = '';
+            if (revision !== requestedFrame) continue;
+            const result = await bridge.updateImageRawData(new ImageRawDataUpdate({ containerID: id, containerName: name, imageData: pixels }))
+              .catch(() => ImageRawDataUpdateResult.sendFailed);
+            if (result === ImageRawDataUpdateResult.success) {
+              lastPage = signature;
+              continue;
+            }
+            if (revision !== requestedFrame) continue;
+          }
+        }
+        if (await bridge.rebuildPageContainer(new RebuildPageContainer(frame.page))) lastPage = signature;
         else onStatus("Couldn't update the glasses display");
       }
     } catch { onStatus("Couldn't reach the glasses"); }

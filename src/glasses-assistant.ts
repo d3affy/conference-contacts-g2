@@ -1,5 +1,6 @@
-import { waitForJob } from './beforehi-client';
-import type {Bookmark,Brief,ChatContext,ChatThread,Meeting,Page,Pairing,Started} from './beforehi-client';
+import { BeforehiError } from './beforehi-client';
+import type {Brief,ChatContext,Meeting,Page,Pairing} from './beforehi-client';
+import { createBeforehiWorkflow } from './beforehi-workflow';
 import type {HttpConferenceRepository} from './http-repository';
 import {escapeHtml as e,safeHref} from './mini-ui';
 
@@ -15,8 +16,13 @@ export class GlassesAssistant {
   private timer:number|undefined;
   private thread:string|undefined;
   private linked=false;
+  private readonly workflow:ReturnType<typeof createBeforehiWorkflow>;
+  private question?:AbortController;
+  private actionRevision=0;
 
-  constructor(private readonly repository:HttpConferenceRepository,private readonly redraw:()=>void) {}
+  constructor(private readonly repository:HttpConferenceRepository,private readonly redraw:()=>void) {
+    this.workflow=createBeforehiWorkflow(repository.beforehi.bind(repository));
+  }
   snapshot():GlassesView {return this.work;}
   private data<T>(path:string,method='GET',value?:unknown) {return this.repository.beforehi<T>(path,method,value);}
 
@@ -28,7 +34,8 @@ export class GlassesAssistant {
   private async home() {
     this.page='home';
     const [upcoming,session,recent]=await Promise.all([this.data<Page<Meeting>>('/meetings'),this.data<{linked:boolean}>('/session'),
-      this.data<{thread_id:string|null}>('/chat/recent').catch(()=>null)]);
+      this.workflow.loadRecentChat().catch(()=>null)]);
+    if(this.linked!==session.linked)this.workflow.resetSession();
     this.linked=session.linked;
     this.update({title:'BeforeHi',info:this.linked?'Linked to Telegram':'Link Telegram to bring your meetings and saved cards here.',
       brief:undefined,saved:false,pairing:undefined,rows:[
@@ -40,7 +47,7 @@ export class GlassesAssistant {
 
   private async pinScreen() {
     this.page='saved';
-    const result=await this.data<Page<Bookmark>>('/bookmarks?limit=8');
+    const result=await this.workflow.loadCards({limit:8});
     this.update({title:'Saved cards',rows:result.items.map(item=>({id:'card:'+item.brief_id,label:item.brief.title})),
       brief:undefined,pairing:undefined,info:result.items.length?'Open a card to read its source.':'Save a brief here or from your Telegram Mini App.'});
   }
@@ -87,41 +94,56 @@ export class GlassesAssistant {
       rows:this.page==='choose'?candidates.map(item=>({id:'choice:'+item.id,label:[item.name,item.organization].filter(Boolean).join(' · ')})):[],saved});
   }
 
-  private async resolve(started:Started) {
-    const from=Date.now();
-    const job=await waitForJob(()=>this.data('/jobs/'+started.job_id),next=>this.update({busy:Date.now()-from>=8000&&this.linked?
-      'Still researching · Continue in Telegram':next.stage}));
-    if(!job.result?.brief) throw Error(job.stage || 'Brief is unavailable.');
-    await this.openBrief(job.result.brief,job.result.thread_id ?? started.thread_id);
-  }
-
   private async ask(message:string,context?:ChatContext,thread?:string) {
-    await this.resolve(await this.data<Started>('/chat/turns','POST',{message,context,thread_id:thread,client_request_id:crypto.randomUUID()}));
+    const controller=new AbortController();
+    this.question=controller;
+    try {
+      const started=await this.workflow.sendQuestion({message,context,threadId:thread});
+      const result=await this.workflow.waitForBrief(started,{
+        signal:controller.signal,
+        onProgress:(next,elapsed)=>this.update({busy:elapsed>=8000&&this.linked?
+          'Still researching · Continue in Telegram':next.stage}),
+      });
+      controller.signal.throwIfAborted();
+      await this.openBrief(result.brief,result.thread_id);
+    } finally {
+      if(this.question===controller)this.question=undefined;
+    }
   }
 
   async act(action:GlassesAction,id?:string,value?:string) {
     if(action==='bh-voice') {this.update({voice:value ?? ''});return;}
     if(action==='bh-back') {
       this.stopPairing();
+      if(this.question) {
+        this.question.abort();
+        this.question=undefined;
+        this.actionRevision++;
+        this.update({busy:''});
+      }
       if(this.page==='home') {this.update({active:false,voice:''});return;}
       action='bh-open';
     }
     if(this.work.busy) return;
+    const revision=++this.actionRevision;
     this.update({active:true,busy:'Loading…',error:'',badge:'',voice:''});
     try {
       if(action==='bh-open') await this.home();
       else if(action==='bh-save' && this.work.brief && !this.work.saved) {
-        await this.data('/bookmarks','POST',{brief_id:this.work.brief.id,client_action_id:crypto.randomUUID()});
+        await this.workflow.saveCard(this.work.brief.id);
         this.update({saved:true,badge:this.linked?'Saved to Telegram':'Saved on these glasses'});
       } else if(action==='bh-question' && value?.trim()) {
         await this.ask(value,this.work.brief&&!this.thread?{brief_id:this.work.brief.id}:undefined,this.page==='home'?undefined:this.thread);
       } else if(action==='bh-select' && id) {
         if(id==='pair') await this.pair();
         else if(id==='saved') await this.pinScreen();
-        else if(id.startsWith('card:')) await this.openBrief(await this.data<Brief>('/briefs/'+encodeURIComponent(id.slice(5))),undefined,true);
+        else if(id.startsWith('card:')) {
+          const card=await this.workflow.loadBrief(id.slice(5));
+          await this.openBrief(card.brief,card.thread_id,true);
+        }
         else if(id.startsWith('meeting:')) {this.thread=undefined;await this.ask('Prepare for this meeting',{meeting_id:id.slice(8)});}
         else if(id.startsWith('chat:')) {
-          const thread=await this.data<ChatThread>('/chat/threads/'+encodeURIComponent(id.slice(5)));
+          const thread=await this.workflow.loadThread(id.slice(5));
           const latest=[...thread.items].reverse().find(turn=>turn.brief);
           if(latest?.brief) await this.openBrief(latest.brief,thread.thread_id);
           else throw Error('Still preparing. Open Telegram to see progress.');
@@ -140,8 +162,11 @@ export class GlassesAssistant {
           } else this.update({badge:'Waiting for Telegram confirmation'});
         }
       }
-    } catch(error) {this.update({error:error instanceof Error?error.message:'BeforeHi unavailable.'});}
-    finally {this.update({busy:''});}
+    } catch(error) {
+      if(revision!==this.actionRevision)return;
+      if(error instanceof BeforehiError&&error.status===401)this.workflow.resetSession();
+      this.update({error:error instanceof Error?error.message:'BeforeHi unavailable.'});
+    } finally {if(revision===this.actionRevision)this.update({busy:''});}
   }
 
   render(root:HTMLElement) {

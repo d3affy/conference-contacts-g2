@@ -14,6 +14,7 @@ import { disconnect, finishCalendar, listConnections, listMeetings, startCalenda
 import { importData } from './imports.ts';
 import { directorySearch, selectCandidate, startBrief, viewJob } from './briefs.ts';
 import { chatTurns,readPreferences,recentChat,savePreferences,startChat } from './chat.ts';
+import { listHomeEvents } from './home-events.ts';
 
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
@@ -64,6 +65,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     });
     api.get('/connections', req => listConnections(db, principal(req).account));
     api.get('/meetings', req => listMeetings(db, principal(req).account));
+    api.get('/home-events', req => listHomeEvents(db, principal(req).account));
     api.post('/imports', {bodyLimit:1_300_000}, async (req, reply) => {
       const p = principal(req);
       await limit('imports:' + p.account, 20);

@@ -6,7 +6,7 @@ button:focus-visible { outline: 2px solid #176b59; outline-offset: 3px; }
   --ink: #17221f;
   --muted: #586a61;
   --line: #dfe7e2;
-  --paper: #f7faf7;
+  --paper: #fff;
   --accent: #176b59;
   --warm: #f0b56d;
   box-sizing: border-box;

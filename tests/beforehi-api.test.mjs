@@ -80,6 +80,33 @@ const request = (method, path, token, payload, headers = {}) => api.inject({
   method, url: prefix + path, headers: token ? { ...headers, authorization: 'Bearer ' + token } : headers, payload,
 });
 
+test('the chat home lists only the account’s imported and linked Luma events', enabled, async () => {
+  const user = 7995401;
+  const owner = (await request('POST','/auth/telegram',undefined,{initData:signedInit(user)})).json().token;
+  const other = (await request('POST','/auth/telegram',undefined,{initData:signedInit(user+1)})).json().token;
+  const account = (await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[user])).rows[0].id;
+  const install = randomUUID();
+  await db.query('INSERT INTO installations(id,token_hash) VALUES($1,$2)',[install,digest(install)]);
+  await db.query('INSERT INTO account_installations(installation_id,account_id) VALUES($1,$2)',[install,account]);
+  const importId = randomUUID(), revokedId = randomUUID(), connection = randomUUID();
+  const imported = {id:randomUUID(),name:'Imported Demo Day',url:'https://luma.com/imported-fixture',city:'Berlin'};
+  const searched = {id:randomUUID(),name:'Searched Summit',url:'https://luma.com/searched-fixture'};
+  const revoked = {id:randomUUID(),name:'Revoked Meetup',url:'https://luma.com/revoked-fixture'};
+  for(const event of [imported,searched,revoked])await db.query('INSERT INTO events(id,info) VALUES($1,$2)',[event.id,event]);
+  await db.query("INSERT INTO connections(id,owner,provider,active) VALUES($1,$2,'luma',false)",[connection,account]);
+  await db.query(`INSERT INTO work_jobs(id,owner,connection_id,kind,input_key,input,state,result)
+    VALUES($1,$2,NULL,'event',$1::uuid::text,$3,'done','{}'),
+          ($4,$2,$5,'event',$4::uuid::text,$6,'done','{}')`,
+    [importId,account,{eventUrl:imported.url},revokedId,connection,{eventUrl:revoked.url}]);
+  await db.query("INSERT INTO searches(id,owner,event_id,query,profile,status) VALUES($1,$2,$3,'fixture','','done')",
+    [randomUUID(),install,searched.id]);
+
+  const response=await request('GET','/home-events',owner);
+  assert.equal(response.statusCode,200);
+  assert.deepEqual(new Set(response.json().items.map(e=>e.title)),new Set([imported.name,searched.name]));
+  assert.deepEqual((await request('GET','/home-events',other)).json().items,[]);
+});
+
 test('chat queues a complete new-name question, tolerates retries and isolates pending turns', enabled, async () => {
   const signed = async user => {
     const response = await request('POST','/auth/telegram',undefined,{initData:signedInit(user)});

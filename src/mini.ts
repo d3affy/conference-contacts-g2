@@ -1,11 +1,26 @@
 import './mini.css';
-import { BeforehiError,beforehiRequest,waitForJob } from './beforehi-client';
-import type { Bookmark,Brief,ChatContext,ChatThread,ChatTurn,Connection,EventPerson,History,Job,Meeting,Page,Pairing,Preferences,Started } from './beforehi-client';
+import chatIcon from '@phosphor-icons/core/assets/regular/chat-circle-dots.svg?raw';
+import chatActiveIcon from '@phosphor-icons/core/assets/fill/chat-circle-dots-fill.svg?raw';
+import cardsIcon from '@phosphor-icons/core/assets/regular/cards.svg?raw';
+import cardsActiveIcon from '@phosphor-icons/core/assets/fill/cards-fill.svg?raw';
+import historyIcon from '@phosphor-icons/core/assets/regular/clock-counter-clockwise.svg?raw';
+import historyActiveIcon from '@phosphor-icons/core/assets/fill/clock-counter-clockwise-fill.svg?raw';
+import settingsIcon from '@phosphor-icons/core/assets/regular/gear-six.svg?raw';
+import settingsActiveIcon from '@phosphor-icons/core/assets/fill/gear-six-fill.svg?raw';
+import prepIcon from '@phosphor-icons/core/assets/regular/calendar-check.svg?raw';
+import eventIcon from '@phosphor-icons/core/assets/regular/users-three.svg?raw';
+import personIcon from '@phosphor-icons/core/assets/regular/user-focus.svg?raw';
+import sendIcon from '@phosphor-icons/core/assets/regular/paper-plane-tilt.svg?raw';
+import { BeforehiError,beforehiRequest } from './beforehi-client';
+import type { Bookmark,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,Started } from './beforehi-client';
+import { createBeforehiWorkflow } from './beforehi-workflow';
 import { applyTheme,escapeHtml as e,safeHref } from './mini-ui';
-import type { Theme } from './mini-ui';
+import type { TelegramAppearance,Theme } from './mini-ui';
 import { briefFacts,renderChatTurn } from './chat-ui';
+import { chatHome } from './chat-home';
+import type { HomeCard } from './chat-home';
 
-type Telegram = {
+type Telegram = TelegramAppearance & {
   initData:string;themeParams?:Theme;ready():void;expand():void;
   onEvent?(type:string,callback:()=>void):void;openLink?(url:string):void;
 };
@@ -17,6 +32,20 @@ const botLink = /^[a-z0-9_]{5,32}$/i.test(bot) ? 'https://t.me/' + bot : '';
 const sessionKey = 'beforehi:telegram-session';
 const launchKey = 'beforehi:telegram-launch';
 type Tab = 'home'|'history'|'cards'|'settings';
+const tabs = [
+  { id: 'home', label: 'Chat', icon: chatIcon, activeIcon: chatActiveIcon },
+  { id: 'cards', label: 'Cards', icon: cardsIcon, activeIcon: cardsActiveIcon },
+  { id: 'history', label: 'History', icon: historyIcon, activeIcon: historyActiveIcon },
+  { id: 'settings', label: 'Settings', icon: settingsIcon, activeIcon: settingsActiveIcon },
+] as const;
+const controlsSize = typeof ResizeObserver === 'function'
+  ? new ResizeObserver(([entry]) => root.style.setProperty('--chat-controls-height', entry.target.getBoundingClientRect().height + 'px'))
+  : undefined;
+const homeListSize = typeof ResizeObserver === 'function'
+  ? new ResizeObserver(()=>{
+    const list=root.querySelector<HTMLElement>('.home-context');
+    if(list)updateHomeListFade(list);
+  }) : undefined;
 let tab:Tab = 'home';
 let token = '';
 let setup = false;
@@ -31,6 +60,10 @@ let bookmarks:Bookmark[] = [];
 let bookCursor:string|null = null;
 let history:History[] = [];
 let historyCursor:string|null = null;
+let homeEvents:HomeEvent[] = [];
+let homeHistory:History[] = [];
+let homeContextRevision=0;
+let homeScrollTop=0;
 let people:EventPerson[]|undefined;
 let programmeDemo = false;
 let detail:Brief|undefined;
@@ -42,13 +75,15 @@ let chatId:string|undefined;
 let turns:ChatTurn[]=[];
 let chatCursor:string|null=null;
 let chatDraft='';
+let chatDraftContext:{text:string;context:ChatContext}|undefined;
 let sending=false;
-let pendingReceipt:{message:string;key:string;thread?:string;context?:ChatContext}|undefined;
-let pollGeneration=0;
+let chatWatch:AbortController|undefined;
+let chatRevision=0;
 let scrollChat=false;
 
 const request = <T,>(path:string,method='GET',data?:unknown,extra?:Record<string,string>) =>
   beforehiRequest<T>(base,token,path,method,data,extra);
+const workflow = createBeforehiWorkflow(request);
 const action = (label:string,actionName:string,id='',kind='secondary') =>
   '<button type="button" class="button '+kind+'" data-action="' + actionName + '" data-id="' + e(id) +
   '"' + (busy ? ' disabled' : '') + '>' + e(label) + '</button>';
@@ -59,6 +94,10 @@ const form = (name:string,inside:string,label:string) => '<form data-form="' + n
   '<button class="button primary"' + (busy ? ' disabled' : '') + '>' + e(label) + '</button></form>';
 const structure = (title:string,inside:string) => '<section class="group"><h2>' + e(title) + '</h2><div class="panel">' + inside + '</div></section>';
 const empty = (text:string) => '<p class="empty">' + e(text) + '</p>';
+const pageHeading = (title:string,description='',extra='') =>
+  '<header class="page-heading"><span class="brand-mark" aria-hidden="true"></span><div>' +
+  '<h1>' + e(title) + '</h1>' + (description ? '<p>' + e(description) + '</p>' : '') +
+  extra + '</div></header>';
 const row = (title:string,subtitle:string,kind:string,id:string) => '<button type="button" class="row" data-action="' + kind + '" data-id="' + e(id) +
   '"' + (busy ? ' disabled' : '') + '><span class="row-copy"><strong>' + e(title) + '</strong>' +
   (subtitle ? '<small>' + e(subtitle) + '</small>' : '') + '</span><span class="chevron" aria-hidden="true">›</span></button>';
@@ -70,7 +109,7 @@ function link(text:string,url:string) {
 
 function currentConnection(provider:string) { return connections.find(connection=>connection.provider===provider); }
 function setupView() {
-  return '<div class="intro"><h1>Make the next hello count.</h1><p>Prepare for a meeting or find the right person at an event.</p></div>' +
+  return pageHeading('Make the next hello count.','Prepare for a meeting or find the right person at an event.') +
     structure('Connect your sources',
       '<div class="setting"><div><strong>Google Calendar</strong><small>Read upcoming meetings</small></div>' +
       action(currentConnection('google_calendar')?'Connected':'Connect','calendar') + '</div>' +
@@ -79,25 +118,61 @@ function setupView() {
     action(connections.length ? 'Continue' : 'Continue without connecting','finish-setup','','primary wide');
 }
 
+const homeContext = () => chatHome(meetings,homeEvents,homeHistory);
+const icon = (svg:string) => '<span class="inline-icon" aria-hidden="true">'+svg+'</span>';
+const suggestionIcons = {person:personIcon,event:eventIcon,meeting:prepIcon};
+const relativeTime = new Intl.RelativeTimeFormat('en',{numeric:'auto'});
+
+function homeDate(stamp:Date,options:Intl.DateTimeFormatOptions,timeZone?:string) {
+  try {return stamp.toLocaleString('en',{...options,timeZone});}
+  catch {return stamp.toLocaleString('en',options);}
+}
+
+function updateHomeListFade(list:HTMLElement) {
+  list.classList.toggle('has-more',list.scrollHeight-list.clientHeight-list.scrollTop>1);
+}
+
+function homeCard(card:HomeCard) {
+  const upcoming=card.isUpcoming;
+  const time=Date.parse(card.startsAt ?? '');
+  const hasTime=Number.isFinite(time);
+  const stamp=hasTime ? new Date(time) : undefined;
+  const timeZone=card.timeZone || undefined;
+  const days=Math.max(0,Math.floor((Date.now()-Date.parse(card.seenAt ?? ''))/86_400_000));
+  const lastSeen=Number.isFinite(days) ? (days<7?relativeTime.format(-days,'day'):relativeTime.format(-Math.floor(days/7),'week')) : '';
+  const details=[card.source,card.detail,upcoming&&stamp?homeDate(stamp,{hour:'numeric',minute:'2-digit'},timeZone)
+    :lastSeen?'Searched '+lastSeen:''].filter(Boolean).join(' · ');
+  const badge=upcoming&&stamp
+    ? '<span class="home-date"><b>'+e(homeDate(stamp,{day:'numeric'},timeZone))+'</b>'+
+      e(homeDate(stamp,{month:'short'},timeZone))+'</span>'
+    : icon(card.kind==='person'?personIcon:eventIcon);
+  return '<button class="home-context-card" type="button" data-action="home-card" data-id="'+e(card.id)+'"'+(busy?' disabled':'')+'>'+
+    '<span class="home-context-copy"><strong>'+e(card.title)+'</strong>'+(details?'<small>'+e(details)+'</small>':'')+'</span>'+badge+'</button>';
+}
+
 function home() {
-  const events=meetings.slice(0,3).map(meeting=>row(meeting.title,date(meeting.starts_at),'meeting',meeting.id)).join('');
-  const welcome='<div class="intro"><h1>Who are you meeting?</h1><p>Ask about a person, an upcoming meeting, or a public event.</p></div>'+
-    (events?structure('Upcoming meetings',events):'')+
-    '<div class="prompt-actions">'+action('Try the demo programme','demo')+'</div>';
-  return '<div class="chat-head"><h1 class="sr-only">Chat</h1>'+
-    (turns.length?action('New chat','new-chat','','quiet'):'')+'</div>'+
-    '<div class="chat-feed">'+(chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+
-    (turns.length?turns.map(renderChatTurn).join(''):welcome)+'</div>'+
-    '<form class="composer" data-form="chat"><label class="sr-only" for="chat-message">Message BeforeHi</label>'+
+  const emptyChat=turns.length===0;
+  const {cards,suggestions}=homeContext();
+  const welcome=(cards.length?'<section class="home-context" aria-label="Events and people" tabindex="0"><div class="home-context-items">'+
+    cards.map(homeCard).join('')+'</div></section>':'')+
+    '<div class="chat-welcome">'+pageHeading('Who are you meeting?','Ask about a person, an upcoming meeting, or a public event.',
+      cards.length?'':action('Try the demo programme','demo','','quiet'))+'</div>';
+  const prompts=emptyChat?'<div class="chat-suggestions" aria-label="Suggested questions">'+suggestions.map(item=>
+    '<button type="button" data-action="home-suggestion" data-id="'+item.id+'"'+(busy?' disabled':'')+'>'+
+    icon(suggestionIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':'';
+  return (emptyChat?'':'<div class="chat-head">'+pageHeading('Chat')+action('New chat','new-chat','','quiet')+'</div>')+
+    (emptyChat?'<div class="chat-start">'+welcome+'</div>':'<div class="chat-feed">'+
+      (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(renderChatTurn).join('')+'</div>')+
+    '<div class="chat-controls">'+prompts+'<form class="composer" data-form="chat"><label class="sr-only" for="chat-message">Message BeforeHi</label>'+
     '<textarea id="chat-message" name="message" rows="1" maxlength="800" placeholder="Ask BeforeHi" required>'+e(chatDraft)+'</textarea>'+
-    '<button class="button primary" type="submit"'+(sending||turns.some(pendingTurn)?' disabled':'')+'>Send</button></form>';
+    '<button class="button primary" type="submit" aria-label="Send"'+(sending||turns.some(pendingTurn)?' disabled':'')+'>'+icon(sendIcon)+'</button></form></div>';
 }
 
 function settings() {
   const sourceRows = connections.map(connection=>'<div class="setting"><div><strong>' + e(({google_calendar:'Google Calendar',luma:'Luma public programme',
     ics:'Calendar file',program:'Imported programme',organizer_csv:'Organizer roster'})[connection.provider] ?? 'Connected source') +
     '</strong><small>' + e(connection.coverage.replaceAll('_',' ')) + '</small></div>' + action('Remove','disconnect',connection.id,'quiet') + '</div>').join('');
-  return '<div class="intro"><h1>Settings</h1></div>' +
+  return pageHeading('Settings','Manage your profile, sources, and glasses.') +
     structure('Profile & research',form('preferences',
       '<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
       '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
@@ -127,12 +202,12 @@ function list() {
   if (tab==='cards') {
     const pinned=bookmarks.filter(item=>item.pinned).map(bookRow).join('');
     const ordinary=bookmarks.filter(item=>!item.pinned).map(bookRow).join('');
-    return '<div class="intro"><h1>Cards</h1></div>' +
+    return pageHeading('Cards','Revisit the briefs you’ve saved.') +
       (pinned ? structure('Pinned',pinned) : '') +
       (ordinary || !pinned ? structure('Saved cards',ordinary || empty('Save a brief to see it here and on your linked glasses.')) : '') +
       (bookCursor ? action('Load more','more-cards') : '');
   }
-  return '<div class="intro"><h1>History</h1></div>' + structure('Recent questions',
+  return pageHeading('History','What you’ve searched for.') + structure('Recent questions',
     history.map(item=>row(item.question,date(item.created_at) + ' · ' + (item.channel==='glasses'?'Glasses':'Telegram'),'history',item.id)).join('') ||
     empty('Questions from this app and your linked glasses appear here.')) +
     (historyCursor ? action('Load more','more-history') : '');
@@ -147,7 +222,7 @@ function detailView(v:Brief) {
     (saved?action(saved.pinned?'Unpin':'Pin','pin',saved.id)+action('Send to my chat','deliver',saved.id)+
       action('Remove card','remove-card',saved.id,'quiet danger'):action('Save card','save',v.id,'primary'))+
     action('Ask a follow-up','follow-chat',v.id)+'</div>';
-  return action('‹ Back','back','','quiet') + '<div class="intro"><h1>' + e(v.title) + '</h1></div>' +
+  return action('‹ Back','back','','quiet') + pageHeading(v.title) +
     (programmeDemo || v.answer.evidence.some(source=>source.label.includes('(fictional)')) ? '<p class="notice">Fictional demo programme</p>' : '') +
     actions + (v.answer.contact ? '<div class="contact-link">' + link(v.answer.contact.label,v.answer.contact.url) + '</div>' : '') +
     '<section class="panel answer">' + briefFacts(v) +
@@ -160,25 +235,45 @@ function detailView(v:Brief) {
 function render() {
   const composer=document.activeElement instanceof HTMLTextAreaElement && document.activeElement.id==='chat-message'?document.activeElement:undefined;
   const selection=composer?[composer.selectionStart,composer.selectionEnd] as const:undefined;
-  const brand = '<header class="brand"><span class="mark" aria-hidden="true"><i></i><i></i></span><span>BeforeHi</span></header>';
+  controlsSize?.disconnect();
+  homeListSize?.disconnect();
   const banner = (error ? '<p class="error" role="alert">' + e(error) + '</p>' : '') +
     (notice ? '<p class="notice" role="status">' + e(notice) + '</p>' : '') +
     (busy ? '<p class="progress" role="status"><span></span>' + e(busy) + '</p>' : '');
   if (!ready || !signed) {
-    root.innerHTML = brand + banner + '<div class="intro"><h1>' + (ready ? 'Open BeforeHi in Telegram' : 'Opening BeforeHi…') +
-      '</h1>' + (ready && botLink ? '<p>' + link('Open the BeforeHi bot',botLink) + '</p>' : '') + '</div>';
+    root.innerHTML = banner + pageHeading(ready ? 'Open BeforeHi in Telegram' : 'Opening BeforeHi…','',
+      ready && botLink ? link('Open the BeforeHi bot',botLink) : '');
     return;
   }
-  const navs:[Tab,string,string][] = [['home','Chat','◌'],['cards','Cards','◇'],['history','History','◷'],['settings','Settings','⚙']];
-  const tabs = '<nav aria-label="BeforeHi">' + navs.map(([id,label,icon])=>'<button type="button" data-action="tab" data-id="' + id +
-    '" aria-current="' + (tab===id?'page':'false') + '"' + (busy?' disabled':'') + '><span aria-hidden="true">' + icon + '</span>' + label + '</button>').join('') + '</nav>';
+  const dock = '<div class="dock-glow" aria-hidden="true"></div><nav class="tab-dock" aria-label="BeforeHi">' + tabs.map(({id,label,icon,activeIcon}) => {
+    const active = tab === id;
+    return '<button type="button" data-action="tab" data-id="' + id +
+      '"' + (active ? ' aria-current="page"' : '') + (busy ? ' disabled' : '') +
+      '><span aria-hidden="true">' + (active ? activeIcon : icon) + '</span>' + label + '</button>';
+  }).join('') + '</nav>';
   let body = setup ? setupView() : detail ? detailView(detail) : tab==='settings' ? settings() : tab==='home' ? home() : list();
   if (pairing?.snapshot) body += structure('Move your saved work?',
     '<div class="setting"><div><strong>' + pairing.snapshot.bookmarks + ' cards · ' + pairing.snapshot.conversations + ' conversations</strong>' +
     '<small>Confirm transfer on both devices.</small></div></div>' + action('Transfer','transfer',pairing.pairing_id) +
     action('Keep separate','keep-separate',pairing.pairing_id));
-  root.classList.toggle('chat-shell',!setup&&!detail&&tab==='home');
-  root.innerHTML = brand + banner + body + (setup ? '' : tabs);
+  const inChat=!setup&&!detail&&tab==='home';
+  root.classList.toggle('chat-shell',inChat);
+  root.classList.toggle('chat-home-shell',inChat&&!turns.length);
+  root.innerHTML = banner + body + (setup ? '' : dock);
+  const controls = root.querySelector('.chat-controls');
+  if (controls&&turns.length) controlsSize?.observe(controls);
+  const homeList=root.querySelector<HTMLElement>('.home-context');
+  if(homeList) {
+    homeList.scrollTop=homeScrollTop;
+    homeScrollTop=homeList.scrollTop;
+    updateHomeListFade(homeList);
+    homeList.addEventListener('scroll',()=>{
+      homeScrollTop=homeList.scrollTop;
+      updateHomeListFade(homeList);
+    },{passive:true});
+    homeListSize?.observe(homeList);
+    if(homeList.firstElementChild)homeListSize?.observe(homeList.firstElementChild);
+  }
   if(selection) {
     const field=root.querySelector<HTMLTextAreaElement>('#chat-message');
     field?.focus({preventScroll:true});
@@ -199,7 +294,7 @@ async function refresh() {
   preference=prefs;
 }
 async function loadCards(more=false) {
-  const page=await request<Page<Bookmark>>('/bookmarks'+(more&&bookCursor?'?cursor='+encodeURIComponent(bookCursor):''));
+  const page=await workflow.loadCards({cursor:more ? bookCursor ?? undefined : undefined});
   bookmarks=more?[...bookmarks,...page.items]:page.items;
   bookCursor=page.next_cursor ?? null;
 }
@@ -209,88 +304,136 @@ async function loadHistory(more=false) {
   historyCursor=page.next_cursor ?? null;
 }
 
+async function loadHomeContext() {
+  const revision=++homeContextRevision;
+  const [events,lookups]=await Promise.allSettled([
+    request<Page<HomeEvent>>('/home-events'),request<Page<History>>('/history?limit=12'),
+  ]);
+  if(revision!==homeContextRevision)return;
+  if(events.status==='fulfilled')homeEvents=events.value.items;
+  if(lookups.status==='fulfilled')homeHistory=lookups.value.items;
+}
+
 async function runStarted(start:Started) {
-  const job=await waitForJob(()=>request('/jobs/'+encodeURIComponent(start.job_id)),item=>{busy=item.stage;render();});
-  if (!job.result?.brief) throw new Error(job.stage || 'No brief was created.');
-  detail=job.result.brief;
-  detailThread=job.result?.thread_id ?? start.thread_id;
-  people=job.result?.people;
-  programmeDemo=job.result?.synthetic === true;
+  const result=await workflow.waitForBrief(start, {onProgress:item=>{busy=item.stage;render();}});
+  detail=result.brief;
+  detailThread=result.thread_id;
+  people=result.people;
+  programmeDemo=result.synthetic === true;
 }
 async function openBrief(id:string,thread?:string) {
-  detail=await request<Brief>('/briefs/'+encodeURIComponent(id));
-  detailThread=thread ?? detail.thread_id;
+  const result=await workflow.loadBrief(id,thread);
+  detail=result.brief;
+  detailThread=result.thread_id;
   people=undefined;
   programmeDemo=false;
 }
 
 const pendingTurn=(turn:ChatTurn)=>turn.state==='queued'||turn.state==='running';
-function pollChat(thread:string) {
-  const generation=++pollGeneration;
-  let retry=0;
-  const tick=async()=>{
-    if(chatId!==thread||generation!==pollGeneration)return;
-    const turn=turns.find(pendingTurn);
-    if(!turn)return;
-    try {
-      const job=await request<Job>('/jobs/'+turn.id);
-      if(chatId!==thread||generation!==pollGeneration)return;
-      retry=0;
-      const changed=turn.stage!==job.stage||turn.state!==job.state;
-      Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback});
-      if(changed) {
-        scrollChat=document.documentElement.scrollHeight-window.scrollY-window.innerHeight<160;
-        render();
-      }
-      if(!pendingTurn(turn))return;
-    } catch(err) {
-      if(chatId!==thread||generation!==pollGeneration)return;
-      if(err instanceof BeforehiError && (err.status===401||err.status===404)) {
-        if(err.status===401)sessionStorage.removeItem(sessionKey);
-        try {await loadChat(thread);} catch {
-          turn.state='failed';turn.stage='This thread is no longer available.';render();
-        }
-        return;
-      }
-      retry++;
-    }
-    window.setTimeout(tick,Math.min(5000,850*(1+retry)));
-  };
-  if(turns.some(pendingTurn))void tick();
+function stopChatWatch() {
+  chatWatch?.abort();
+  chatWatch=undefined;
 }
-async function loadChat(thread:string,older=false) {
-  const response=await request<ChatThread>('/chat/threads/'+encodeURIComponent(thread)+
-    (older&&chatCursor?'?before='+encodeURIComponent(chatCursor):''));
-  if(older&&chatId!==thread)return;
+
+function loseSession() {
+  stopChatWatch();
+  chatRevision++;
+  sending=false;
+  workflow.resetSession();
+  ++homeContextRevision;
+  homeEvents=[];homeHistory=[];homeScrollTop=0;
+  sessionStorage.removeItem(sessionKey);
+  token='';
+  signed=false;
+}
+
+async function pollChat(thread:string) {
+  stopChatWatch();
+  if(tab!=='home')return;
+  const turn=turns.find(pendingTurn);
+  if(!turn)return;
+  const controller=new AbortController();
+  chatWatch=controller;
+  const active=()=>tab==='home'&&chatId===thread&&chatWatch===controller&&!controller.signal.aborted;
+  const update=(job:Job)=>{
+    if(!active())return;
+    const changed=turn.stage!==job.stage||turn.state!==job.state;
+    Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback});
+    if(changed) {
+      scrollChat=document.documentElement.scrollHeight-window.scrollY-window.innerHeight<160;
+      render();
+    }
+  };
+  try {
+    update(await workflow.waitForJob(turn.id,{
+      signal:controller.signal,timeoutMs:null,intervalMs:850,
+      retryDelayMs:attempt=>Math.min(5000,850*(1+attempt)),onProgress:update,
+    }));
+  } catch(err) {
+    if(!active())return;
+    if(err instanceof BeforehiError&&err.status===404) {
+      try {
+        const fresh=await workflow.loadThread(thread);
+        if(!active())return;
+        const refreshed=fresh.items.find(item=>item.id===turn.id);
+        if(refreshed&&!pendingTurn(refreshed)) {Object.assign(turn,refreshed);render();return;}
+      } catch(refreshError) {
+        if(!active())return;
+        err=refreshError;
+      }
+    }
+    if(err instanceof BeforehiError&&err.status===401) loseSession();
+    turn.state='failed';
+    turn.stage=err instanceof BeforehiError&&err.status===404 ? 'This thread is no longer available.'
+      : err instanceof Error ? err.message : 'Could not load this reply.';
+    render();
+  } finally {
+    if(chatWatch===controller) {
+      const hasNext=active()&&turns.some(pendingTurn);
+      chatWatch=undefined;
+      if(hasNext)void pollChat(thread);
+    }
+  }
+}
+
+async function loadChat(thread:string,older=false,pendingOnly=false) {
+  if(!older) {stopChatWatch();chatRevision++;sending=false;}
+  const revision=chatRevision;
+  const response=await workflow.loadThread(thread,older ? chatCursor ?? undefined : undefined).catch(err=>{
+    if(!older&&revision===chatRevision&&chatId)void pollChat(chatId);
+    throw err;
+  });
+  if(revision!==chatRevision||(older&&chatId!==thread))return;
+  if(pendingOnly&&!response.items.some(pendingTurn))return;
   chatId=response.thread_id;
   turns=older?[...response.items,...turns]:response.items;
   chatCursor=response.next_cursor ?? null;
   if(!older)scrollChat=turns.length>0;
-  pollChat(thread);
+  void pollChat(response.thread_id);
 }
-function resetChat() {
-  pollGeneration++;chatId=undefined;turns=[];chatCursor=null;chatDraft='';pendingReceipt=undefined;detail=undefined;
+function resetChat(keepQuestionReceipt=false) {
+  stopChatWatch();chatRevision++;sending=false;
+  if(!keepQuestionReceipt)workflow.resetQuestions();
+  chatId=undefined;turns=[];chatCursor=null;chatDraft='';chatDraftContext=undefined;detail=undefined;
+  homeScrollTop=0;
 }
 async function sendChat(message:string,context?:ChatContext) {
   if(sending||turns.some(pendingTurn)||!message.trim())return;
   const text=message.trim();
-  const old=pendingReceipt;
-  const key=old?.message===text&&old.thread===chatId&&JSON.stringify(old.context)===JSON.stringify(context)?old.key:crypto.randomUUID();
-  pendingReceipt={message:text,key,thread:chatId,context};
+  const revision=chatRevision;
   sending=true; error='';notice='';detail=undefined;tab='home';render();
   try {
-    const start=await request<Started>('/chat/turns','POST',{message:text,context,thread_id:chatId,client_request_id:key});
-    if(!start.thread_id)throw Error('Could not open this conversation.');
+    const start=await workflow.sendQuestion({message:text,context,threadId:chatId});
+    if(revision!==chatRevision)return;
     chatId=start.thread_id;
     if(!turns.some(item=>item.id===start.job_id))turns.push({id:start.job_id,question:text,state:'queued',stage:'Starting your search'});
-    pendingReceipt=undefined;chatDraft='';scrollChat=true;
-    pollChat(chatId);
+    chatDraft='';chatDraftContext=undefined;scrollChat=true;
+    void pollChat(chatId);
   } catch(err) {
-    if(err instanceof BeforehiError&&err.status===401) {
-      sessionStorage.removeItem(sessionKey);signed=false;
-    }
+    if(revision!==chatRevision)return;
     error=err instanceof Error?err.message:'Could not send the message.';
-  } finally { sending=false;render(); }
+    if(err instanceof BeforehiError&&err.status===401) {loseSession();render();}
+  } finally { if(revision===chatRevision){sending=false;render();} }
 }
 
 async function operation(name:string,fn:()=>Promise<void>) {
@@ -302,10 +445,7 @@ async function operation(name:string,fn:()=>Promise<void>) {
   try { await fn(); }
   catch (err) {
     error=err instanceof Error ? err.message : 'Could not complete the request.';
-    if (err instanceof BeforehiError && err.status===401) {
-      sessionStorage.removeItem(sessionKey);
-      signed=false;
-    }
+    if (err instanceof BeforehiError && err.status===401) loseSession();
   } finally { busy='';render(); }
 }
 
@@ -319,7 +459,11 @@ root.addEventListener('submit', event => {
   const values=new FormData(target);
   const mode=target.dataset.form;
   const file=values.get('file');
-  if(mode==='chat') {chatDraft=String(values.get('message') ?? '');void sendChat(chatDraft);return;}
+  if(mode==='chat') {
+    chatDraft=String(values.get('message') ?? '');
+    const context=chatDraftContext&&chatDraft.includes(chatDraftContext.text) ? chatDraftContext.context : undefined;
+    void sendChat(chatDraft,context);return;
+  }
   void operation('Preparing…',async()=>{
     if (mode==='luma') {
       const text=String(values.get('url') ?? '');
@@ -327,7 +471,7 @@ root.addEventListener('submit', event => {
       if (/^https?:\/\//i.test(text)) {
         const [url,...goal]=text.split(/\s+/);
         await runStarted(await request<Started>('/imports','POST',{source:'luma_public',url,goal:goal.join(' ')||'Show the programme',client_request_id:crypto.randomUUID()}));
-        await refresh();
+        await Promise.all([refresh(),loadHomeContext()]);
       } else throw Error('Enter a public Luma link.');
     } else if(mode==='preferences') {
       preference=await request<Preferences>('/preferences','PATCH',{about:values.get('about'),goal:values.get('goal'),runtime:values.get('runtime')});
@@ -350,6 +494,15 @@ root.addEventListener('submit', event => {
   });
 });
 
+function putChatDraft(text:string,context?:ChatContext) {
+  const field=root.querySelector<HTMLTextAreaElement>('#chat-message');
+  if(!field)return;
+  chatDraft=field.value=text.slice(0,field.maxLength);
+  chatDraftContext=context ? {text:chatDraft,context} : undefined;
+  field.focus({preventScroll:true});
+  field.setSelectionRange(chatDraft.length,chatDraft.length);
+}
+
 root.addEventListener('click',event=>{
   const anchor=(event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-external]');
   if (anchor && telegram?.initData && telegram.openLink && safeHref(anchor.href)) {
@@ -361,10 +514,26 @@ root.addEventListener('click',event=>{
   if (!button) return;
   const {action:kind,id=''}=button.dataset;
   if (kind==='finish-setup' || kind==='setup-luma') {
+    if(kind==='setup-luma')stopChatWatch();
     setup=false;localStorage.setItem(launchKey,'done');tab=kind==='setup-luma'?'settings':'home';render();return;
   }
   if (kind==='back') {detail=undefined;people=undefined;notice='';error='';render();return;}
-  if(kind==='new-chat'&&!sending) {resetChat();render();return;}
+  if(kind==='new-chat'&&!sending) {resetChat();render();void loadHomeContext().then(render);return;}
+  if(kind==='home-suggestion') {
+    const {suggestions}=homeContext();
+    const item=suggestions.find(value=>value.id===id);
+    if(item)putChatDraft(item.draft.text,item.draft.context);
+    return;
+  }
+  if(kind==='home-card') {
+    const {cards}=homeContext();
+    const item=cards.find(value=>value.id===id);
+    if(!item)return;
+    const selection=item.action;
+    if('draft' in selection)putChatDraft(selection.draft.text,selection.draft.context);
+    else void operation('Opening brief…',()=>openBrief(selection.briefId,selection.threadId));
+    return;
+  }
   if(kind==='chat-choice') {
     const [turn,candidate]=id.split('|');
     const choice=turns.find(row=>row.id===turn)?.brief?.answer.candidates?.find(row=>row.id===candidate);
@@ -372,16 +541,20 @@ root.addEventListener('click',event=>{
     return;
   }
   if(kind==='meeting') {
-    resetChat();
+    if(sending)return;
+    resetChat(true);
     void sendChat('Prepare for this meeting',{meeting_id:id});
     return;
   }
   void operation('Loading…',async()=>{
     if (kind==='tab' && ['home','history','cards','settings'].includes(id)) {
+      if(id!=='home')stopChatWatch();
       tab=id as Tab;detail=undefined;pairing=undefined;
       if (tab==='cards') await loadCards();
       if (tab==='history') await loadHistory();
       if (tab==='home' || tab==='settings') await refresh();
+      if (tab==='home') await loadHomeContext();
+      if(tab==='home'&&chatId)void pollChat(chatId);
     } else if (kind==='calendar') {
       const auth=await request<{authorization_url:string}>('/calendar/connect');
       const google=new URL(auth.authorization_url);
@@ -390,9 +563,10 @@ root.addEventListener('click',event=>{
       else window.open(google.href,'_blank','noopener,noreferrer');
       notice='Finish in your browser, then return here.';
     } else if (kind==='disconnect') {
-      await request('/connections/'+encodeURIComponent(id),'DELETE');await refresh();notice='Source disconnected.';
+      await request('/connections/'+encodeURIComponent(id),'DELETE');
+      await Promise.all([refresh(),loadHomeContext()]);notice='Source disconnected.';
     } else if (kind==='demo') await runStarted(await request<Started>('/demo','POST',{goal:'Show the programme',client_request_id:crypto.randomUUID()}));
-    else if(kind==='chat-card') {tab='cards';await openBrief(id,chatId);}
+    else if(kind==='chat-card') {stopChatWatch();tab='cards';await openBrief(id,chatId);}
     else if(kind==='earlier-chat'&&chatId) await loadChat(chatId,true);
     else if(kind==='follow-chat'&&detail) {
       const card=detail;
@@ -403,6 +577,7 @@ root.addEventListener('click',event=>{
         await loadChat(created.id);
       }
       tab='home';detail=undefined;scrollChat=true;
+      if(chatId)void pollChat(chatId);
     }
     else if (kind==='person') await openBrief(id);
     else if (kind==='card') { const card=bookmarks.find(item=>item.id===id);if(card) await openBrief(card.brief_id); }
@@ -410,14 +585,14 @@ root.addEventListener('click',event=>{
       const item=history.find(row=>row.id===id);
       if(item) {
         await loadChat(item.thread_id);
-        if(turns.length) {tab='home';detail=undefined;}
+        if(turns.length) {tab='home';detail=undefined;if(chatId)void pollChat(chatId);}
         else await openBrief(item.brief.id,item.thread_id);
       }
     }
     else if (kind==='more-cards') await loadCards(true);
     else if (kind==='more-history') await loadHistory(true);
     else if (kind==='save') {
-      await request('/bookmarks','POST',{brief_id:id,client_action_id:crypto.randomUUID()});await loadCards();notice='Card saved.';
+      await workflow.saveCard(id);await loadCards();notice='Card saved.';
     } else if (kind==='pin') {
       const item=bookmarks.find(row=>row.id===id);
       if(item) {
@@ -427,10 +602,11 @@ root.addEventListener('click',event=>{
     } else if (kind==='remove-card') { await request('/bookmarks/'+id,'DELETE');await loadCards();notice='Card removed.'; }
     else if (kind==='deliver') {
       const result=await request<{job_id?:string;status:string}>('/bookmarks/'+id+'/deliveries','POST',{delivery_action_id:crypto.randomUUID()});
-      const job=result.job_id ? await waitForJob(()=>request('/jobs/'+result.job_id)) : undefined;
+      const job=result.job_id ? await workflow.waitForJob(result.job_id) : undefined;
       notice=(job?.result?.status ?? result.status)==='sent'?'Sent to your bot chat.':'Card stays saved in BeforeHi. Check your bot chat before retrying.';
     } else if (kind==='clear-history' && window.confirm('Delete all question history? Saved cards will stay.')) {
-      await request('/history','DELETE');resetChat();await loadHistory();notice='History deleted.';
+      await request('/history','DELETE');resetChat();homeHistory=[];
+      await Promise.all([loadHistory(),loadHomeContext()]);notice='History deleted.';
     } else if ((kind==='transfer'||kind==='keep-separate') && pairing?.snapshot) {
       const result=await request<Pairing>('/pairings/'+id+'/legacy-choice','POST',{choice:kind==='transfer'?'transfer_all':'keep_separate',
         revision:pairing.snapshot.revision});
@@ -441,16 +617,31 @@ root.addEventListener('click',event=>{
   });
 });
 
+const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 function updateTheme() {
-  applyTheme(document.documentElement,telegram?.themeParams);
+  const webApp = telegram?.initData ? telegram : undefined;
+  applyTheme(document.documentElement,telegram?.themeParams,webApp,systemTheme.matches ? 'dark' : 'light');
 }
 updateTheme();
+systemTheme.addEventListener('change',updateTheme);
 telegram?.onEvent?.('themeChanged',updateTheme);
 telegram?.ready();
 telegram?.expand();
 
+const viewport = window.visualViewport;
+if (viewport) {
+  const updateViewport = () => {
+    const covered = viewport.scale === 1 ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0;
+    document.documentElement.style.setProperty('--viewport-bottom', covered + 'px');
+  };
+  viewport.addEventListener('resize',updateViewport);
+  viewport.addEventListener('scroll',updateViewport);
+  updateViewport();
+}
+
 document.addEventListener('visibilitychange',()=>{
-  if (document.visibilityState==='visible' && signed && !busy) void refresh().then(render).catch(()=>{});
+  if (document.visibilityState==='visible' && signed && !busy)
+    void Promise.all([refresh(),tab==='home'?loadHomeContext():undefined]).then(render).catch(()=>{});
 });
 
 async function boot() {
@@ -467,12 +658,12 @@ async function boot() {
     }
     signed=true;
     setup=localStorage.getItem(launchKey)!=='done';
-    await Promise.all([refresh(),loadCards()]);
-    const recent=await request<{thread_id:string|null}>('/chat/recent');
-    if(recent.thread_id) await loadChat(recent.thread_id);
+    await Promise.all([refresh(),loadCards(),loadHomeContext()]);
+    const recent=await workflow.loadRecentChat();
+    if(recent.thread_id) await loadChat(recent.thread_id,false,true);
     const saved=new URLSearchParams(location.search).get('saved');
     const matching=saved && bookmarks.find(item=>item.id===saved);
-    if (matching) {setup=false;tab='cards';await openBrief(matching.brief_id);}
+    if (matching) {stopChatWatch();setup=false;tab='cards';await openBrief(matching.brief_id);}
   } catch (err) { error=err instanceof Error?err.message:'Could not sign in.'; }
   finally {ready=true;render();}
 }

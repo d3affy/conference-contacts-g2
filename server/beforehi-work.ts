@@ -158,7 +158,7 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     await putBrief(c,job.owner,job.connection_id,event.name,event.name,answer);
     if (job.connection_id) await c.query("UPDATE connections SET coverage='program_only',synced_at=now() WHERE id=$1 AND owner=$2",[job.connection_id,job.owner]);
     return complete(c,job,items.length ? 'done' : 'partial','Complete',
-      {brief_id:briefId,people:items,coverage:'program_only',public_profiles:people.length,synthetic:Boolean(demo)});
+      {brief_id:briefId,event_id:event.id,people:items,coverage:'program_only',public_profiles:people.length,synthetic:Boolean(demo)});
   });
 }
 
