@@ -66,9 +66,10 @@ button:disabled { cursor: default; opacity: .56; }
 .shell > .page-heading { margin-block-start: 12px; }
 .brand-mark {
   --logo-ink: #242424;
+  --logo-gradient: linear-gradient(to bottom, var(--logo-ink) 45%, var(--brand-violet) 79%, var(--brand-green) 93%);
   width: clamp(40px, 12.6vw, 70px);
   aspect-ratio: 323 / 344;
-  background: linear-gradient(to bottom, var(--logo-ink) 45%, var(--brand-violet) 79%, var(--brand-green) 93%);
+  background: var(--tg-theme-button-color, var(--tg-theme-accent-text-color, var(--tg-theme-link-color, var(--logo-gradient))));
   -webkit-mask: url('./assets/brand/beforehi-mark.svg') center / contain no-repeat;
   mask: url('./assets/brand/beforehi-mark.svg') center / contain no-repeat;
 }

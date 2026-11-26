@@ -47,6 +47,9 @@ const homeListSize = typeof ResizeObserver === 'function'
     if(list)updateHomeListFade(list);
   }) : undefined;
 let tab:Tab = 'home';
+let tabRevision=0;
+let tabLoadedAt:Partial<Record<Tab,number>>={};
+const tabFreshForMs=5000;
 let token = '';
 let setup = false;
 let signed = false;
@@ -285,33 +288,66 @@ function render() {
   }
 }
 
-async function refresh() {
+async function refresh(apply=()=>true) {
   const [source,upcoming,session,prefs] = await Promise.all([request<Page<Connection>>('/connections'),request<Page<Meeting>>('/meetings'),
     request<{devices:number}>('/session'),request<Preferences>('/preferences')]);
+  if(!apply())return;
   connections=source.items;
   meetings=upcoming.items;
   devices=session.devices;
   preference=prefs;
+  tabLoadedAt.settings=Date.now();
 }
-async function loadCards(more=false) {
+async function loadCards(more=false,apply=()=>true) {
   const page=await workflow.loadCards({cursor:more ? bookCursor ?? undefined : undefined});
+  if(!apply())return;
   bookmarks=more?[...bookmarks,...page.items]:page.items;
   bookCursor=page.next_cursor ?? null;
+  tabLoadedAt.cards=Date.now();
 }
-async function loadHistory(more=false) {
+async function loadHistory(more=false,apply=()=>true) {
   const page=await request<Page<History>>('/history'+(more&&historyCursor?'?cursor='+encodeURIComponent(historyCursor):''));
+  if(!apply())return;
   history=more?[...history,...page.items]:page.items;
   historyCursor=page.next_cursor ?? null;
+  tabLoadedAt.history=Date.now();
 }
 
-async function loadHomeContext() {
+async function loadHomeContext(apply=()=>true) {
   const revision=++homeContextRevision;
   const [events,lookups]=await Promise.allSettled([
     request<Page<HomeEvent>>('/home-events'),request<Page<History>>('/history?limit=12'),
   ]);
-  if(revision!==homeContextRevision)return;
+  if(revision!==homeContextRevision||!apply())return;
   if(events.status==='fulfilled')homeEvents=events.value.items;
   if(lookups.status==='fulfilled')homeHistory=lookups.value.items;
+  if(events.status==='fulfilled'&&lookups.status==='fulfilled')tabLoadedAt.home=Date.now();
+}
+
+async function selectTab(next:Tab) {
+  const revision=++tabRevision;
+  if(!signed||busy||(next===tab&&!detail))return;
+  const current=()=>revision===tabRevision&&signed&&!busy;
+  const needsRefresh=(data:Tab)=>Date.now()-(tabLoadedAt[data] ?? 0)>tabFreshForMs;
+  try {
+    if(next==='cards'&&needsRefresh('cards'))await loadCards(false,current);
+    if(next==='history'&&needsRefresh('history'))await loadHistory(false,current);
+    if(next==='home'||next==='settings')await Promise.all([
+      needsRefresh('settings') ? refresh(current) : undefined,
+      next==='home'&&needsRefresh('home') ? loadHomeContext(current) : undefined,
+    ]);
+  } catch(err) {
+    if(!current())return;
+    if(err instanceof BeforehiError&&err.status===401)loseSession();
+    error=err instanceof Error ? err.message : 'Could not open this page. Try again.';
+    render();
+    return;
+  }
+  if(!current())return;
+  if(next!=='home')stopChatWatch();
+  tab=next;detail=undefined;pairing=undefined;notice='';error='';
+  render();
+  if(next==='home'&&chatId)void pollChat(chatId);
 }
 
 async function runStarted(start:Started) {
@@ -337,6 +373,8 @@ function stopChatWatch() {
 
 function loseSession() {
   stopChatWatch();
+  tabRevision++;
+  tabLoadedAt={};
   chatRevision++;
   sending=false;
   workflow.resetSession();
@@ -360,6 +398,7 @@ async function pollChat(thread:string) {
     const changed=turn.stage!==job.stage||turn.state!==job.state;
     Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback});
     if(changed) {
+      if(!pendingTurn(turn))delete tabLoadedAt.history;
       scrollChat=document.documentElement.scrollHeight-window.scrollY-window.innerHeight<160;
       render();
     }
@@ -426,6 +465,7 @@ async function sendChat(message:string,context?:ChatContext) {
     const start=await workflow.sendQuestion({message:text,context,threadId:chatId});
     if(revision!==chatRevision)return;
     chatId=start.thread_id;
+    delete tabLoadedAt.history;
     if(!turns.some(item=>item.id===start.job_id))turns.push({id:start.job_id,question:text,state:'queued',stage:'Starting your search'});
     chatDraft='';chatDraftContext=undefined;scrollChat=true;
     void pollChat(chatId);
@@ -450,12 +490,14 @@ async function operation(name:string,fn:()=>Promise<void>) {
 }
 
 root.addEventListener('input',event=>{
+  tabRevision++;
   if(event.target instanceof HTMLTextAreaElement&&event.target.id==='chat-message') chatDraft=event.target.value;
 });
 root.addEventListener('submit', event => {
   const target=event.target;
   if (!(target instanceof HTMLFormElement)) return;
   event.preventDefault();
+  tabRevision++;
   const values=new FormData(target);
   const mode=target.dataset.form;
   const file=values.get('file');
@@ -513,6 +555,12 @@ root.addEventListener('click',event=>{
   const button=(event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
   if (!button) return;
   const {action:kind,id=''}=button.dataset;
+  if(kind==='tab') {
+    const destination=tabs.find(item=>item.id===id);
+    if(destination)void selectTab(destination.id);
+    return;
+  }
+  tabRevision++;
   if (kind==='finish-setup' || kind==='setup-luma') {
     if(kind==='setup-luma')stopChatWatch();
     setup=false;localStorage.setItem(launchKey,'done');tab=kind==='setup-luma'?'settings':'home';render();return;
@@ -547,15 +595,7 @@ root.addEventListener('click',event=>{
     return;
   }
   void operation('Loading…',async()=>{
-    if (kind==='tab' && ['home','history','cards','settings'].includes(id)) {
-      if(id!=='home')stopChatWatch();
-      tab=id as Tab;detail=undefined;pairing=undefined;
-      if (tab==='cards') await loadCards();
-      if (tab==='history') await loadHistory();
-      if (tab==='home' || tab==='settings') await refresh();
-      if (tab==='home') await loadHomeContext();
-      if(tab==='home'&&chatId)void pollChat(chatId);
-    } else if (kind==='calendar') {
+    if (kind==='calendar') {
       const auth=await request<{authorization_url:string}>('/calendar/connect');
       const google=new URL(auth.authorization_url);
       if (google.origin!=='https://accounts.google.com') throw new Error('Unexpected Calendar authorization link.');
