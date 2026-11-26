@@ -1,0 +1,380 @@
+import { randomUUID } from 'node:crypto';
+import type { Pool,PoolClient } from 'pg';
+import { beforehiConfig } from './config.ts';
+import type { BeforehiConfig } from './config.ts';
+import { briefView, grantActive } from './personal.ts';
+import type { Answer,Evidence } from './personal.ts';
+import { clearGrant, fetchCalendarPage, writeMeetings } from './calendar.ts';
+import type { GoogleConnection } from './calendar.ts';
+import { publicProgrammeContact,putBrief } from './briefs.ts';
+import type { WorkItem } from './briefs.ts';
+import { directory,transaction } from './db.ts';
+import { collectPublicEvent } from './discovery.ts';
+import { demoProgram } from './demo.ts';
+import { getFacts,independentEvidence,ingestObservation,sourceUrl } from './evidence.ts';
+import type { Claim,Fact,Predicate } from './evidence.ts';
+import { normalized } from './identity.ts';
+import { fetchLuma } from './luma.ts';
+import { structuredLog } from './logs.ts';
+import { localIntent } from './models.ts';
+import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
+import type { Candidate,Ranked } from './types.ts';
+import { sendBotMessage } from './telegram-bot.ts';
+import { intentPredicates,researchFacts } from './agent.ts';
+import { researchChat } from './chat-research.ts';
+import { paidOwner,ResearchBudget } from './budget.ts';
+import { EvidenceGateway } from './providers.ts';
+import type { XPost } from './providers.ts';
+
+const deterministic = async () => { throw Error('Deterministic ranking.'); };
+const privateWork = {
+  calendar: fetchCalendarPage,
+  research: researchFacts,
+};
+
+async function acquire(db: Pool): Promise<WorkItem | undefined> {
+  const token = randomUUID();
+  const row = await db.query<WorkItem>(`WITH candidate AS (
+    SELECT id FROM work_jobs WHERE run_after<=now() AND (state='queued' OR (state='running' AND lease_until<now()))
+    ORDER BY run_after,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1)
+    UPDATE work_jobs j SET state='running',lease=$1,lease_until=now()+interval '90 seconds',attempts=attempts+1
+    FROM candidate WHERE j.id=candidate.id RETURNING j.*`,[token]);
+  return row.rows[0];
+}
+
+async function stillValid(c:PoolClient,job:WorkItem,revision?:string) {
+  if (job.connection_id) {
+    const access = await c.query(`SELECT id FROM connections c
+      WHERE c.id=$1 AND c.owner=$2 AND ${grantActive} AND ($3::bigint IS NULL OR c.revision=$3) FOR UPDATE`,
+    [job.connection_id,job.owner,revision ?? null]);
+    if (!access.rowCount) return false;
+  }
+  return Boolean((await c.query("SELECT id FROM work_jobs WHERE id=$1 AND owner=$2 AND lease=$3 AND state='running' FOR UPDATE",
+    [job.id,job.owner,job.lease])).rowCount);
+}
+
+async function complete(c:PoolClient,job:WorkItem,state:'done'|'partial'|'failed',stage:string,result:unknown) {
+  await c.query('UPDATE work_jobs SET state=$4,stage=$5,result=$6,lease=NULL,lease_until=NULL WHERE id=$1 AND owner=$2 AND lease=$3',
+    [job.id,job.owner,job.lease,state,stage,result]);
+}
+
+async function writeSource(c:PoolClient,person:Candidate,predicate:Predicate='public_program') {
+  const parts: Evidence[] = [];
+  for (const origin of person.sources.filter(src => src.quote && sourceUrl(src.url)).slice(0,3)) {
+    const claims:Claim[] = [{subject:person.name + ' | ' + person.company,predicate,value:origin.quote}];
+    const quoted = normalized(origin.quote);
+    if (person.role && quoted.includes(normalized(person.role)) && quoted.includes(normalized(person.name))) {
+      claims.push({subject:claims[0].subject,predicate:'role_at',value:person.role});
+    }
+    if(person.company && quoted.includes(normalized(person.company)) && /\b(?:builds|develops|provides|manufactures)\b/i.test(origin.quote)) {
+      claims.push({subject:person.company,predicate:'organization_description',value:origin.quote});
+    }
+    const evidence = await ingestObservation('public',{
+      url:origin.url,issuer:origin.label,excerpt:origin.quote,observedAt:origin.retrievedAt ?? new Date().toISOString(),
+      publishedOn:origin.publishedAt?.slice(0,10),
+    },claims,c);
+    parts.push(...evidence.evidence);
+  }
+  return [...new Map(parts.map(e=>[e.id,e])).values()];
+}
+
+function personAnswer(person:Candidate,evidence:Evidence[],rank?:Ranked):Answer {
+  const role = person.role ? [person.role,person.company].filter(Boolean).join(' at ') : person.company;
+  const published = evidence.length > 0;
+  const detail = published ? [rank?.reason ?? evidence[0].excerpt,rank?.opener ? 'Ask: ' + rank.opener : undefined].filter(Boolean).join('\n\n')
+    : 'The identity or professional role could not be confirmed with a public source.';
+  const title = published ? [person.name,role].filter(Boolean).join(' · ') : person.name;
+  return { answer_id:randomUUID(),outcome:published ? 'supported' : 'partial',hud:title.slice(0,105),detail,
+    as_of:evidence[0]?.observed_at,missing:published ? [] : ['verified_profile'],evidence,contact:published?publicProgrammeContact(person):undefined };
+}
+
+export function applyPublicAnnouncements(people:Candidate[],eventName:string,posts:XPost[]):Candidate[] {
+  const target=normalized(eventName);
+  if(target.length<7)return people;
+  return people.map(person=>{
+    const handle=person.socials.x?.toLowerCase();
+    if(!handle)return person;
+    const matching=posts.find(post=>post.kind==='original' && post.handle.toLowerCase()===handle && normalized(post.text).includes(target) &&
+      /\b(?:i(?:'m| am| will|’ll|'ll) (?:be |also )?(?:speaking|attending|presenting|at)|my talk at)\b/i.test(post.text));
+    if(!matching)return person;
+    const url=sourceUrl(matching.url);
+    if(!url)return person;
+    return {...person,sources:[...person.sources,{url,label:'Public X announcement by @'+matching.handle,
+      quote:matching.text,publishedAt:matching.date}]};
+  });
+}
+
+async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
+  const eventUrl = job.input.eventUrl;
+  const demo = job.input.demo === true && process.env.BEFOREHI_DEMO === '1' && config.origin ? demoProgram(config.origin) : undefined;
+  if (!demo && !eventUrl) throw Error('Event unavailable.');
+  const event = demo?.event ?? (await fetchLuma(eventUrl!)).event;
+  let people = await directory(db,event,{collectEvent:demo ? async () => demo.roster : collectPublicEvent,
+    enrichProfiles:async () => ({verified:[],deferred:[]}),normalizeFacets});
+  if(!demo && process.env.GETXAPI_API_KEY && people.some(person=>person.socials.x) && await paidOwner(db,job.owner)) {
+    const budget=new ResearchBudget(db,job.id+'-event-'+job.attempts,Date.now()+4000);
+    const date=event.start && Number.isFinite(Date.parse(event.start)) ? Date.parse(event.start) : undefined;
+    const from=date ? new Date(date-45*86_400_000).toISOString().slice(0,10) : undefined;
+    const to=date ? new Date(date+2*86_400_000).toISOString().slice(0,10) : undefined;
+    const gateway=new EvidenceGateway({purpose:'public_event',subject:event.name,domains:[],from,to},budget,{getx:process.env.GETXAPI_API_KEY});
+    const result=await gateway.invoke('getxapi_search_posts',{}).catch(()=>undefined);
+    if(result?.status==='ok')people=applyPublicAnnouncements(people,event.name,result.items as XPost[]);
+  }
+  const goal = job.input.goal ?? '';
+  const geo = /(?:invest[^.]{0,50}(?:\beurope\b|\beu\b)|инвест[^.]{0,50}европ)/iu.test(goal);
+  const intent = localIntent(goal,'');
+  const generic = ![intent.requiredRoles,intent.roles,intent.topics,intent.stages,intent.geographies].some(items=>items.length);
+  const selected = generic ? browsePeople(people) : await rankPeople(people,intent,'',deterministic);
+  const ranks = new Map(selected.map(rank=>[rank.id,rank]));
+  const entries = new Map(people.map(person=>[person.id,person]));
+  return transaction(db,async c => {
+    if (!await stillValid(c,job)) return;
+    const briefId = randomUUID();
+    const items: {id:string;brief_id:string;name:string;role:string;organization:string;attendance:string}[] = [];
+    const allEvidence: Evidence[] = [];
+    for (const id of ranks.keys()) {
+      const person = entries.get(id);
+      if (!person) continue;
+      const refs = await writeSource(c,person);
+      if (!refs.length) continue;
+      if (geo) {
+        const claims = await getFacts(c,job.owner,person.company,['investment_geography'],new Date().toISOString().slice(0,10));
+        if (!claims.current.length) continue;
+        refs.push(...claims.current.map(fact=>fact.evidence));
+      }
+      const answer = personAnswer(person,refs,ranks.get(id));
+      await putBrief(c,job.owner,job.connection_id,person.name + ' | ' + person.company,person.name,answer);
+      items.push({id,brief_id:answer.answer_id,name:person.name,role:person.role,organization:person.company,attendance:person.attendance});
+      allEvidence.push(...refs.slice(0,2));
+      if (items.length === 10) break;
+    }
+    const status = items.length ? 'supported' : 'partial';
+    const detail = items.length ? 'People supported by the published programme. Participation labels reflect the source.'
+      : geo ? 'The published programme did not confirm any completed investment with a verified European destination.'
+      : 'No matching people could be confirmed from the published programme. A hidden guest list is not imported.';
+    const answer: Answer = {answer_id:briefId,outcome:status,hud:items.slice(0,3).map(p=>p.name).join(' · ') || 'No verified matches',detail,
+      evidence:[...new Map(allEvidence.map(e=>[e.id,e])).values()],as_of:allEvidence[0]?.observed_at,
+      missing:items.length ? [] : [geo ? 'verified_deal_geography' : 'public_programme_match']};
+    await putBrief(c,job.owner,job.connection_id,event.name,event.name,answer);
+    if (job.connection_id) await c.query("UPDATE connections SET coverage='program_only',synced_at=now() WHERE id=$1 AND owner=$2",[job.connection_id,job.owner]);
+    return complete(c,job,items.length ? 'done' : 'partial','Complete',
+      {brief_id:briefId,people:items,coverage:'program_only',public_profiles:people.length,synthetic:Boolean(demo)});
+  });
+}
+
+function composeFacts(job:WorkItem,facts:Fact[]):Answer {
+  const {name,organization,question} = job.input;
+  const previous = /\b(?:previous|former|predecessor)\b|предыдущ|до него|до неё/iu.test(question);
+  const distinct = new Set(facts.filter(row=>row.predicate==='role_at').map(row=>normalized(row.value)));
+  const unclear = distinct.size > 1 && !previous;
+  const known = (unclear ? [...new Map(facts.map(fact=>[fact.id,fact])).values()] : independentEvidence(facts)).slice(0,3);
+  const evidence = known.map(row=>row.evidence);
+  const descriptions = known.map(row => [row.evidence.excerpt || row.value,
+    row.effective_on ? '(' + row.effective_on + ')' : ''].filter(Boolean).join(' '));
+  const hud = unclear ? 'Sources disagree' : known.length ? descriptions[0].slice(0,105) : 'No verified source yet';
+  const detail = unclear ? 'The available sources describe different roles. Verify the current role before using it.\n\n' + descriptions.join('\n\n')
+    : known.length ? descriptions.join('\n\n')
+    : [name,organization].filter(Boolean).length
+      ? 'There is no verified public evidence for this question in BeforeHi yet. Check the company name or share a published programme.'
+      : 'This meeting has no identifiable participant. Enter their name and company to prepare a brief.';
+  return {answer_id:randomUUID(),outcome:known.length && !unclear ? 'supported' : 'partial',hud,detail,
+    missing:unclear ? ['resolve_conflict'] : known.length ? [] : ['verified_evidence'],evidence,as_of:evidence[0]?.observed_at};
+}
+
+async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
+  const research=await researchChat(db,job,config.fetcher ?? fetch);
+  const {message}=job.input.chat!;
+  const russian=/\p{Script=Cyrillic}/u.test(message);
+  const reply=await transaction(db,async c=>{
+    if (!await stillValid(c,job)) return;
+    if (!(await c.query('SELECT 1 FROM threads WHERE id=$1 AND owner=$2 FOR UPDATE',[job.input.thread_id,job.owner])).rowCount)
+      return complete(c,job,'failed','Conversation removed',null);
+    const id=randomUUID();
+    const observedAt=new Date().toISOString();
+    const scope=job.connection_id?{owner:job.owner,connection:job.connection_id}:{owner:job.owner};
+    const subject=[research.person,research.organization].filter(Boolean).join(' | ');
+    const safeSubject=subject || research.title;
+    const evidence:Evidence[]=[];
+    const facts: NonNullable<Answer['facts']>=[];
+    for(const item of research.facts) {
+      const {source,quote,kind}=item;
+      const date=source.date && Number.isFinite(Date.parse(source.date)) ? new Date(source.date).toISOString().slice(0,10):undefined;
+      const label=source.channel==='x'?'X · @'+source.author:source.channel==='luma'?'Luma · '+source.title:
+        new URL(source.url).hostname.replace(/^www\./,'');
+      const predicate:Predicate=kind==='role'?'role_at':kind==='organization'?'organization_description':kind==='attendance'?'public_program':'public_statement';
+      const observation=await ingestObservation(scope,{url:source.url,issuer:label,excerpt:quote,observedAt,publishedOn:date},
+        [{subject:safeSubject,predicate,value:quote,effectiveOn:date}],c);
+      const ref=observation.evidence[0];
+      if(evidence.some(old=>old.id===ref.id))continue;
+      evidence.push(ref);
+      facts.push({text:quote,evidence_id:ref.id,kind,date});
+    }
+    const clarifications={
+      ambiguity:russian?'О ком именно речь? Выбери совпадение или уточни компанию.':'Which person did you mean? Choose a match or add a company.',
+      searchUnavailable:russian?'Внешний поиск сейчас недоступен для этого аккаунта. Можно открыть опубликованную программу или уточнить известный контекст.':
+        'Public search is currently unavailable for this account. You can open a published programme or add known context.',
+      provider:russian?'Часть источников не ответила. Попробуй позже или пришли публичную ссылку.':
+        'Some sources did not respond. Try again later or share a public link.',
+      scope:russian?'Могу помочь с публичной информацией о человеке, компании или мероприятии.':
+        'I can help with public information about a person, company, or event.',
+      unknown:russian?'Подтверждённых сведений пока мало. Можешь добавить компанию, название события или публичную ссылку?':
+        'I could not verify this yet. Can you add a company, an event name or a public link?',
+    };
+    const ambiguous=research.candidates.length>1;
+    const detail=ambiguous?clarifications.ambiguity:facts.length?facts.map(f=>f.text).join('\n\n'):
+      research.reason==='external_search_unavailable'?clarifications.searchUnavailable:
+      research.reason==='scope_required'?clarifications.scope:
+      research.reason==='provider_unavailable'?clarifications.provider:clarifications.unknown;
+    const title=ambiguous?(russian?'Уточни человека':'Choose a person'):research.title;
+    const answer:Answer={answer_id:id,outcome:ambiguous?'ambiguous':facts.length?'supported':'partial',
+      hud:(facts[0]?.text ?? detail).slice(0,100),detail,evidence,missing:ambiguous?['identity']:facts.length?[]:[research.reason],
+      ...((facts.length||ambiguous)?{as_of:observedAt}:{}),
+      ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact}:{}),
+      ...(ambiguous?{candidates:research.candidates.map((match,index)=>({
+        id:String(index+1),name:match.name,organization:match.organization,role:'',url:match.source.url,
+      }))}:{})};
+    await putBrief(c,job.owner,job.connection_id,ambiguous?'':subject,title,answer);
+    await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
+      [randomUUID(),job.input.thread_id,id,message,job.input.channel]);
+    await c.query('UPDATE threads SET subject=$2,brief_id=$3 WHERE id=$1 AND owner=$4',
+      [job.input.thread_id,ambiguous?'':subject,id,job.owner]);
+    await complete(c,job,answer.outcome==='supported'?'done':'partial','Complete',{brief_id:id,thread_id:job.input.thread_id,
+      runtime:research.runtime,requested_runtime:research.requestedRuntime,reason:research.reason,tools:research.tools,fallback:research.fallback});
+    return facts.length;
+  });
+  if(reply!==undefined && process.env.BEFOREHI_LOG==='structured')
+    structuredLog('info','agent.completed',{trace:job.id,kind:research.runtime,outcome:research.reason,count:reply});
+}
+
+async function briefJob(db:Pool,job:WorkItem,services:typeof privateWork) {
+  const {name,organization,question,selection} = job.input;
+  if (job.connection_id && !(await db.query(`SELECT 1 FROM connections c WHERE c.owner=$1 AND c.id=$2 AND ${grantActive}`,
+    [job.owner,job.connection_id])).rowCount) return;
+  const subject = [name,organization].filter(Boolean).join(' | ');
+  const previous = /\b(?:previous|former|predecessor)\b|предыдущ|до него|до неё/iu.test(question);
+  const ofInterest=intentPredicates(question);
+  const company=ofInterest.length===1&&ofInterest[0]==='organization_description';
+  const asOf = new Date().toISOString().slice(0,10);
+  const entry=selection?.entry;
+  // A public record can be known to the directory before it appears in a ranked shortlist.
+  const evidence=entry && !previous ? await transaction(db,async c=>await stillValid(c,job) ? writeSource(c,entry) : []) : [];
+  const known = await getFacts(db,job.owner,subject,ofInterest,asOf);
+  let facts = previous ? known.historical : known.current;
+  if (!facts.length && company && organization) facts = (await getFacts(db,job.owner,organization,ofInterest,asOf)).current;
+  if (!facts.length && job.input.external && name && organization && !previous) facts = await services.research(db,job,Date.now()+6800);
+  return transaction(db,async c => {
+    if (!await stillValid(c,job)) return;
+    const h = await c.query('SELECT id FROM threads WHERE owner=$1 AND id=$2 FOR SHARE',[job.owner,job.input.thread_id]);
+    if (!h.rowCount) return complete(c,job,'failed','Conversation removed',null);
+    const simple = !previous && !company && (!question || question === name || question === 'Prepare for a meeting');
+    const answer = entry && simple && evidence.length ? personAnswer(entry,evidence) : composeFacts(job,facts);
+    const id = await putBrief(c,job.owner,job.connection_id,subject,name || 'Meeting preparation',answer);
+    await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
+      [randomUUID(),job.input.thread_id,id,question,job.input.channel]);
+    await c.query('UPDATE threads SET brief_id=$2,subject=COALESCE(NULLIF(subject,\'\'),$3) WHERE id=$1',[job.input.thread_id,id,name]);
+    return complete(c,job,answer.outcome === 'supported' ? 'done' : 'partial','Complete',{brief_id:id,thread_id:job.input.thread_id});
+  });
+}
+
+async function calendarJob(db:Pool,job:WorkItem,config:BeforehiConfig,services:typeof privateWork) {
+  const row = (await db.query<GoogleConnection>(`SELECT id,owner,credential,cursor,revision FROM connections c
+    WHERE c.id=$1 AND c.owner=$2 AND ${grantActive} AND c.provider='google_calendar'`,[job.connection_id,job.owner])).rows[0];
+  if (!row) return;
+  const step = await services.calendar(row,config);
+  await transaction(db,async c => {
+    if (!await stillValid(c,job,row.revision)) return;
+    if (step.status === 'revoked') return clearGrant(c,job.owner,row.id);
+    if (step.status === 'reset') await c.query('DELETE FROM meetings WHERE connection_id=$1 AND owner=$2',[row.id,job.owner]);
+    if (step.upserts || step.removals) await writeMeetings(c,job.owner,row.id,step.upserts ?? [],step.removals);
+    await c.query(`DELETE FROM meetings WHERE connection_id=$1 AND owner=$2 AND starts_at<now()-interval '30 days'`,[row.id,job.owner]);
+    const ready = step.status === 'done';
+    await c.query('UPDATE connections SET cursor=$2,coverage=$3,synced_at=CASE WHEN $4 THEN now() ELSE synced_at END WHERE id=$1',
+      [row.id,JSON.stringify(step.cursor ?? {}),ready?'ready':'partial',ready]);
+    await c.query(`UPDATE work_jobs SET lease=NULL,lease_until=NULL,attempts=0,state='queued',stage=$4,
+      run_after=CASE WHEN $5 THEN now()+interval '15 minutes' ELSE now() END WHERE id=$1 AND owner=$2 AND lease=$3`,
+    [job.id,job.owner,job.lease,ready?'Calendar synced':'Reading calendar',ready]);
+  });
+}
+
+async function deliveryJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
+  const record = await transaction(db,async c => {
+    if (!await stillValid(c,job)) return;
+    const old = (await c.query<{stage:string}>('SELECT stage FROM work_jobs WHERE id=$1',[job.id])).rows[0];
+    if (old.stage === 'Sending') {
+      await complete(c,job,'partial','Delivery uncertain',{status:'delivery_unknown'});
+      return;
+    }
+    const row = (await c.query(`SELECT b.brief_id,t.chat_id FROM bookmarks b JOIN accounts a ON a.id=b.owner
+      LEFT JOIN telegram_chats t ON t.user_id=a.telegram_user_id WHERE b.owner=$1 AND b.id=$2`,[job.owner,job.input.bookmark_id])).rows[0];
+    if (!row?.chat_id) {
+      await complete(c,job,'done','Saved in BeforeHi',{status:'no_private_chat'});
+      return;
+    }
+    const view = await briefView(c,job.owner,row.brief_id);
+    if (view.answer.outcome === 'unavailable') {
+      await complete(c,job,'failed','Source disconnected',null);
+      return;
+    }
+    await c.query("UPDATE work_jobs SET stage='Sending' WHERE id=$1 AND lease=$2",[job.id,job.lease]);
+    return {id:Number(row.chat_id)};
+  });
+  if (!record) return;
+  let message: number | undefined;
+  let state = 'delivery_unknown';
+  try {
+    message = await sendBotMessage(config,record.id,'Your saved card is ready in BeforeHi.',config.origin ? {
+      text:'Open saved card',url:config.origin.replace(/\/$/,'') + '/mini.html?saved=' + job.input.bookmark_id,
+    } : undefined);
+    state = 'sent';
+  } catch (error) { if ((error as {rejected?:boolean}).rejected) state = 'failed'; }
+  await transaction(db,async c => {
+    if (await stillValid(c,job)) await complete(c,job,state==='sent'?'done':state==='failed'?'failed':'partial','Delivery finished',
+      {status:state,message_id:message});
+  });
+}
+
+export async function runBeforehiOne(db: Pool,config = beforehiConfig(),services = privateWork) {
+  const job = await acquire(db);
+  if (!job) return false;
+  const started = performance.now();
+  let outcome = 'complete';
+  const heartbeat = setInterval(() => void db.query(`UPDATE work_jobs SET lease_until=now()+interval '90 seconds'
+    WHERE id=$1 AND lease=$2 AND state='running'`,[job.id,job.lease]).catch(()=>{}),20_000);
+  try {
+    if (job.attempts > 3 && job.kind !== 'delivery') throw Error('Attempt limit.');
+    if (job.kind === 'calendar') await calendarJob(db,job,config,services);
+    else if (job.kind === 'event') await eventJob(db,job,config);
+    else if (job.kind === 'brief' && job.input.chat) await chatJob(db,job,config);
+    else if (job.kind === 'brief') await briefJob(db,job,services);
+    else await deliveryJob(db,job,config);
+  } catch {
+    outcome = 'degraded';
+    await transaction(db,async c => {
+      if (!await stillValid(c,job)) return;
+      if (job.kind === 'calendar') {
+        await c.query("UPDATE connections SET coverage='partial' WHERE id=$1",[job.connection_id]);
+        await c.query(`UPDATE work_jobs SET state='queued',stage='Calendar temporarily unavailable',
+          lease=NULL,lease_until=NULL,attempts=0,run_after=now()+interval '5 minutes' WHERE id=$1 AND lease=$2`,[job.id,job.lease]);
+        return;
+      }
+      if (job.kind === 'event' || job.kind === 'brief') {
+        const title = job.kind === 'event' ? 'Public programme unavailable' : 'Brief temporarily unavailable';
+        const answer:Answer = {answer_id:randomUUID(),outcome:'partial',hud:title,
+          detail:'The source did not respond. Try again or use a published programme.',evidence:[],missing:['provider_unavailable']};
+        await putBrief(c,job.owner,job.connection_id,'',title,answer);
+        await complete(c,job,'partial',title,{brief_id:answer.answer_id});
+        return;
+      }
+      await complete(c,job,'partial','Delivery uncertain',{status:'delivery_unknown'});
+    });
+  } finally {
+    clearInterval(heartbeat);
+    if(job.connection_id) await db.query(`UPDATE work_jobs j SET state='cancelled',stage='Source disconnected',lease=NULL,lease_until=NULL,result=NULL
+      WHERE j.id=$1 AND j.lease=$2 AND NOT EXISTS(
+        SELECT 1 FROM connections c WHERE c.id=j.connection_id AND c.owner=j.owner AND ${grantActive})`,
+    [job.id,job.lease]);
+    if (process.env.BEFOREHI_LOG === 'structured') structuredLog(outcome==='complete'?'info':'warn','worker.job',
+      {trace:job.id,kind:job.kind,outcome,attempt:job.attempts,ms:performance.now()-started});
+  }
+  return true;
+}

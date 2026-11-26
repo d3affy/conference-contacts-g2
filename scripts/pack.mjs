@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const manifestPath = resolve(root, 'app.json');
-const api = (process.env.VITE_API_BASE_URL ?? loadEnv('production',root,'VITE_').VITE_API_BASE_URL ?? '').trim();
+const offline = process.argv.includes('--offline');
+const api = offline ? '' : (process.env.VITE_API_BASE_URL ?? loadEnv('production',root,'VITE_').VITE_API_BASE_URL ?? '').trim();
 const domains = [];
 if (api) {
   let url;
@@ -21,7 +22,7 @@ const generatedManifest = resolve(root, 'artifacts', 'app.json');
 
 function run(command, args) {
   return new Promise((ok, fail) => {
-    const p = spawn(command, args, { cwd: root, stdio: 'inherit', shell: false });
+    const p = spawn(command, args, { cwd: root, stdio: 'inherit', shell: false, env:{...process.env,VITE_API_BASE_URL:api} });
     p.on('error', fail); p.on('exit', code => code ? fail(new Error(`${command} exited ${code}`)) : ok());
   });
 }
@@ -30,4 +31,5 @@ await run(process.execPath,[resolve(root,'node_modules/vite/bin/vite.js'),'build
 if (!existsSync(resolve(root, 'dist', 'index.html'))) throw new Error('Vite build did not produce dist/index.html');
 await mkdir(resolve(root, 'artifacts'), { recursive: true });
 await writeFile(generatedManifest, JSON.stringify(manifest, null, 2) + '\n');
-await run(process.execPath, [resolve(root,'node_modules/@evenrealities/evenhub-cli/main.js'),'pack', generatedManifest, resolve(root, 'dist'), '-o', resolve(root, 'artifacts', 'conference-contacts-g2.ehpk'), '--sdk-ver', '0.0.16']);
+const label = api ? 'beforehi-live.ehpk' : 'beforehi-offline.ehpk';
+await run(process.execPath, [resolve(root,'node_modules/@evenrealities/evenhub-cli/main.js'),'pack', generatedManifest, resolve(root, 'dist'), '-o', resolve(root, 'artifacts', label), '--sdk-ver', '0.0.16']);

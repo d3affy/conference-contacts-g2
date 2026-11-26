@@ -1,0 +1,216 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { Pool } from 'pg';
+import type { BeforehiConfig } from './config.ts';
+import { authenticate, lockPrincipal, receipt, telegramOnly } from './accounts.ts';
+import type { Principal } from './accounts.ts';
+import { telegramSession } from './auth-telegram.ts';
+import { allowUsage, digest, transaction } from './db.ts';
+import { chooseTransfer, confirmPairing, pairingStatus, startPairing, unlinkInstallation } from './pairing.ts';
+import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listHistory, pageLimit, pinBookmark, removeHistory, saveBookmark } from './personal.ts';
+import { field, fields, idField, problem } from './input.ts';
+import { receiveUpdate } from './telegram-bot.ts';
+import { disconnect, finishCalendar, listConnections, listMeetings, startCalendar } from './calendar.ts';
+import { importData } from './imports.ts';
+import { directorySearch, selectCandidate, startBrief, viewJob } from './briefs.ts';
+import { chatTurns,readPreferences,recentChat,savePreferences,startChat } from './chat.ts';
+
+type Id = {Params: {id: string}};
+type Page = {Querystring: {limit?: string; cursor?: string}};
+
+export async function beforehiApi(app: FastifyInstance, db: Pool, config: BeforehiConfig) {
+  const pairingSecret = () => {
+    const key = config.pairingSecret ?? config.botToken;
+    if (!key) throw problem(503, 'Device linking is unavailable.');
+    return key;
+  };
+  async function limit(key: string, maximum: number) {
+    if (!await allowUsage(db, key, maximum)) throw problem(429, 'Too many attempts. Try later.');
+  }
+  app.post('/auth/telegram', {bodyLimit: 12_000}, async req => {
+    if (!config.botToken) throw problem(503, 'Telegram sign-in is unavailable.');
+    await limit('telegram:ip:' + digest(req.ip), 120);
+    return telegramSession(db, field(fields(req.body).initData, 8192, 'Telegram authorization'), config.botToken);
+  });
+  app.post('/telegram/webhook', {bodyLimit: 64_000}, async req => {
+    await receiveUpdate(db, config, req.headers['x-telegram-bot-api-secret-token'], req.body);
+    return {ok: true};
+  });
+  app.get<{Querystring: {state?: string; code?: string; error?: string}}>('/calendar/callback', async (req, reply) => {
+    const connected = await finishCalendar(db, config, req.query);
+    return reply.header('Referrer-Policy','no-referrer').header('Content-Security-Policy',"default-src 'none'; base-uri 'none'")
+      .type('text/html; charset=utf-8').send('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>BeforeHi Calendar</title><p>' +
+        (connected ? 'Calendar connected. Return to BeforeHi in Telegram to prepare for your next meeting.'
+          : 'Calendar connection cancelled. You can continue in BeforeHi.') + '</p></html>');
+  });
+
+  await app.register(async api => {
+    const principals = new WeakMap<FastifyRequest, Principal>();
+    const principal = (req: FastifyRequest) => principals.get(req)!;
+    api.addHook('preHandler', async req => {
+      principals.set(req, await authenticate(db, req.headers.authorization));
+    });
+
+    api.get('/session', async req => {
+      const p = principal(req);
+      const account = await db.query<{linked: boolean; devices: number}>(`SELECT telegram_user_id IS NOT NULL AS linked,
+        (SELECT count(*)::int FROM account_installations WHERE account_id=$1) AS devices FROM accounts WHERE id=$1`, [p.account]);
+      return { channel: p.channel, linked: account.rows[0].linked, devices: account.rows[0].devices };
+    });
+    api.get('/calendar/connect', async req => {
+      const p = principal(req);
+      await limit('calendar:connect:' + p.account, 12);
+      return startCalendar(db, p, config);
+    });
+    api.get('/connections', req => listConnections(db, principal(req).account));
+    api.get('/meetings', req => listMeetings(db, principal(req).account));
+    api.post('/imports', {bodyLimit:1_300_000}, async (req, reply) => {
+      const p = principal(req);
+      await limit('imports:' + p.account, 20);
+      return reply.code(202).send(await importData(db, p, req.body));
+    });
+    api.get<{Querystring:{q?:string;kind?:string;context_id?:string}}>('/directory', req => directorySearch(db, principal(req),
+      field(req.query.q,120,'search'), req.query.kind ?? 'person', req.query.context_id ? idField(req.query.context_id) : undefined));
+    api.post('/demo', {bodyLimit:2048}, async (req, reply) => {
+      if (process.env.BEFOREHI_DEMO !== '1' || !config.origin) throw problem(404,'Demo unavailable.');
+      const p = principal(req);
+      const body = fields(req.body);
+      const goal = field(body.goal ?? 'Show the programme',600,'goal');
+      const key = field(body.client_request_id,100,'request key');
+      await limit('demo:' + p.account, 30);
+      const result = await transaction(db,async c => {
+        await lockPrincipal(c,p);
+        return receipt(c,p.account,'demo',key,{goal},async () => {
+          const job = randomUUID();
+          await c.query("INSERT INTO work_jobs(id,owner,kind,input_key,input) VALUES($1,$2,'event',$3,$4)",
+            [job,p.account,'demo:' + key,{demo:true,goal}]);
+          return {job_id:job};
+        });
+      });
+      return reply.code(202).send(result);
+    });
+    api.delete<Id>('/connections/:id', async (req, reply) => {
+      await disconnect(db, principal(req), idField(req.params.id), config);
+      return reply.code(204).send();
+    });
+    api.post('/pairings', async (req, reply) => {
+      const p = principal(req);
+      await limit('pairing:start:' + p.account, 10);
+      const result = await startPairing(db, p, pairingSecret());
+      return reply.code(201).send(result);
+    });
+    api.post('/pairings/confirm', {bodyLimit: 1024}, async (req, reply) => {
+      const p = principal(req);
+      telegramOnly(p);
+      const bucket = Math.floor(Date.now() / 300_000);
+      await limit('pairing:attempt:' + p.account + ':' + bucket, 5);
+      await limit('pairing:attempt-ip:' + digest(req.ip) + ':' + bucket, 20);
+      const result = await confirmPairing(db, p, field(fields(req.body).code, 8, 'link code'), pairingSecret());
+      return reply.code(result.status === 'linked' ? 200 : 409).send(result);
+    });
+    api.get<Id>('/pairings/:id', req => pairingStatus(db, principal(req), idField(req.params.id)));
+    api.post<Id>('/pairings/:id/legacy-choice', {bodyLimit: 2048}, async req => {
+      const body = fields(req.body);
+      return chooseTransfer(db, principal(req), idField(req.params.id), body.choice, body.revision);
+    });
+    api.delete('/pairings/current', async (req, reply) => {
+      await unlinkInstallation(db, principal(req));
+      return reply.code(204).send();
+    });
+
+    api.get<Id>('/briefs/:id', req => briefView(db, principal(req).account, idField(req.params.id)));
+    api.get('/preferences', req => readPreferences(db, principal(req).account));
+    api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
+    api.get('/chat/recent',req=>recentChat(db,principal(req).account));
+    api.get<Id & {Querystring:{before?:string}}>('/chat/threads/:id',req=>chatTurns(db,principal(req).account,idField(req.params.id),req.query.before));
+    api.post('/chat/turns',{bodyLimit:8192},async (req,reply)=>{
+      const p=principal(req);
+      await limit('chat:'+p.account,45);
+      return reply.code(202).send(await startChat(db,p,req.body));
+    });
+    api.post('/briefs', {bodyLimit:4096}, async (req, reply) => {
+      const p = principal(req);
+      await limit('brief:' + p.account, 60);
+      const result = await startBrief(db,p,req.body);
+      return reply.code(result.resolution_id ? 409 : 202).send(result);
+    });
+    api.get<Id>('/jobs/:id',req=>viewJob(db,principal(req).account,idField(req.params.id)));
+    api.post<Id>('/resolutions/:id/choice',{bodyLimit:2048},async (req,reply) => {
+      const body=fields(req.body);
+      return reply.code(202).send(await selectCandidate(db,principal(req),idField(req.params.id),
+        field(body.candidate_id,180,'person'),field(body.client_request_id,100,'request key')));
+    });
+    api.get<Page>('/bookmarks', req => listBookmarks(db, principal(req).account, pageLimit(req.query.limit), req.query.cursor));
+    api.post('/bookmarks', {bodyLimit: 2048}, async (req, reply) => {
+      const body = fields(req.body);
+      return reply.code(201).send(await saveBookmark(db, principal(req), idField(body.brief_id), field(body.client_action_id, 100, 'request key')));
+    });
+    api.patch<Id>('/bookmarks/:id', {bodyLimit: 1024}, async (req, reply) => {
+      const { pinned } = fields(req.body);
+      if (typeof pinned !== 'boolean') throw problem(400, 'Invalid saved card change.');
+      const result = await pinBookmark(db, principal(req), idField(req.params.id), pinned, bookmarkVersion(req.headers['if-match']));
+      return reply.header('ETag', '"' + result.version + '"').send(result);
+    });
+    api.delete<Id>('/bookmarks/:id', async (req, reply) => {
+      await deleteBookmark(db, principal(req), idField(req.params.id));
+      return reply.code(204).send();
+    });
+    api.post<Id>('/bookmarks/:id/deliveries',{bodyLimit:2048},async (req,reply)=>{
+      const p=principal(req);
+      const id=idField(req.params.id);
+      const key=field(fields(req.body).delivery_action_id,100,'request key');
+      await limit('delivery:' + p.account,10);
+      const result=await transaction(db,async c=>{
+        await lockPrincipal(c,p);
+        return receipt(c,p.account,'delivery',key,{id},async()=>{
+          const row=(await c.query(`SELECT a.telegram_user_id,t.chat_id FROM bookmarks b JOIN accounts a ON a.id=b.owner
+            LEFT JOIN telegram_chats t ON t.user_id=a.telegram_user_id WHERE b.owner=$1 AND b.id=$2`,[p.account,id])).rows[0];
+          if(!row) throw problem(404,'Saved card not found.');
+          if(!row.chat_id) return { status:'no_private_chat' };
+          const job=randomUUID();
+          await c.query("INSERT INTO work_jobs(id,owner,kind,input_key,input) VALUES($1,$2,'delivery',$3,$4)",[job,p.account,key,{bookmark_id:id}]);
+          return {job_id:job,status:'queued'};
+        });
+      });
+      return reply.code(202).send(result);
+    });
+
+    api.get<Page>('/history', req => listHistory(db, principal(req).account, pageLimit(req.query.limit), req.query.cursor));
+    api.delete('/history', async (req, reply) => {
+      await removeHistory(db, principal(req));
+      return reply.code(204).send();
+    });
+    api.get('/threads', async req => {
+      const { rows } = await db.query('SELECT id,created_at FROM threads WHERE owner=$1 ORDER BY created_at DESC,id DESC LIMIT 50', [principal(req).account]);
+      return { items: rows };
+    });
+    api.post('/threads', {bodyLimit: 2048}, async (req, reply) => {
+      const p = principal(req);
+      const body = fields(req.body ?? {});
+      const brief = body.brief_id === undefined ? undefined : await briefView(db, p.account, idField(body.brief_id));
+      if (brief?.answer.outcome === 'unavailable') throw problem(404, 'Brief not found.');
+      const id = randomUUID();
+      await transaction(db, async c => {
+        await lockPrincipal(c, p);
+        await c.query('INSERT INTO threads(id,owner,subject,brief_id) VALUES($1,$2,$3,$4)', [id, p.account, brief?.subject ?? '', brief?.id ?? null]);
+      });
+      return reply.code(201).send({id});
+    });
+    api.get<Id & Page>('/threads/:id/turns', async req => {
+      const id = idField(req.params.id);
+      const owner = principal(req).account;
+      if (!(await db.query('SELECT 1 FROM threads WHERE id=$1 AND owner=$2', [id, owner])).rowCount) throw problem(404, 'Conversation not found.');
+      return listHistory(db, owner, pageLimit(req.query.limit), req.query.cursor, id);
+    });
+    api.post<Id>('/threads/:id/turns',{bodyLimit:4096},async (req,reply)=>{
+      const p=principal(req);
+      await limit('brief:' + p.account,60);
+      const result=await startBrief(db,p,req.body,idField(req.params.id));
+      return reply.code(result.resolution_id ? 409 : 202).send(result);
+    });
+    api.delete<Id>('/threads/:id', async (req, reply) => {
+      await removeHistory(db, principal(req), idField(req.params.id));
+      return reply.code(204).send();
+    });
+  });
+}

@@ -1,4 +1,5 @@
 import type { Attendee, Conference, ConferenceRepository, ConferenceResults, ContactState, SearchOptions, SearchStatus } from './domain';
+import { beforehiRequest } from './beforehi-client';
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
 type FetchLike = typeof fetch;
@@ -35,6 +36,9 @@ export class HttpConferenceRepository implements ConferenceRepository {
     }
     if (!response.ok) throw new HttpRequestError(response.status);
     return response;
+  }
+  async beforehi<T>(path:string, method='GET', data?:unknown):Promise<T> {
+    return beforehiRequest<T>(this.baseUrl,await this.sessionToken(),path,method,data);
   }
   async listConferences(): Promise<Conference[]> { return await (await this.request('/conferences')).json(); }
   async listAttendees(conferenceId: string, searchId?: string): Promise<Attendee[]> {

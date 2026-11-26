@@ -23,7 +23,7 @@ export interface EventInfo {
   city: string;
   timezone: string;
 }
-export interface Evidence { url: string; label: string; quote: string; retrievedAt?:string }
+export interface Evidence { url: string; label: string; quote: string; retrievedAt?:string; publishedAt?:string }
 export interface Candidate {
   id: string;
   name: string;

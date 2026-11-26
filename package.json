@@ -17,7 +17,9 @@
     "@evenrealities/even_hub_sdk": "0.0.16",
     "@fastify/cors": "^11.4.3",
     "cheerio": "^1.1.2",
+    "csv-parse": "7.0.3",
     "fastify": "^5.12.8",
+    "ical.js": "2.2.1",
     "pg": "^8.23.1",
     "qrcode": "^1.5.4"
   },

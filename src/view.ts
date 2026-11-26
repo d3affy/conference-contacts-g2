@@ -1,5 +1,6 @@
 import type { Conference, ContactState, GoalMatch, Person, ResultsSummary, SearchChoice } from './domain';
 import type { SavedAgenda } from './saved-agenda';
+import type { GlassesAction, GlassesView } from './glasses-assistant';
 
 export type Mode = 'events' | 'people' | 'saved';
 export type Handoff = 'none' | 'note' | 'telegram' | 'evidence' | 'refine';
@@ -7,10 +8,11 @@ export type Action = 'choose' | 'open-saved-conference' | 'prev' | 'next' | 'sav
   | 'meet' | 'unmeet' | 'note' | 'edit-note' | 'telegram' | 'evidence' | 'recipient' | 'close-handoff' | 'retry'
   | 'search' | 'choose-search' | 'voice' | 'transcript' | 'edit-transcript' | 'dismiss-voice'
   | 'profile' | 'cancel-search' | 'dismiss-search' | 'resume-search'
-  | 'refine' | 'refine-search' | 'browse-public' | 'back-to-matches' | 'agenda' | 'close-agenda';
+  | 'refine' | 'refine-search' | 'browse-public' | 'back-to-matches' | 'agenda' | 'close-agenda' | GlassesAction;
 export type Act = (action: Action, personOrEventId?: string, value?: string) => void;
 
 export interface PhoneView extends ContactState {
+  beforehi?: GlassesView;
   events: Conference[];
   eventId: string;
   person: Person | null;

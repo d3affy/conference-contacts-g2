@@ -1,14 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { directory } from './db.ts';
-import { resolveEvents, collectEvent, enrichProfiles } from './discovery.ts';
+import { collectPublicEvent } from './discovery.ts';
 import { matchEventTitle, matchesEventEdition } from './event-search.ts';
-import { parseIntent } from './models.ts';
+import { localIntent } from './models.ts';
 import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
-import { lumaUrl } from './luma.ts';
+import { fetchLuma, lumaUrl } from './luma.ts';
 import type { EventInfo, Intent } from './types.ts';
 
-export const research = {parseIntent,resolveEvents,collectEvent,enrichProfiles,normalizeFacets,rankPeople};
+// Legacy clients still use the public directory; their requests cannot bypass the BeforeHi spend ledger.
+const noRankingModel = async () => { throw Error('Deterministic ranking.'); };
+export const research = {
+  parseIntent: async (query: string, profile: string) => localIntent(query,profile),
+  resolveEvents: async (intent: Intent) => intent.eventUrl ? [(await fetchLuma(intent.eventUrl)).event] : [],
+  collectEvent: collectPublicEvent,
+  enrichProfiles: async (_: unknown[]) => ({verified: [], deferred: []}),
+  normalizeFacets,
+  rankPeople: (people: Parameters<typeof rankPeople>[0], intent: Intent, profile: string) => rankPeople(people,intent,profile,noRankingModel),
+};
 export async function runOne(db:Pool, services=research) {
   const lease=randomUUID();
   const claim=await db.query(`WITH candidate AS (SELECT id FROM searches WHERE status='queued' OR
@@ -48,7 +57,7 @@ export async function runOne(db:Pool, services=research) {
           .sort((a,b)=>b.start.localeCompare(a.start) || a.id.localeCompare(b.id));
       }
       // A title can recur across editions. Include public web results when the provider is available.
-      if (!options.length || (!url && process.env.EXA_API_KEY)) {
+      if (!options.length) {
         try { options.push(...await services.resolveEvents(intent)); } catch(error) { if (!options.length) throw error; }
       }
       const edition={city:url?'':requested.city,date:requested.date};

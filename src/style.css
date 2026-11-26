@@ -251,3 +251,9 @@ button:focus-visible { outline: 2px solid #176b59; outline-offset: 3px; }
 #copy-status { margin-top: 8px; }
 #copy-status:empty { display: none; }
 .handoff-panel button:disabled { opacity: .6; cursor: default; }
+.beforehi-launch { margin-bottom: .6rem; }
+.beforehi-panel { display: grid; gap: .9rem; margin: 1.4rem auto; max-width: 37rem; padding: 1rem; }
+.beforehi-panel > * { margin: 0; }
+.beforehi-panel .beforehi-code { font: 700 1.75rem/1.25 ui-monospace, monospace; letter-spacing: .18em; }
+.beforehi-panel form { display: grid; gap: .6rem; }
+.beforehi-panel input { display: block; width: 100%; }

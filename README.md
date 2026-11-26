@@ -1,10 +1,18 @@
-# Conference networking · Even G2
+# BeforeHi · Even G2
 
-Conference networking app for Even G2. Say the event and who you want to meet, review a shortlist on the glasses, and save contacts or notes. A live API and worker import public event evidence into PostgreSQL. The offline demo contains three fictional conferences.
+BeforeHi helps you prepare for a meeting and find people in a public event programme. A Fastify API and PostgreSQL worker prepare briefs with source links and share saved cards between linked Even G2 glasses and a Telegram Mini App. The offline demo contains three fictional conferences.
+
+## Telegram Mini App
+
+Open the test bot and choose **Open BeforeHi**. Continue without Calendar or Luma. In **Chat** type a name or question, or try the demo programme. A sourced response can open as a brief under **Cards**. Save or pin the card and choose **Ask a follow-up** to return to the conversation. In the live G2 package, open **BeforeHi · meetings & Telegram → Link Telegram**, then enter the eight-digit code in the Mini App settings. Linked glasses can continue the latest conversation.
+
+Google Calendar uses optional read-only OAuth. Public Luma searches use the public programme and visible professional profiles. The demo programme and its primary source page are fictional.
+
+See the [implementation and evaluation report](docs/beforehi-implementation-and-evals.md) for the two Terra runtimes, paired scenarios, results, and follow-up work.
 
 ## Running in the simulator
 
-You need Node.js 22.12+ or 24 and npm. In the project directory, install the dependencies and start the local frontend.
+Use Node.js 24, npm and the official Even Hub simulator. In the project directory, install dependencies and start the local frontend.
 
 ```sh
 npm ci
@@ -54,3 +62,13 @@ Follow [the live setup guide](docs/live-setup.md) to start the API and worker, c
 The service shares public event and profile evidence between searches. Each installation has a private profile, ranked lists, notes, and saved contacts. Clearing its browser storage removes its access token. Public event listings describe scheduled or self-announced participation.
 
 Run `npm test`, `npm run typecheck:server`, and `npm run build`. Set `TEST_DATABASE_URL` to a test PostgreSQL database to include the isolated integration suite.
+
+## Dependencies and provider APIs
+
+BeforeHi uses the Even Hub SDK, Fastify, PostgreSQL via node-postgres, Cheerio, Vite, TypeScript, QRCode, ical.js (MPL-2.0) and CSV Parse (MIT). Telegram Bot API, Google Calendar, public Luma pages, Exa, GetXAPI, OpenAI Responses and Web Search, and Deepgram provide optional live integrations. A server-installed, isolated Codex CLI can use the same research tools with `gpt-6.1-terra`. People Data Labs is an optional professional-profile enrichment provider. Server credentials are loaded at runtime. The G2 package and Telegram assets contain only public client settings.
+
+The MIT-licensed Even Hub SDK is included in the client bundle. The Even Hub CLI is a separately installed build tool, and the optional Codex CLI is a separately installed runtime. Dependency licenses and notices accompany their respective packages.
+
+## Build-week provenance
+
+The earliest commit in this repository is dated November 24, 2026. Mark reports that project work began during build week, which started November 23. Build-week work includes the G2 networking client and offline programme, the Luma event search, the shared Telegram and G2 meeting briefs, and the agent and evaluations described in this repository.

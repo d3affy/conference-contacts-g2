@@ -14,6 +14,23 @@ A public Luma event URL works without paid provider keys. OpenAI powers voice tr
 
 Event imports are shared for six hours. The next search rechecks known public profiles last verified 24 hours ago or earlier. After an unsuccessful profile check, the previous evidence remains available and a new search can retry after an hour. Event search uses only public organizer listings and attributed public announcements. The HUD shows a published session time when available. Results are capped at ten. Goals, saved cards and notes belong to the installation that created them.
 
+## Mini App research
+
+Set `BEFOREHI_ORIGIN` to the public HTTPS origin and configure the Telegram bot token, webhook secret and Mini App menu. Build with the public `VITE_API_BASE_URL` and `VITE_TELEGRAM_BOT_USERNAME`. With PostgreSQL migrated, the worker can research free-form messages for linked Telegram accounts when `BEFOREHI_PAID=1`. Configure `OPENAI_API_KEY` for Terra 6.1 and hosted Web Search, `EXA_API_KEY` for public searches and source excerpts, and `GETXAPI_API_KEY` for public X. The licensed People Data Labs lookup also requires `PDL_API_KEY` and the contracted cost per match in `BEFOREHI_PDL_MICRO_USD`.
+
+`BEFOREHI_RESEARCH_RUNTIME=responses` defaults to the direct Responses loop. For Codex, set it to `codex` and set `BEFOREHI_CODEX_SOCKET=/run/beforehi-agent/runner.sock`. Both use the application tool registry, the same validation and one spend ledger. The Mini App setting overrides the deployment default. Codex may hand the turn to Responses when its runner fails. The chat shows the runtime that answered.
+
+### Isolated Codex runner on Linux
+
+The [installer](../scripts/install-codex-runner-linux.sh) targets systemd on Linux x86-64, with the application running as `beforehi`. Set up a staging directory with these files:
+
+- `runtime/codex-pkg/openai-codex-0.172.0-linux-x64.tgz` from the official `@openai/codex@0.172.0-linux-x64` npm release. The installer validates its SHA‑512.
+- A trusted Node.js 24 binary at `runtime/node/bin/node`.
+- [The BeforeHi runner](../server/runtime/codex-runner.mjs) copied as `run/codex-agent.mjs`.
+- `run/codex-models.json` containing the `gpt-6.1-terra` record only, with `tool_mode` set to `direct`. The [tagged upstream catalog](https://raw.githubusercontent.com/openai/codex/rust-v0.172.0/codex-rs/models-manager/models.json) has SHA‑256 `d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068`. Verify it before extracting the record.
+
+Run the installer as an administrator with the SHA‑256 of the staged runner, the SHA‑256 of the staged catalog, and the absolute staging directory, in that order. The installer creates a dedicated unprivileged socket service and runs a self-test for filesystem and network isolation. The worker account needs write access to the gateway directory created by the installer. Keep provider credentials in the worker's environment. Use a real tool-call smoke test before upgrading the pinned Codex build because the App Server dynamic tool interface is experimental. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+
 ## Local demo
 
 Run `npm install`, then `npm run dev`. With no `VITE_API_BASE_URL`, the app uses its deterministic local demo repository. To exercise the live API locally, set `VITE_API_BASE_URL=http://localhost:8787/api` and run the API/worker first.

@@ -3,8 +3,14 @@ import cors from '@fastify/cors';
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { install, digest, allowUsage } from './db.ts';
-import { transcribeWav } from './models.ts';
+import { meteredStt } from './deepgram.ts';
 import type { EventInfo } from './types.ts';
+import { beforehiApi } from './beforehi-api.ts';
+import { beforehiConfig } from './config.ts';
+import type { BeforehiConfig } from './config.ts';
+import { structuredLog } from './logs.ts';
+import { serveBuild } from './static.ts';
+import { paidInstallation } from './budget.ts';
 
 const defaults = { saved:false, met:false, note:'', recipient:'' };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,18 +30,33 @@ export function validWav(b:Buffer) {
     && b.readUInt32LE(28)===32000 && b.readUInt16LE(32)===2 && b.readUInt16LE(34)===16 && b.toString('ascii',36,40)==='data'
     && b.readUInt32LE(40)===b.length-44 && (b.length-44)%2===0;
 }
-export async function buildApi(db:Pool, stt=transcribeWav) {
-  const app=Fastify({bodyLimit:2_000_000,logger:false});
+export async function buildApi(db:Pool, stt=meteredStt(db), config: BeforehiConfig = beforehiConfig()) {
+  const app=Fastify({bodyLimit:2_000_000,logger:false,trustProxy:['127.0.0.1/32','::1/128'],genReqId:()=>randomUUID(),requestIdHeader:false});
   const origins=(process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173').split(',').map(s=>s.trim());
-  await app.register(cors,{origin:origins,methods:['GET','POST','PATCH','PUT','OPTIONS'],allowedHeaders:['authorization','content-type']});
+  await app.register(cors,{origin:origins,methods:['GET','POST','PATCH','PUT','DELETE','OPTIONS'],
+    allowedHeaders:['authorization','content-type','if-match'],exposedHeaders:['etag']});
+  app.addHook('onRequest', async (req, reply) => {
+    if (/^\/api(?:[/?]|$)/.test(req.url)) reply.header('Cache-Control','private, no-store');
+  });
+  if (process.env.BEFOREHI_LOG === 'structured') app.addHook('onResponse', async (req, reply) => {
+    if (req.routeOptions.url === '/health') return;
+    structuredLog(reply.statusCode >= 500 ? 'error' : reply.statusCode >= 400 ? 'warn' : 'info', 'api.response',
+      {trace:req.id,route:req.routeOptions.url,method:req.method,status:reply.statusCode,ms:reply.elapsedTime});
+  });
   app.addContentTypeParser('audio/wav',{parseAs:'buffer'},(_req,body,done)=>done(null,body));
   app.setErrorHandler((err,_,reply)=>{
     const status=(err as {statusCode?:number}).statusCode??500;
     reply.code(status).send({error:status>=500 && status!==503 ? 'Service unavailable.' : (err as Error).message});
   });
   app.get('/health',async()=>{ await db.query('SELECT 1'); return {ok:true}; });
+  app.get('/healthz',async(req,reply)=>{
+    await db.query('SELECT 1');
+    return reply.header('Cache-Control','no-store').send({ok:true,service:'beforehi',release:process.env.BEFOREHI_RELEASE || 'local'});
+  });
+  if (process.env.BEFOREHI_DIST) serveBuild(app,process.env.BEFOREHI_DIST);
   async function quota(key:string,limit:number) { if (!await allowUsage(db,key,limit)) throw problem(429,'Hourly limit reached. Try later.'); }
   app.post('/api/sessions',async(req,reply)=>{ await quota('install:'+digest(req.ip),30); reply.code(201); return install(db); });
+  await app.register(async v1 => beforehiApi(v1, db, config), {prefix:'/api/v1'});
   await app.register(async api=>{
     api.decorateRequest('owner','');
     const owner=(r:unknown)=>(r as {owner:string}).owner;
@@ -50,10 +71,13 @@ export async function buildApi(db:Pool, stt=transcribeWav) {
     api.put('/profile',async(req)=>{const text=textBody(req.body,1600); await db.query('UPDATE installations SET profile=$2 WHERE id=$1',[owner(req),text]); return {text};});
     api.post('/transcriptions',async(req)=>{
       const body=req.body as Buffer;
-      if (!validWav(body)) throw problem(400,'Expected mono 16 kHz PCM WAV, up to one minute.');
-      await quota('voice:'+owner(req),30); await quota('all:voice',300);
-      try { const text=await stt(body); if (!text.trim()) throw Error(); return {text}; }
-      catch { throw problem(503,'Transcription unavailable. Type or paste your request on the phone.'); }
+      try {
+        if (!validWav(body)) throw problem(400,'Expected mono 16 kHz PCM WAV, up to one minute.');
+        if (process.env.BEFOREHI_PAID==='1' && !await paidInstallation(db,owner(req))) throw problem(403,'Link Telegram before using live voice.');
+        await quota('voice:'+owner(req),30); await quota('all:voice',300);
+        try { const text=await stt(body); if (!text.trim()) throw Error(); return {text}; }
+        catch { throw problem(503,'Transcription unavailable. Type or paste your request on the phone.'); }
+      } finally { if (Buffer.isBuffer(body)) body.fill(0); }
     });
     api.post('/searches',async(req,reply)=>{
       const options = req.body as { eventId?: unknown; mode?: unknown } | null;

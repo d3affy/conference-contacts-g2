@@ -2,7 +2,9 @@ import './style.css';
 import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
 import { connectHud } from './hud';
 import { LocalConferenceRepository } from './local-repository';
-import { createRepository } from './http-repository';
+import { createRepository, HttpConferenceRepository } from './http-repository';
+import { GlassesAssistant } from './glasses-assistant';
+import type { GlassesAction } from './glasses-assistant';
 import { renderPhone } from './phone';
 import { ConferenceSession, type SearchCheckpoint } from './session';
 import { readTabState, writeTabState } from './tab-storage';
@@ -22,20 +24,36 @@ const checkpoint: SearchCheckpoint = {
   write(job) { writeTabState(searchKey, job ? JSON.stringify(job) : undefined); },
 };
 const session = new ConferenceSession(repository, draw, checkpoint);
-const act: Act = (action, id, value) => { void session.act(action, id, value); };
+const assistant=repository instanceof HttpConferenceRepository ? new GlassesAssistant(repository,draw) : undefined;
+const act: Act = (action, id, value) => {
+  if(action.startsWith('bh-')) void assistant?.act(action as GlassesAction,id,value);
+  else void session.act(action, id, value);
+};
 let device = 'On phone';
 let refreshHud: (() => void) | undefined;
-const currentView = () => session.view(device);
+const currentView = () => ({...session.view(device),beforehi:assistant?.snapshot()});
+
+function phone() {
+  if(assistant?.snapshot().active) {assistant.render(root);return;}
+  renderPhone(root,currentView(),act);
+  if(!assistant) return;
+  const launch=document.createElement('button');
+  launch.type='button';
+  launch.textContent='BeforeHi · meetings and Telegram';
+  launch.className='quiet-button beforehi-launch';
+  launch.addEventListener('click',()=>act('bh-open'));
+  root.prepend(launch);
+}
 
 function draw(target?: 'hud') {
-  if (target !== 'hud') renderPhone(root, currentView(), act);
+  if (target !== 'hud') phone();
   refreshHud?.();
 }
 
 void session.start();
 void waitForEvenAppBridge().then(bridge => connectHud(bridge, currentView, act, status => {
   device = status;
-  renderPhone(root, currentView(), act);
+  phone();
 }, repository.transcribe?.bind(repository))).then(refresh => {
   refreshHud = refresh;
   refresh();

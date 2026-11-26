@@ -131,6 +131,12 @@ export async function collectEvent(event:EventInfo):Promise<Candidate[]> {
   const extras=await Promise.allSettled([linkedLumaInvestors(page),fromWeb(event),fromX(event),otherAgendaNames(event,page.agenda,page.people)]);
   return [...page.people,...extras.flatMap(r=>r.status==='fulfilled'?r.value:[])];
 }
+
+export async function collectPublicEvent(event: EventInfo): Promise<Candidate[]> {
+  const page = await fetchLuma(event.url);
+  const linked = await linkedLumaInvestors(page).catch(() => []);
+  return [...new Map([...page.people, ...linked].map(person => [person.id, person])).values()];
+}
 export async function enrichProfiles(candidates:Candidate[]):Promise<ProfileChecks> {
   if (!process.env.EXA_API_KEY) return {verified:[],deferred:[]};
   const output = new Map<string,Candidate>();

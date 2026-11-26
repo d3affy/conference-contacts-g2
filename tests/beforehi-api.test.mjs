@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { after, before, test } from 'node:test';
+import pg from 'pg';
+import { buildApi } from '../server/api.ts';
+import { digest, migrate } from '../server/db.ts';
+import { runBeforehiOne } from '../server/beforehi-work.ts';
+import { ResearchBudget, reserve, settle } from '../server/budget.ts';
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+const enabled = { skip: !databaseUrl };
+const botToken = '123456:synthetic-test-secret';
+let admin, db, api, schema, config;
+const googleFeeds = new Map();
+const googleCode = new Map();
+const botPosts = [];
+const prefix = '/api/v1';
+
+before(async () => {
+  if (!databaseUrl) return;
+  schema = 'test_' + randomUUID().replaceAll('-', '');
+  admin = new pg.Pool({ connectionString: databaseUrl });
+  await admin.query('CREATE SCHEMA ' + schema);
+  const url = new URL(databaseUrl);
+  url.searchParams.set('options', '-c search_path=' + schema);
+  db = new pg.Pool({ connectionString: url.toString() });
+  await migrate(db);
+  config = {
+    botToken, webhookSecret: 'synthetic_hook', origin: 'https://app.example.test',
+    googleClientId: 'google-synthetic', googleClientSecret: 'secret',
+    googleRedirectUri: 'http://127.0.0.1:8787/api/v1/calendar/callback',
+    encryptionKey: randomBytes(32).toString('base64url'),
+    fetcher: async (url, options) => {
+      const target = new URL(url);
+      if (target.hostname === 'api.telegram.org') {
+        botPosts.push(JSON.parse(options.body));
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      if (target.hostname === 'oauth2.googleapis.com') {
+        const form = new URLSearchParams(options.body);
+        if (target.pathname === '/revoke') return Response.json({});
+        if (form.get('grant_type') === 'authorization_code') {
+          googleCode.set(form.get('code'), form.get('code_verifier'));
+          return Response.json({refresh_token: 'synthetic-refresh', scope: 'https://www.googleapis.com/auth/calendar.events.readonly'});
+        }
+        assert.equal(form.get('refresh_token'), 'synthetic-refresh');
+        return Response.json({access_token: 'synthetic-access'});
+      }
+      assert.equal(target.hostname, 'www.googleapis.com');
+      const key = target.searchParams.get('pageToken') ?? target.searchParams.get('syncToken') ?? (target.searchParams.has('timeMin') ? 'window' : 'initial');
+      const found = googleFeeds.get(key);
+      return Response.json(found?.data ?? {}, { status: found?.status ?? 200 });
+    },
+  };
+  api = await buildApi(db, async () => 'Who is next?', config);
+});
+
+after(async () => {
+  await api?.close();
+  await db?.end();
+  if (admin) {
+    await admin.query('DROP SCHEMA IF EXISTS ' + schema + ' CASCADE');
+    await admin.end();
+  }
+});
+
+function signedInit(user, age = 0) {
+  const params = new URLSearchParams({
+    auth_date: String(Math.floor(Date.now() / 1000) - age),
+    query_id: randomUUID(),
+    user: JSON.stringify({ id: user, first_name: 'Synthetic' }),
+  });
+  const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const check = [...params].sort(([a], [b]) => a < b ? -1 : 1).map(([key, value]) => key + '=' + value).join('\n');
+  params.set('hash', createHmac('sha256', secret).update(check).digest('hex'));
+  return params.toString();
+}
+
+const request = (method, path, token, payload, headers = {}) => api.inject({
+  method, url: prefix + path, headers: token ? { ...headers, authorization: 'Bearer ' + token } : headers, payload,
+});
+
+test('chat queues a complete new-name question, tolerates retries and isolates pending turns', enabled, async () => {
+  const signed = async user => {
+    const response = await request('POST','/auth/telegram',undefined,{initData:signedInit(user)});
+    assert.equal(response.statusCode,200);
+    return response.json().token;
+  };
+  const owner=await signed(7995301), other=await signed(7995302);
+  const message='I see Veyla Oswick on the programme. What does she do now, and could we talk about robotics?';
+  const payload={message,client_request_id:randomUUID()};
+  const initial=await request('POST','/chat/turns',owner,payload);
+  assert.equal(initial.statusCode,202);
+  const {thread_id,job_id}=initial.json();
+  assert.deepEqual((await request('POST','/chat/turns',owner,payload)).json(),{thread_id,job_id});
+  const pending=await request('GET','/chat/threads/'+thread_id,owner);
+  assert.equal(pending.json().items[0].question,message);
+  assert.equal(pending.json().items[0].state,'queued');
+  assert.equal((await request('GET','/chat/threads/'+thread_id,other)).statusCode,404);
+  assert.equal((await request('POST','/chat/turns',other,{...payload,thread_id})).statusCode,404);
+  await runBeforehiOne(db,config);
+  const completed=(await request('GET','/chat/threads/'+thread_id,owner)).json();
+  assert.equal(completed.items.length,1);
+  assert.equal(completed.items[0].question,message);
+  assert.ok(completed.items[0].brief.answer.missing.includes('external_search_unavailable'));
+});
+
+async function telegram(id) {
+  const response = await request('POST', '/auth/telegram', null, { initData: signedInit(id) });
+  assert.equal(response.statusCode, 200, response.body);
+  return response.json().token;
+}
+
+test('Telegram rejects expiry, tampering and replay, and does not cache an authenticated response', enabled, async () => {
+  const valid = signedInit(101);
+  assert.equal((await request('POST', '/auth/telegram', null, { initData: valid.replace('Synthetic', 'Tampered') })).statusCode, 401);
+  assert.equal((await request('POST', '/auth/telegram', null, { initData: signedInit(101, 901) })).statusCode, 401);
+  const accepted = await request('POST', '/auth/telegram', null, { initData: valid });
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.equal(accepted.headers['cache-control'], 'private, no-store');
+  assert.equal((await request('POST', '/auth/telegram', null, { initData: valid })).statusCode, 401);
+});
+
+test('pairing is atomically claimed, bookmarks are idempotent, and a second tenant cannot read them', enabled, async () => {
+  const [a, b, installed] = await Promise.all([telegram(201), telegram(202), api.inject({ method: 'POST', url: '/api/sessions' })]);
+  const g2 = installed.json().token;
+  const started = await request('POST', '/pairings', g2);
+  assert.equal(started.statusCode, 201, started.body);
+  const { code, pairing_id } = started.json();
+  const results = await Promise.all([a, b].map(token => request('POST', '/pairings/confirm', token, { code })));
+  assert.deepEqual(results.map(r => r.statusCode).sort(), [200, 409]);
+  const [, owner, other] = results[0].statusCode === 200 ? [0, a, b] : [1, b, a];
+  assert.equal((await request('GET', '/pairings/' + pairing_id, g2)).json().status, 'linked');
+
+  const account = (await db.query('SELECT account_id FROM telegram_sessions WHERE token_hash=$1', [digest(owner)])).rows[0].account_id;
+  const brief = randomUUID();
+  await db.query("INSERT INTO briefs(id,owner,subject,title,answer) VALUES($1,$2,'alice','Alice',$3)",
+    [brief, account, { answer_id: brief, outcome: 'partial', hud: 'Alice', detail: 'No confirmed role.', evidence: [], missing: ['role'] }]);
+  const [saved, again] = await Promise.all([owner, g2].map((token, i) => request('POST', '/bookmarks', token, { brief_id: brief, client_action_id: 'save-' + i })));
+  assert.equal(saved.json().bookmark_id, again.json().bookmark_id);
+  assert.ok(saved.json().bookmark_id);
+  assert.equal((await request('GET', '/bookmarks', other)).json().items.length, 0);
+  assert.equal((await request('GET', '/briefs/' + brief, other)).statusCode, 404);
+  assert.equal((await request('POST', '/bookmarks', other, { brief_id: brief, client_action_id: 'cross' })).statusCode, 404);
+  const pinned = await request('PATCH', '/bookmarks/' + saved.json().bookmark_id, owner, { pinned: true }, { 'if-match': '"1"' });
+  assert.equal(pinned.statusCode, 200);
+  assert.equal((await request('PATCH', '/bookmarks/' + saved.json().bookmark_id, g2, { pinned: false }, { 'if-match': '"1"' })).statusCode, 412);
+  assert.equal((await request('GET', '/bookmarks', g2)).json().items[0].pinned, true);
+});
+
+test('webhook accepts only the secret and sends one start button to the test owner', enabled, async () => {
+  const update = {update_id: 923, message: {text: '/start', from: {id: 301}, chat: {id: 301, type: 'private'}}};
+  assert.equal((await request('POST','/telegram/webhook',null,update)).statusCode,401);
+  const secret = {'x-telegram-bot-api-secret-token':'synthetic_hook'};
+  await Promise.all([1,2].map(() => request('POST','/telegram/webhook',null,update,secret)));
+  assert.equal(botPosts.length, 1);
+  assert.equal(botPosts[0].reply_markup.inline_keyboard[0][0].web_app.url, 'https://app.example.test/mini.html');
+  await request('POST','/telegram/webhook',null,{...update,update_id:924,message:{...update.message,chat:{id:302,type:'private'}}},secret);
+  assert.equal(botPosts.length, 1);
+});
+
+test('Google authorization is one-use and queues the owner-scoped calendar; revocation hides data', enabled, async () => {
+  const owner = await telegram(401);
+  const other = await telegram(402);
+  const auth = await request('GET', '/calendar/connect', owner);
+  assert.equal(auth.statusCode, 200, auth.body);
+  const url = new URL(auth.json().authorization_url);
+  assert.equal(url.origin, 'https://accounts.google.com');
+  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(url.searchParams.get('scope'), 'https://www.googleapis.com/auth/calendar.events.readonly');
+  const qs = '?' + new URLSearchParams({state: url.searchParams.get('state'), code:'synthetic-code'});
+  assert.equal((await request('GET', '/calendar/callback' + qs)).statusCode, 200);
+  assert.equal((await request('GET', '/calendar/callback' + qs)).statusCode, 400);
+  assert.match(googleCode.get('synthetic-code'), /^[A-Za-z0-9_-]{43}$/);
+  const listed = await request('GET','/connections',owner);
+  assert.equal(listed.statusCode, 200, listed.body);
+  const id = listed.json().items[0].id;
+  assert.ok(id);
+  const record = (await db.query('SELECT credential FROM connections WHERE id=$1',[id])).rows[0];
+  assert.doesNotMatch(record.credential, /synthetic-refresh/);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM work_jobs WHERE connection_id=$1',[id])).rows[0].n, 1);
+  const date = new Date(Date.now()+86400000).toISOString();
+  const event = { id:'test-meeting',summary:'Intro with Alex from Acme',start:{dateTime:date},end:{dateTime:date} };
+  googleFeeds.set('initial',{data:{items:[],nextPageToken:'p2'}});
+  googleFeeds.set('p2',{data:{items:[event],nextSyncToken:'sync-test'}});
+  googleFeeds.set('window',{data:{items:[event]}});
+  for(let page=0;page<3;page++) assert.equal(await runBeforehiOne(db,config),true);
+  const visible = (await request('GET','/meetings',owner)).json().items;
+  assert.equal(visible[0].subject,'Alex');
+  assert.equal(visible[0].organization,'Acme');
+  assert.equal(visible[0].coverage,'ready');
+  assert.equal((await request('GET','/meetings',other)).json().items.length,0);
+  const prepared = await request('POST','/briefs',owner,{meeting_id:visible[0].id,client_request_id:'calendar-brief'});
+  assert.equal(prepared.statusCode,202,prepared.body);
+  await runBeforehiOne(db,config);
+  const job = (await request('GET','/jobs/'+prepared.json().job_id,owner)).json();
+  assert.equal(job.result.brief.answer.outcome,'partial');
+  const saved = await request('POST','/bookmarks',owner,{brief_id:job.result.brief.id,client_action_id:'calendar-save'});
+  assert.ok(saved.json().bookmark_id);
+  assert.deepEqual((await request('GET','/connections',other)).json().items, []);
+  assert.equal((await request('DELETE','/connections/'+id,other)).statusCode,404);
+  assert.equal((await request('DELETE','/connections/'+id,owner)).statusCode,204);
+  assert.deepEqual((await request('GET','/connections',owner)).json().items, []);
+  assert.equal((await request('GET','/briefs/'+job.result.brief.id,owner)).json().answer.outcome,'unavailable');
+  assert.equal((await request('GET','/history',owner)).json().items[0].question,'Prepare for a meeting');
+});
+
+test('published programme goes through the worker to a saved brief and an owner-only question',enabled,async()=>{
+  process.env.BEFOREHI_DEMO='1';
+  try {
+    const [owner,other]=await Promise.all([telegram(501),telegram(502)]);
+    const started=await request('POST','/demo',owner,{goal:'find investors',client_request_id:'event-1'});
+    assert.equal(started.statusCode,202,started.body);
+    await db.query("UPDATE work_jobs SET state='running',lease=$2,lease_until=now()-interval '1 second' WHERE id=$1",
+      [started.json().job_id,randomUUID()]);
+    await runBeforehiOne(db,config);
+    const job=(await request('GET','/jobs/'+started.json().job_id,owner)).json();
+    assert.equal(job.state,'done',JSON.stringify(job));
+    assert.deepEqual(job.result.people.map(x=>x.name),['Mira Lee']);
+    assert.equal(job.result.synthetic,true);
+    assert.equal((await request('GET','/jobs/'+started.json().job_id,other)).statusCode,404);
+    const person=(await request('GET','/briefs/'+job.result.people[0].brief_id,owner)).json();
+    assert.ok(person.answer.evidence[0].id);
+    assert.equal(person.answer.evidence[0].url,'https://app.example.test/demo-sources.html');
+    const question=await request('POST','/briefs',owner,{brief_id:person.id,question:'Who is the previous CEO?',client_request_id:'turn-1'});
+    await runBeforehiOne(db,config);
+    const answer=(await request('GET','/jobs/'+question.json().job_id,owner)).json();
+    assert.equal(answer.result.brief.answer.outcome,'partial');
+    assert.equal((await request('GET','/history',owner)).json().items.length,1);
+    assert.equal((await request('GET','/threads/'+question.json().thread_id+'/turns',other)).statusCode,404);
+    // Alex was in the published roster but omitted from the investor shortlist.
+    const company=await request('POST','/briefs',owner,{subject:'Alex Rivera at Northline Robotics',
+      question:'What does this company do?',client_request_id:'company-1'});
+    assert.equal(company.statusCode,202);
+    await runBeforehiOne(db,config);
+    const business=(await request('GET','/jobs/'+company.json().job_id,owner)).json().result.brief.answer;
+    assert.equal(business.outcome,'supported');
+    assert.match(business.detail,/builds robots for industrial inspection/i);
+    assert.ok(business.evidence[0]?.id);
+  } finally {delete process.env.BEFOREHI_DEMO;}
+});
+
+test('ledger reserves before work in one transaction and preserves uncertain spend after rotation',enabled,async()=>{
+  const limits={total:300000,development:300000,judging:0};
+  const results=await Promise.all(['key-old','key-next'].map(key=>reserve(db,'billing-test','development','exa',key,200000,'test',limits)));
+  assert.equal(results.filter(Boolean).length,1);
+  const admitted=results[0]?'key-old':'key-next';
+  await settle(db,'exa',admitted,null);
+  const stored=(await db.query('SELECT status,reserved_max,actual FROM spend_entries WHERE idempotency_key=$1',[admitted])).rows[0];
+  assert.deepEqual(stored,{status:'uncertain',reserved_max:200000,actual:null});
+  assert.equal(await reserve(db,'billing-test','development','getxapi','after-rotation',200000,'test',limits),false);
+});
+
+test('a turn can reuse unused settled capacity but keeps uncertain holds',enabled,async()=>{
+  const budget=new ResearchBudget(db,'turn-capacity',Date.now()+5000,'development',4,200);
+  const call=billed=>budget.call('openai',150,'test',async()=>true,()=>billed);
+  assert.equal(await call(2),true);
+  assert.equal(await call(2),true);
+  assert.equal(await call(null),true);
+  assert.equal(await call(2),undefined);
+});

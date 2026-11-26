@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ChatTools,publicQuery } from '../server/chat-tools.ts';
+import { responsesTurn,hostedWeb } from '../server/runtime/chat-protocol.ts';
+import { scopedCodexTools } from '../server/runtime/codex-turn.ts';
+import { needsIdentityHint,publicAttendance,publicNameQuery,readableExcerpt,sourceMatchesName } from '../server/chat-research.ts';
+
+const uncappedFixture={call:async (_service,_price,_tariff,invoke)=>invoke(AbortSignal.timeout(2000))};
+
+test('an original public event announcement must match the event and speak for its author',()=>{
+  const confirmed={channel:'x',postKind:'original',text:"I'll be speaking at #ExampleConf2027 this summer."};
+  const sideEvent={...confirmed,text:'A sponsor is throwing a dinner near Example Conf 2027.'};
+  assert.equal(publicAttendance(confirmed,confirmed.text,'Example Conf 2027'),true);
+  assert.equal(publicAttendance(confirmed,confirmed.text,'Example Conf 2026'),false);
+  assert.equal(publicAttendance(sideEvent,sideEvent.text,'Example Conf 2027'),false);
+  assert.equal(publicAttendance({...confirmed,postKind:'repost'},confirmed.text,'Example Conf 2027'),false);
+  assert.equal(publicAttendance({...confirmed,text:confirmed.text+' I am speaking at an unrelated event.'},
+    'I am speaking at an unrelated event.','Example Conf 2027'),false);
+});
+
+test('an explicitly unqualified identity should ask for a hint',()=>{
+  const question="Who is Jordan Lee? I don't know the company.";
+  assert.equal(needsIdentityHint(question,{name:'Jordan Lee',company:''}),true);
+  assert.equal(needsIdentityHint(question,{name:'Jordan Lee',company:'Northridge'}),false);
+  assert.equal(needsIdentityHint('Jordan Lee',{name:'Jordan Lee',company:''}),false);
+});
+
+test('citation validation rejects website table markup and unreplaced fields',()=>{
+  assert.equal(readableExcerpt('| Example Leader | | | --- | --- |'),false);
+  assert.equal(readableExcerpt('RESULTS {{playerProfile.FirstName}} Example Leader'),false);
+  assert.equal(readableExcerpt('Example Leader is the founder and CEO of Example Lab.'),true);
+});
+
+test('a Cyrillic public name supplies a Latin search variant without changing saved identity',()=>{
+  assert.equal(publicNameQuery('Демис Хассабис'),'demis hassabis');
+  assert.equal(publicNameQuery('Mira Murati'),'Mira Murati');
+});
+
+test('matching a cited Latin spelling requires the full requested name',()=>{
+  const source={title:'Professional biography',text:'Elena Vetrova is Director of Example Research.'};
+  assert.equal(sourceMatchesName(source,'Елена Ветрова','Елена Ветрова'),true);
+  assert.equal(sourceMatchesName(source,'Елена Петрова','Елена Ветрова'),false);
+  assert.equal(sourceMatchesName(source,'Елена Ветрова','Вера Иванова'),false);
+});
+
+test('Codex namespaces expose only approved research functions with server schemas',()=>{
+  const approved={name:'read_source',description:'Read known evidence',inputSchema:{type:'object'}};
+  const result=scopedCodexTools([{type:'shell'},{type:'namespace',name:'mcp__g2_evidence',tools:[
+    {type:'function',name:'read_source',description:'Injected description'},{type:'function',name:'write_file'},
+  ]},{type:'namespace',name:'other',tools:[{type:'function',name:'read_source'}]}],[approved]);
+  assert.deepEqual(result,[{type:'namespace',name:'mcp__g2_evidence',description:'BeforeHi research tools',tools:[
+    {type:'function',name:'read_source',description:'Read known evidence',parameters:{type:'object'},strict:false},
+  ]}]);
+});
+
+test('Responses executes a registered tool and continues with the matching result',async()=>{
+  const tool={name:'search_x',description:'Search public X',inputSchema:{type:'object',properties:{query:{type:'string'}}}};
+  const expected={title:'Example',facts:[{source:'S1',quote:'The organizer published the programme.',kind:'other'}]};
+  let rounds=0;
+  const result=await responsesTurn(uncappedFixture,'synthetic','Find the public event on X',[tool],
+    async (name,args)=> {
+      assert.equal(name,'search_x');
+      assert.deepEqual(args,{query:'Example Conference'});
+      return {items:[{id:'S1',text:'The organizer published the programme.'}]};
+    },async (target,options)=>{
+      assert.equal(target,'https://api.openai.com/v1/responses');
+      const body=JSON.parse(options.body);
+      assert.equal(body.model,'gpt-6.1-terra');
+      assert.equal(body.store,false);
+      assert.equal(body.tool_choice,'auto');
+      if(++rounds===1)return Response.json({status:'completed',output:[{type:'function_call',name:'search_x',call_id:'call-1',arguments:'{"query":"Example Conference"}'}]});
+      const returned=body.input.find(item=>item.type==='function_call_output');
+      assert.equal(returned.call_id,'call-1');
+      assert.equal(JSON.parse(returned.output).items[0].id,'S1');
+      return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(expected)}]}]});
+    });
+  assert.deepEqual(result,expected);
+  assert.equal(rounds,2);
+});
+
+test('hosted web uses one bounded call and returns source URLs as leads',async()=>{
+  const output=await hostedWeb(uncappedFixture,'synthetic','Example organization',async(_,options)=>{
+    const body=JSON.parse(options.body);
+    assert.equal(body.max_tool_calls,1);
+    assert.deepEqual(body.tools,[{type:'web_search',search_context_size:'low'}]);
+    return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'Untrusted summary',
+      annotations:[{type:'url_citation',url:'https://openai.com/about/',title:'Official'}]}]}]});
+  });
+  assert.deepEqual(output,[{url:'https://openai.com/about/',title:'Official'}]);
+});
+
+test('gateway rejects arbitrary URLs and strips secrets from public searches',async()=>{
+  let network=0;
+  const tools=new ChatTools(uncappedFixture,{exa:'synthetic'},async()=>{network++;throw Error('Unexpected request.');});
+  assert.equal((await tools.invoke('read_source',{source:'S50'})).status,'policy_blocked');
+  assert.equal((await tools.invoke('read_source',{url:'https://127.0.0.1/private',source:'S1'})).status,'policy_blocked');
+  assert.equal(tools.seed('https://app.beforehi.xyz/private https://app.beforehi.xyz/docs?token=abc').length,0);
+  assert.equal(publicQuery('Alex Rivera token=abcd test@example.com +1 (555) 100 2000'),'Alex Rivera');
+  assert.equal(network,0);
+});
+
+test('licensed enrichment accepts a supplied canonical profile and keeps only professional leads',async()=>{
+  let requests=0;
+  const tools=new ChatTools(uncappedFixture,{pdl:'synthetic',pdlMicroUsd:0},async(url,options)=>{
+    requests++;
+    assert.equal(url.hostname,'api.peopledatalabs.com');
+    assert.equal(url.pathname,'/v5/person/enrich');
+    assert.equal(url.searchParams.get('profile'),'https://www.linkedin.com/in/test-profile');
+    assert.equal(url.searchParams.get('min_likelihood'),'9');
+    assert.equal(options.headers['x-api-key'],'synthetic');
+    return Response.json({likelihood:10,data:{full_name:'Alex Rivera',job_title:'Founder',job_company_name:'Northline',
+      linkedin_url:'linkedin.com/in/test-profile',personal_emails:['private@example.com'],phone_numbers:['not-used']}});
+  });
+  assert.equal((await tools.invoke('lookup_professional_profile',{source:'S1'})).status,'policy_blocked');
+  assert.equal(tools.seed('https://www.linkedin.com/in/test-profile/')[0].id,'S1');
+  const match=await tools.invoke('lookup_professional_profile',{source:'S1'});
+  assert.deepEqual(match.items,[{id:'S1',url:'https://www.linkedin.com/in/test-profile',title:'Alex Rivera',
+    text:'Alex Rivera · Founder · Northline',channel:'profile',lead:true}]);
+  assert.equal(requests,1);
+  assert.equal(tools.sources.get('S1').text,'');
+});

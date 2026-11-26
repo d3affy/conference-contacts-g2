@@ -16,7 +16,7 @@ export function pcm16MonoWav(pcm: Uint8Array, sampleRate = 16000): ArrayBuffer {
 export function createVoiceCapture(bridge:Pick<EvenAppBridge,'audioControl'>, onState:(text:string)=>void, onAudio:(wav:ArrayBuffer)=>void, limitMs=20000) {
   let phase:'idle'|'opening'|'recording'|'closing'='idle', chunks:Uint8Array[]=[], length=0;
   let opened:Promise<boolean>|undefined, timer:ReturnType<typeof setTimeout>|undefined, cancelled=false;
-  const reset=()=>{chunks=[]; length=0; phase='idle'; opened=undefined; clearTimeout(timer);};
+  const reset=()=>{chunks.forEach(chunk=>chunk.fill(0)); chunks=[]; length=0; phase='idle'; opened=undefined; clearTimeout(timer);};
   async function finish(discard=false) {
     if (discard) cancelled=true;
     if (phase==='idle' || phase==='closing') return;
@@ -24,6 +24,7 @@ export function createVoiceCapture(bridge:Pick<EvenAppBridge,'audioControl'>, on
     const ok=await opened;
     if (ok) { try {await bridge.audioControl(false);} catch { /* native transport disconnected */ } }
     const wasCancelled=cancelled;
+    if (wasCancelled) {reset();onState('');return;}
     const bytes=new Uint8Array(length-length%2);
     let pos=0;
     for (const chunk of chunks) {
@@ -31,9 +32,10 @@ export function createVoiceCapture(bridge:Pick<EvenAppBridge,'audioControl'>, on
       bytes.set(chunk.subarray(0,size),pos); pos+=size;
     }
     reset();
-    if (wasCancelled) {onState(''); return;}
     if (!ok || !bytes.length) {onState('No audio captured. Hold to retry or type on your phone.'); return;}
-    onState('Transcribing…'); onAudio(pcm16MonoWav(bytes));
+    const wav=pcm16MonoWav(bytes);
+    bytes.fill(0);
+    onState('Transcribing…'); onAudio(wav);
   }
   function start() {
     if (phase!=='idle') return;

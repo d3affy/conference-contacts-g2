@@ -46,6 +46,7 @@ function homeRows(view: PhoneView) {
     return { id: event.id, label: hudCopy(event.name, 528 - suffix.length * 12) + suffix };
   });
   if (view.canResumeSearch) rows.unshift({ id: '', label: 'Resume search' });
+  if (view.beforehi) rows.unshift({id:'__beforehi',label:'BeforeHi · meetings & Telegram'});
   return rows;
 }
 
@@ -124,6 +125,16 @@ function selectedIndex(list: List_ItemEvent | undefined, labels: string[]) {
 }
 
 function pageFor(view: PhoneView, screen: Screen, peoplePage = 0) {
+  const beforehi=view.beforehi;
+  if(beforehi?.active) {
+    if(!beforehi.busy&&!beforehi.error&&!beforehi.voice&&beforehi.rows.length) return listPage(beforehi.title,
+      beforehi.rows.map(row=>hudCopy(row.label,520)),beforehi.pairing?.code ? 'Double-tap to go back' : 'Tap to open · Double-tap to go back');
+    const copy=beforehi.busy||beforehi.voice||beforehi.error||beforehi.pairing?.code||beforehi.info;
+    const hint=beforehi.badge||(beforehi.brief&&!beforehi.saved&&beforehi.brief.answer.outcome!=='unavailable'
+      ? 'Tap to save · Hold to ask' : beforehi.pairing?.code ? 'Enter in Telegram · Settings' : 'Hold to ask · Double-tap to go back');
+    return textPage([line(1,15,48,hudCopy(beforehi.title,550),{isEventCapture:1}),
+      line(2,74,118,hudCopy(copy,552,3)),line(3,225,52,hudCopy(hint,550,2),{textColor:brightness.secondary})]);
+  }
   if (view.loading || view.error) {
     return textPage([line(1, 42, 90, view.error ? view.error + '\nTap to try again' : 'Loading…', { isEventCapture: 1 })]);
   }
@@ -153,7 +164,7 @@ function pageFor(view: PhoneView, screen: Screen, peoplePage = 0) {
           line(3, 210, 70, hint + (view.searchError || view.voiceStatus ? '\nDouble-tap for conferences' : ''), { textColor: brightness.secondary }),
         ]);
       }
-      if (!view.events.length && !view.canResumeSearch) return textPage([line(1,18,52,'Find people at an event',{isEventCapture:1}),line(2,85,120,'Hold to say the event and who you want to meet. Release to finish.'),line(3,223,56,'Or paste a Luma link on your phone',{textColor:brightness.secondary})]);
+      if (!view.events.length && !view.canResumeSearch && !view.beforehi) return textPage([line(1,18,52,'Find people at an event',{isEventCapture:1}),line(2,85,120,'Hold to say the event and who you want to meet. Release to finish.'),line(3,223,56,'Or paste a Luma link on your phone',{textColor:brightness.secondary})]);
     }
     const rows = homeRows(view);
     return rows.length
@@ -310,16 +321,21 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
   function open(next: Screen) { owner = currentOwner(getView()); screen = next; void redraw(); }
 
   let voiceSequence=0;
-  const capture=createVoiceCapture(bridge,text=>act('voice',undefined,text),audio=>{
+  const capture=createVoiceCapture(bridge,text=>act(getView().beforehi?.active?'bh-voice':'voice',undefined,text),audio=>{
     const seq=++voiceSequence;
-    const isCurrent = () => seq === voiceSequence && getView().mode === 'events' && getView().voiceStatus === transcribing;
-    void transcribe?.(audio).then(text=>{
-      if (isCurrent()) act('transcript',undefined,text);
-    }).catch(()=>{if (isCurrent()) act('voice',undefined,'Transcription unavailable. Type or hold to retry.');});
+    const beforehi=Boolean(getView().beforehi?.active);
+    const isCurrent = () => seq === voiceSequence && (beforehi?getView().beforehi?.voice===transcribing:
+      getView().mode === 'events' && getView().voiceStatus === transcribing);
+    if(!transcribe) {new Uint8Array(audio).fill(0);return;}
+    void transcribe(audio).then(text=>{
+      if (isCurrent()) act(beforehi?'bh-question':'transcript',undefined,text);
+    }).catch(()=>{if (isCurrent()) act(beforehi?'bh-voice':'voice',undefined,'Transcription unavailable. Type or hold to retry.');})
+      .finally(()=>new Uint8Array(audio).fill(0));
   });
   function cancelVoice(){
     ++voiceSequence;
     if (getView().voiceStatus === transcribing) act('dismiss-voice');
+    if (getView().beforehi?.voice) act('bh-voice',undefined,'');
     void capture.finish(true);
   }
   globalThis.window?.addEventListener('pagehide',cancelVoice);
@@ -331,6 +347,23 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
     const view = getView();
     const gesture = input.eventType ?? Gesture.CLICK_EVENT;
     if ([Gesture.FOREGROUND_EXIT_EVENT,Gesture.SYSTEM_EXIT_EVENT,Gesture.ABNORMAL_EXIT_EVENT].includes(gesture)) {cancelVoice();return;}
+    if(view.beforehi?.active) {
+      const bh=view.beforehi;
+      if(gesture===Gesture.FOREGROUND_ENTER_EVENT) {lastPage='';void redraw();return;}
+      if(capture.isActive()) {
+        if(gesture===Gesture.CLICK_EVENT||gesture===Gesture.LONG_PRESS_RELEASE_EVENT) void capture.finish();
+        if(gesture===Gesture.DOUBLE_CLICK_EVENT) cancelVoice();
+        return;
+      }
+      if(gesture===Gesture.DOUBLE_CLICK_EVENT) {cancelVoice();act('bh-back');return;}
+      if(gesture===Gesture.LONG_PRESS_EVENT&&!bh.busy&&transcribe) {++voiceSequence;capture.start();return;}
+      if(gesture===Gesture.CLICK_EVENT&&!bh.busy) {
+        const row=bh.rows[selectedIndex(event.listEvent,bh.rows.map(item=>hudCopy(item.label,520)))];
+        if(row) act('bh-select',row.id);
+        else if(bh.brief&&!bh.saved&&bh.brief.answer.outcome!=='unavailable') act('bh-save');
+      }
+      return;
+    }
     if (!view.demo && view.mode==='events') {
       if (capture.isActive()) {
         if (gesture===Gesture.CLICK_EVENT || gesture===Gesture.LONG_PRESS_RELEASE_EVENT) void capture.finish();
@@ -399,7 +432,8 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
       if (index < 0 || index >= labels.length) return;
       if (view.mode === 'events') {
         const row = events[index];
-        if (row.id) act('choose', row.id);
+        if (row.id==='__beforehi') act('bh-open');
+        else if (row.id) act('choose', row.id);
         else act('resume-search');
         return;
       }

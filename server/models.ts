@@ -24,7 +24,7 @@ export async function modelJson(instruction: string, input: unknown): Promise<un
   } finally { clearTimeout(timer); }
 }
 
-function localIntent(text:string, profile:string):Intent {
+export function localIntent(text:string, profile:string):Intent {
   const eventUrl=text.match(/https?:\/\/[^\s)>,]+/i)?.[0]?.replace(/[.!?]+$/,'') ?? '';
   const withoutUrl=text.replace(eventUrl,' ').trim();
   const goalFirst = eventUrl ? undefined : (

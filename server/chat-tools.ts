@@ -1,0 +1,234 @@
+import { sourceUrl } from './evidence.ts';
+import { normalized } from './identity.ts';
+import { lumaUrl,fetchLuma } from './luma.ts';
+import { EvidenceGateway,boundedBody } from './providers.ts';
+import type { ProviderHit,XPost } from './providers.ts';
+import type { ResearchBudget } from './budget.ts';
+import { hostedWeb } from './runtime/chat-protocol.ts';
+import type { ResearchTool } from './runtime/chat-protocol.ts';
+import { localIntent } from './models.ts';
+import { rankPeople } from './ranking.ts';
+
+const sourceId={type:'string',description:'An S-number returned by an approved tool in this turn.'};
+const query={type:'string',description:'Public professional search terms. For X use an exact person or event name, without query operators.'};
+function tool(name:string,description:string,properties:Record<string,unknown>={},required=Object.keys(properties)):ResearchTool {
+  return {name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}};
+}
+export const researchTools=[
+  tool('search_web','Search live public sources using OpenAI Web Search. Returns public source IDs. Useful for a cold person, company, or a new event.',{query}),
+  tool('search_exa','Search public professional and organizer pages with Exa. Prefer an exact name plus one public qualifier.',{query}),
+  tool('read_source','Read an observed public source. Use this to verify leads with actual text before citing them.',{source:sourceId}),
+  tool('read_programme','Read a public Luma programme. Return named public speakers or featured guests with their source basis.',{source:sourceId}),
+  tool('search_x','Search public X posts for the exact event or person, optionally narrowing to a known public handle. Original first-person posts can support attendance.',{query,handle:{type:'string'}},['query']),
+  tool('read_x_post','Read an observed public X post or an X post URL explicitly supplied by the user.',{source:sourceId}),
+  tool('lookup_professional_profile','Look up a verified or user-supplied public LinkedIn profile using the licensed People Data Labs API. Results are professional leads only.',{source:sourceId}),
+];
+
+export type ChatSource = ProviderHit & {
+  id:string; channel:'web'|'x'|'luma'|'local'|'profile';
+  lead?:boolean; author?:string; postKind?:XPost['kind']; attendance?:string;
+};
+type Result={status:'ok'|'empty'|'unavailable'|'policy_blocked';items:ChatSource[]};
+type Keys={openai?:string;exa?:string;getx?:string;pdl?:string;pdlMicroUsd?:number};
+const result=(status:Result['status'],items:ChatSource[]=[]):Result=>({status,items});
+const tidy=(value:unknown,length:number)=>typeof value==='string'?value.replace(/\s+/g,' ').trim().slice(0,length):'';
+
+export function publicQuery(value:unknown) {
+  const raw=tidy(value,360)
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9_-]{12,}|(?:token|secret|password|api[_ ]?key)\s*[:=]\s*\S+)/gi,' ')
+    .replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi,' ')
+    .replace(/(?:\+\d[\d ().-]{8,}\d)/g,' ')
+    .replace(/https?:\/\/\S+/gi,' ')
+    .replace(/[^\p{L}\p{M}\p{N} \-.,'’&()#@]/gu,' ')
+    .replace(/\s+/g,' ').trim();
+  return raw.length>=2 ? raw.slice(0,180) : '';
+}
+
+function linkedIn(url:string) {
+  try {
+    const parsed=new URL(url.startsWith('https://')?url:'https://'+url);
+    const slug=/^\/in\/([A-Za-z0-9_%.-]{1,160})\/?$/.exec(parsed.pathname)?.[1];
+    if (slug&&['www.linkedin.com','linkedin.com'].includes(parsed.hostname)&&!parsed.username&&!parsed.password&&!parsed.port) return 'https://www.linkedin.com/in/'+slug.toLowerCase();
+  } catch { /* Unknown profile. */ }
+}
+function xLink(url:string) {
+  const parsed=new URL(url);
+  if (!['x.com','twitter.com','www.x.com','www.twitter.com'].includes(parsed.hostname)) return;
+  const match=/^\/([A-Z0-9_]{1,15})(?:\/status\/(\d{1,24}))?\/?$/i.exec(parsed.pathname);
+  return match&&{handle:match[1],id:match[2]};
+}
+function acceptedLeadUrl(value:string) {
+  const url=sourceUrl(value);
+  if(!url) return;
+  const parsed=new URL(url);
+  if(/\.(?:test|invalid|example|onion)$/.test(parsed.hostname) || parsed.hostname.length>180) return;
+  if (/^\/(?:private|invite|join|login|signin)(?:\/|$)/i.test(parsed.pathname)) return;
+  return url;
+}
+
+export class ChatTools {
+  readonly sources=new Map<string,ChatSource>();
+  readonly used=new Set<string>();
+  readonly unavailable=new Set<string>();
+  private readonly cache=new Map<string,Promise<Result>>();
+  private readonly budget:ResearchBudget;
+  private readonly keys:Keys;
+  private readonly fetcher:typeof fetch;
+  private readonly programmeGoal:string;
+
+  constructor(budget:ResearchBudget,keys:Keys,fetcher=fetch,programmeGoal='') {
+    this.budget=budget;this.keys=keys;this.fetcher=fetcher;
+    this.programmeGoal=programmeGoal;
+  }
+
+  catalog() {
+    return researchTools.filter(entry=>entry.name==='lookup_professional_profile'?!!this.keys.pdl&&this.keys.pdlMicroUsd!==undefined:
+      !['search_x','read_x_post'].includes(entry.name)||!!this.keys.getx);
+  }
+
+  mark(item:Omit<ChatSource,'id'>,separate=false) {
+    const url=sourceUrl(item.url);
+    if(!url) return;
+    const old=[...this.sources.values()].find(source=>source.url===url&&(!separate||source.text===item.text));
+    if(old) {
+      if (!item.lead && item.text && (old.lead || item.text.length>old.text.length)) Object.assign(old,item,{url});
+      return old;
+    }
+    if(this.sources.size>=32) return;
+    const source:ChatSource={...item,url,id:'S'+(1+this.sources.size)};
+    this.sources.set(source.id,source);
+    return source;
+  }
+
+  seed(message:string) {
+    return [...message.matchAll(/https:\/\/[^\s<>"]+/gi)].slice(0,4).flatMap(match=>{
+      const url=acceptedLeadUrl(match[0].replace(/[),.!?;]+$/,''));
+      return url?this.mark({url,title:'User-provided public link',text:'',channel:'web',lead:true})??[]:[];
+    });
+  }
+
+  invoke(name:string,value:unknown):Promise<Result> {
+    if (!value||typeof value!=='object'||Array.isArray(value)||!this.catalog().some(entry=>entry.name===name)) return Promise.resolve(result('policy_blocked'));
+    const args=value as Record<string,unknown>;
+    if(Object.keys(args).some(key=>!['query','source','handle'].includes(key))) return Promise.resolve(result('policy_blocked'));
+    const q=publicQuery(args.query);
+    const id=typeof args.source==='string' && /^S\d{1,2}$/.test(args.source)?args.source:'';
+    const handle=typeof args.handle==='string' && /^@?[A-Za-z\d_]{1,15}$/.test(args.handle)?args.handle.replace(/^@/,''):'';
+    if(!name.startsWith('search_')&&!this.sources.has(id)) return Promise.resolve(result('policy_blocked'));
+    const key=JSON.stringify([name,normalized(q),id,handle.toLowerCase()]);
+    const prior=this.cache.get(key);
+    if(prior) return prior;
+    if(this.cache.size>=8)return Promise.resolve(result('unavailable'));
+    this.used.add(name);
+    const pending=this.execute(name,q,id,handle).catch(()=>result('unavailable')).then(output=>{
+      if (output.status==='unavailable') this.unavailable.add(name);
+      return output;
+    });
+    this.cache.set(key,pending);
+    return pending;
+  }
+
+  private async execute(name:string,q:string,id:string,handle:string):Promise<Result> {
+    const source=this.sources.get(id);
+    if(name==='search_web') {
+      if(!q||!this.keys.openai)return result('unavailable');
+      const found=await hostedWeb(this.budget,this.keys.openai,q,this.fetcher);
+      if(!found)return result('unavailable');
+      const unique=new Map(found.filter(row=>row.url).map(row=>[row.url!,row]));
+      const items=[...unique.values()].slice(0,6).flatMap(row=>{
+        const url=acceptedLeadUrl(row.url!);
+        return url?this.mark({url,title:tidy(row.title,140)||new URL(url).hostname,text:'',channel:'web',lead:true})??[]:[];
+      });
+      return result(items.length?'ok':'empty',items);
+    }
+    if(name==='search_exa') return q?this.exa(q):result('policy_blocked');
+    if(name==='search_x') {
+      if(!q&&!handle)return result('policy_blocked');
+      const scope=new EvidenceGateway({purpose:'public_professional',subject:q,publicQuery:q||undefined,
+        domains:[],handle:handle||undefined},this.budget,this.keys,this.fetcher);
+      const found=await scope.invoke('getxapi_search_posts',{});
+      if(found.status==='quota_exhausted_or_unavailable')return result('unavailable');
+      const rows=(found.items as (XPost|ProviderHit)[]).slice(0,5).flatMap(hit=>{
+        if(!acceptedLeadUrl(hit.url))return [];
+        if('handle' in hit)return this.mark({...hit,title:'@'+hit.handle,channel:'x',author:hit.handle,postKind:hit.kind})??[];
+        return this.mark({...hit,channel:'web',lead:!hit.text})??[];
+      });
+      return result(rows.length?'ok':'empty',rows);
+    }
+    if(!source)return result('policy_blocked');
+    if(name==='read_programme' || (name==='read_source'&&lumaUrl(source.url)))return this.programme(source);
+    if(name==='lookup_professional_profile')return this.profile(source);
+    if(name==='read_x_post') {
+      const direct=xLink(source.url);
+      if(!direct||!direct.id)return result('policy_blocked');
+      const scope=new EvidenceGateway({purpose:'public_professional',subject:'public post',domains:[],handle:direct.handle,
+        directPost:{id:direct.id,handle:direct.handle}},this.budget,this.keys,this.fetcher);
+      const found=await scope.invoke('getxapi_read_post',{id:direct.id});
+      const rows=(found.items as XPost[]).flatMap(post=>this.mark({...post,title:'@'+post.handle,channel:'x',author:post.handle,postKind:post.kind})??[]);
+      return result(found.status==='quota_exhausted_or_unavailable'?'unavailable':rows.length?'ok':'empty',rows);
+    }
+    if(name!=='read_source'||source.channel!=='web') return result('policy_blocked');
+    const fetched=await this.exa('',source);
+    return fetched.items.length||!source.text?fetched:result('ok',[source]);
+  }
+
+  private async exa(q:string,requested?:ChatSource) {
+    if(!this.keys.exa)return result('unavailable');
+    const read=!!requested;
+    const response=await this.budget.call('exa',read?30_000:60_000,'exa-chat-public',async signal=>{
+      const wire=read?{urls:[requested.url],text:{maxCharacters:2800},highlights:true}:
+        {query:q,numResults:5,contents:{text:{maxCharacters:1800},highlights:true}};
+      const res=await this.fetcher('https://api.exa.ai/'+(read?'contents':'search'),{method:'POST',redirect:'error',signal,
+        headers:{'content-type':'application/json','x-api-key':this.keys.exa!},body:JSON.stringify(wire)});
+      return JSON.parse(await boundedBody(res,240_000)) as {results?:Record<string,unknown>[];costDollars?:{total?:number}};
+    },value=>typeof value.costDollars?.total==='number'?Math.ceil(value.costDollars.total*1_000_000):null);
+    if(!response)return result('unavailable');
+    const items=(response.results ?? []).slice(0,5).flatMap(row=>{
+      const url=acceptedLeadUrl(typeof row.url==='string'?row.url:'');
+      if(!url||requested&&new URL(url).origin!==new URL(requested.url).origin)return [];
+      const highlight=Array.isArray(row.highlights)?row.highlights.find(value=>typeof value==='string'&&value.length>=65):undefined;
+      const body=typeof row.text==='string'&&row.text.trim()?row.text:undefined;
+      const text=tidy(read?(body ?? highlight):(highlight ?? body),read?1850:750);
+      const date=typeof row.publishedDate==='string'&&Number.isFinite(Date.parse(row.publishedDate))?row.publishedDate:undefined;
+      return this.mark({url,title:tidy(row.title,170)||requested?.title||new URL(url).hostname,text,channel:'web',date,lead:!text})??[];
+    });
+    return result(items.length?'ok':'empty',items);
+  }
+
+  private async programme(source:ChatSource) {
+    const url=lumaUrl(source.url);
+    if(!url)return result('policy_blocked');
+    const {event,people}=await fetchLuma(url);
+    source.title=event.name;
+    const rank=await rankPeople(people,localIntent(this.programmeGoal,''),'',async()=>{throw Error('Local programme ranking.');});
+    const places=new Map(rank.map((entry,index)=>[entry.id,index]));
+    const selected=[...people].sort((a,b)=>(places.get(a.id)??Infinity)-(places.get(b.id)??Infinity)).slice(0,8);
+    const rows=selected.flatMap(person=>{
+      const reference=person.sources.find(item=>lumaUrl(item.url)===url);
+      const text=tidy(reference?.quote || [person.name,person.role,person.company].filter(Boolean).join(' · '),480);
+      return text?this.mark({url,title:event.name,text,channel:'luma',date:event.start,attendance:person.attendance},true)??[]:[];
+    });
+    return result(rows.length?'ok':'empty',rows);
+  }
+
+  private async profile(source:ChatSource) {
+    const url=linkedIn(source.url);
+    const price=this.keys.pdlMicroUsd;
+    if(!url||!this.keys.pdl||price===undefined)return result('policy_blocked');
+    const endpoint=new URL('https://api.peopledatalabs.com/v5/person/enrich');
+    endpoint.search=new URLSearchParams({profile:url,min_likelihood:'9',
+      data_include:'full_name,linkedin_url,job_title,job_company_name,job_last_updated'}).toString();
+    const row=await this.budget.call('pdl',Math.max(1,price),'pdl-professional-enrich',async signal=>{
+      const x=await this.fetcher(endpoint,{redirect:'error',signal,headers:{'x-api-key':this.keys.pdl!}});
+      if(x.status===404) {await x.body?.cancel();return {matched:false};}
+      const payload=JSON.parse(await boundedBody(x,80_000));
+      const data=payload.data;
+      if(payload.likelihood<9||linkedIn(String(data?.linkedin_url ?? ''))!==url)return {matched:true};
+      return {matched:true,name:tidy(data.full_name,110),role:tidy(data.job_title,100),company:tidy(data.job_company_name,110)};
+    },match=>match.matched?price:0);
+    if(!row)return result('unavailable');
+    if(!row.name)return result('empty');
+    const lead:ChatSource={id:source.id,url,title:row.name,text:[row.name,row.role,row.company].filter(Boolean).join(' · '),channel:'profile',lead:true};
+    return result('ok',[lead]);
+  }
+}

@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
 import type { Candidate, EventInfo, ProfileChecks } from './types.ts';
+import { normalized } from './identity.ts';
 
 export function database(url = process.env.DATABASE_URL) {
   if (!url) throw new Error('Set DATABASE_URL for the live service.');
@@ -25,9 +26,16 @@ export async function transaction<T>(db: Pool | PoolClient, fn: (client: PoolCli
 
 export async function migrate(db: Pool) {
   const schema = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
+  const beforeHi = await readFile(new URL('./schema-beforehi.sql', import.meta.url), 'utf8');
+  const chat = await readFile(new URL('./schema-chat.sql', import.meta.url), 'utf8');
   await transaction(db, async c => {
     await c.query("SELECT pg_advisory_xact_lock(hashtext('g2-schema-v1'))");
     await c.query(schema);
+    await c.query('CREATE TABLE IF NOT EXISTS beforehi_schema_migrations(version integer PRIMARY KEY)');
+    const migration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (1) ON CONFLICT DO NOTHING RETURNING version');
+    if (migration.rowCount) await c.query(beforeHi);
+    const chatMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (2) ON CONFLICT DO NOTHING RETURNING version');
+    if (chatMigration.rowCount) await c.query(chat);
   });
 }
 
@@ -61,14 +69,18 @@ type Research = {
   normalizeFacets(person: Candidate): NonNullable<Candidate['facets']>;
 };
 
-type PublicProfile = Pick<Candidate,'bio'|'socials'|'profileSources'>;
+type PublicProfile = Pick<Candidate,'bio'|'socials'|'profileSources'> & Partial<Pick<Candidate,'name'|'company'>>;
 type KnownProfile = { key: string; person_id: string; profile: PublicProfile; refreshed_at: Date | null; fresh: boolean | null; can_retry: boolean };
 
 function matchProfile(person: Candidate, known: Map<string, KnownProfile>) {
   const [key, ...aliases] = identityKeys(person);
   const direct = known.get(key);
   if (direct) return direct;
-  const matches = aliases.flatMap(alias => known.get(alias) ?? []);
+  const matches = aliases.flatMap(alias => known.get(alias) ?? []).filter(match => {
+    const previous=match.profile;
+    return previous.name && previous.company && person.company && normalized(previous.name)===normalized(person.name) &&
+      normalized(previous.company)===normalized(person.company);
+  });
   if (new Set(matches.map(match => match.person_id)).size === 1) return matches[0];
 }
 
@@ -160,7 +172,7 @@ export async function directory(db: Pool, event: EventInfo, research: Research):
         const aliases = identityKeys(person);
         const ids = new Set(aliases.map(k => indexed.get(k)).filter((id): id is string => Boolean(id)));
         const id = indexed.get(aliases[0]) ?? (ids.size === 1 ? [...ids][0] : person.id);
-        const profile = { bio: person.bio, socials: person.socials, profileSources: person.profileSources ?? [] };
+        const profile = { name:person.name, company:person.company, bio: person.bio, socials: person.socials, profileSources: person.profileSources ?? [] };
         if (verified) {
           await tx.query(`INSERT INTO people(id,profile,refreshed_at) VALUES($1,$2,$3)
             ON CONFLICT(id) DO UPDATE SET profile=excluded.profile,refreshed_at=excluded.refreshed_at,refresh_failed_at=NULL
