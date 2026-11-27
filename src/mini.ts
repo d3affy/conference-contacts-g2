@@ -328,8 +328,7 @@ function home() {
   const {cards,suggestions}=homeContext();
   const welcome=homeSourceHint(cards.length>0)+(cards.length?'<section class="home-context" aria-label="Upcoming events" tabindex="0">'+
     listEntries(cards.map(eventRow))+'</section>':'')+
-    '<div class="chat-welcome">'+pageHeading('Who are you meeting?','Ask about a person, an upcoming meeting, or a public event.',
-      cards.length?'':action('Try the demo programme','demo','','quiet'))+'</div>';
+    '<div class="chat-welcome">'+pageHeading('Who are you meeting?','Ask about a person, an upcoming meeting, or a public event.')+'</div>';
   const prompts=emptyChat?'<div class="chat-suggestions" aria-label="Suggested questions">'+suggestions.map(item=>
     '<button type="button" data-action="home-suggestion" data-id="'+item.id+'"'+(busy?' disabled':'')+'>'+
     icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':'';
@@ -515,6 +514,7 @@ function openSourceSheet(view:'add'|'events') {
 function settings() {
   const historySettings=structure('History','<div class="setting"><div><strong>Delete question history</strong><small>Saved cards stay available.</small></div>' +
     action('Clear','clear-history','','quiet danger') + '</div>');
+  const demoSettings=structure('Demo',row('Try the demo programme','','demo',''));
   const heading=pageHeading('Settings','Manage your profile, sources, and glasses.');
   const appearance=structure('Appearance','<div class="setting theme-setting"><div><label for="appearance-theme"><strong>Theme</strong></label>'+
     '<small>Applies on this device.</small></div>'+selectControl('<select id="appearance-theme">'+
@@ -531,7 +531,7 @@ function settings() {
         action('Transfer','plugin-transfer','','quiet')+action('Keep separate','plugin-keep','','quiet')+'</div>':'')+
       (botLink?link('Open BeforeHi in Telegram',botLink):''))+
       structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
-        action('Open','plugin-events','','quiet')+'</div>')+historySettings;
+        action('Open','plugin-events','','quiet')+'</div>')+historySettings+demoSettings;
   }
   return heading + appearance + sourcesSettings() +
     structure('Profile & research',form('preferences',
@@ -545,7 +545,7 @@ function settings() {
     structure('Glasses','<div class="setting"><div><strong>' + (devices ? 'Glasses linked' : 'Link your glasses') +
     '</strong><small>Open BeforeHi on the glasses for an eight-digit code.</small></div></div>' +
     form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link')) +
-    historySettings;
+    historySettings + demoSettings;
 }
 
 function bookRow(item:Bookmark) {
