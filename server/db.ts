@@ -56,6 +56,14 @@ export async function migrate(db: Pool) {
       UPDATE bookmarks b SET event_id=legacy.event_id FROM legacy WHERE b.id=legacy.bookmark_id;
       CREATE UNIQUE INDEX bookmarks_owner_event ON bookmarks(owner,event_id) WHERE event_id IS NOT NULL;
     `);
+    const topicAccessMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (6) ON CONFLICT DO NOTHING RETURNING version');
+    if (topicAccessMigration.rowCount) await c.query(`
+      DO $$ BEGIN
+        IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='beforehi_worker') THEN
+          GRANT SELECT ON topic_threads TO beforehi_worker;
+        END IF;
+      END $$;
+    `);
   });
 }
 
