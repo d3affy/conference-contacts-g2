@@ -21,6 +21,7 @@ export type ChatResearch={
   conversation:string;clarification:string;reason:string;runtime:'codex'|'responses'|'local';
   tools:string[];requestedRuntime:'codex'|'responses';fallback?:string;
   contact?:Answer['contact'];
+  recommendations?:Answer['recommendations'];
 };
 
 const clean=(value:unknown,max:number)=>typeof value==='string'?value.replace(/\s+/g,' ').trim().slice(0,max):'';
@@ -168,6 +169,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const anchor={name:messageAnchor.name||job.input.name,company:messageAnchor.company||job.input.organization};
   const seed=tools.seed(message);
   const local=(context.brief_id?await briefView(db,job.owner,context.brief_id):null);
+  const talk=local?.answer.topic_context?.kind==='talk'?local:undefined;
   if (local?.answer.outcome==='supported') {
     for(const source of local.answer.evidence) if(source.excerpt)
       tools.mark({url:source.url,title:local.subject||local.title,text:source.excerpt,channel:'local',date:source.observed_at},true);
@@ -184,12 +186,14 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
         knownChoices.push({name:candidate.label,organization:candidate.qualifier,source:observed});
     }
   }
-  if(context.event_id) {
+  let programmeUrl=lumaUrl(context.event_url ?? '');
+  if(!programmeUrl&&context.event_id) {
     const row=(await db.query<{url?:string}>("SELECT info->>'url' AS url FROM events WHERE id=$1",[context.event_id])).rows[0];
-    if(row?.url&&lumaUrl(row.url)) {
-      const source=tools.mark({url:row.url,title:'Selected public programme',text:'',channel:'web',lead:true});
-      if(source) seed.push(source);
-    }
+    programmeUrl=lumaUrl(row?.url ?? '');
+  }
+  if(programmeUrl) {
+    const source=tools.mark({url:programmeUrl,title:'Selected public programme',text:'',channel:'web',lead:true});
+    if(source) seed.unshift(source);
   }
   const programme=seed.find(source=>lumaUrl(source.url));
   const handle=publicHandle.exec(message)?.[1] ??
@@ -219,6 +223,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     .filter(s=>!protectedLocal.has(s.id)).slice(0,16);
   const prompt=(preferred:ChatSource[]=[])=>JSON.stringify({question:permittedText(message),
     publicAnchor:job.connection_id?undefined:anchor.name||undefined,
+    talk:talk&&!job.connection_id?{title:talk.title,programme:talk.answer.topic_context?.source}:undefined,
     availableSources:seen(preferred),userAskedForX:wantsX,programmeHint:!!programme,
     note:'Source IDs are stable for this turn. Return facts using these IDs or IDs from tools.'});
   const openModel=canUsePublic && (!job.connection_id || messageAnchor.name || seed.length || !/^prepare (?:me )?for (?:this|my) meeting$/i.test(message.trim()));
@@ -273,12 +278,12 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const choices=!programmeList&&candidates.length>1?candidates:[];
   const needsHint=needsIdentityHint(message,anchor);
   if (!found.facts.length&&!choices.length&&!needsHint) {
-    const genericEvent=(!!programme||eventIntent.test(message))&&!anchor.name;
+    const genericEvent=!talk&&(!!programme||eventIntent.test(message))&&!anchor.name;
     for(const source of localFacts) {
       if(source.channel==='x'&&(source.postKind!=='original'||(!wantsX&&!genericEvent)))continue;
       if((genericEvent||attendance)&&source.channel==='x'&&!publicAttendance(source,source.text,factsScope.topic))continue;
       if(genericEvent&&source.channel!=='x'&&source.channel!=='luma')continue;
-      if(!anchor.name&&!genericEvent&&source.channel!=='x')continue;
+      if(!anchor.name&&!genericEvent&&source.channel!=='x'&&!(talk&&source.channel==='local'))continue;
       if(anchor.name&&!sourceMatchesName(source,anchor.name,anchor.name)&&source.channel!=='x')continue;
       if(anchor.company&&!hasName(source,anchor.company)&&source.channel!=='x')continue;
       const quoteName=hasName(source,anchor.name)?anchor.name:publicNameQuery(anchor.name);
@@ -302,8 +307,9 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     (supportedHandle?{label:'Open X profile',url:'https://x.com/'+handle}:undefined):undefined;
   const programmeStarter=programmeList&&explicitGoal.test(message)&&partnership.test(message)?
     (ru(message)?'Какое сотрудничество с нашей командой вам было бы интересно?':'What kind of collaboration with our team would interest you?'):'';
-  return {title:choices.length||needsHint?'Choose a person':(found.title||anchor.name||programme?.title||'Research brief'),
+  return {title:choices.length||needsHint?'Choose a person':(talk?.title||found.title||anchor.name||programme?.title||'Research brief'),
     person:needsHint?'':found.person,organization:needsHint?'':found.organization,facts:usable?found.facts:[],candidates:choices,contact,
     conversation:usable?(defaultQuestion(goal,message,found.organization)||found.conversation||programmeStarter):'',clarification:found.clarification,reason,runtime:mode,
+    recommendations:usable&&programmeList&&programme?tools.recommendations.get(programme.url):undefined,
     requestedRuntime:requested,tools:[...tools.used],fallback};
 }

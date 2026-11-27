@@ -15,6 +15,7 @@ import { getFacts,independentEvidence,ingestObservation,sourceUrl } from './evid
 import type { Claim,Fact,Predicate } from './evidence.ts';
 import { normalized } from './identity.ts';
 import { fetchLuma } from './luma.ts';
+import { programmeTalks } from './luma-programs.ts';
 import { structuredLog } from './logs.ts';
 import { localIntent } from './models.ts';
 import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
@@ -78,6 +79,23 @@ async function writeSource(c:PoolClient,person:Candidate,predicate:Predicate='pu
   return [...new Map(parts.map(e=>[e.id,e])).values()];
 }
 
+async function recordProgrammeEvidence(c:PoolClient,job:WorkItem,title:string,
+  recommendations:Answer['recommendations'],evidence:Evidence[]) {
+  if(!recommendations)return;
+  const scope={owner:job.owner,connection:job.connection_id ?? undefined};
+  const items=[...recommendations.meetings,...recommendations.talks.map(talk=>({...talk,
+    excerpt:[talk.subtitle,talk.title].filter(Boolean).join(' · ')}))];
+  for(const item of items) {
+    const url=item.url&&sourceUrl(item.url);
+    const excerpt=item.excerpt;
+    if(!url||!excerpt||evidence.some(reference=>reference.url===url&&
+      normalized(reference.excerpt ?? '').includes(normalized(item.title))))continue;
+    const saved=await ingestObservation(scope,{url,issuer:'Programme · '+title,excerpt,observedAt:new Date().toISOString()},
+      [{subject:item.title,predicate:'public_program',value:excerpt}],c);
+    evidence.push(...saved.evidence);
+  }
+}
+
 function personAnswer(person:Candidate,evidence:Evidence[],rank?:Ranked):Answer {
   const role = person.role ? [person.role,person.company].filter(Boolean).join(' at ') : person.company;
   const published = evidence.length > 0;
@@ -108,7 +126,9 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
   const eventUrl = job.input.eventUrl;
   const demo = job.input.demo === true && process.env.BEFOREHI_DEMO === '1' && config.origin ? demoProgram(config.origin) : undefined;
   if (!demo && !eventUrl) throw Error('Event unavailable.');
-  const event = demo?.event ?? (await fetchLuma(eventUrl!)).event;
+  const page = demo ? undefined : await fetchLuma(eventUrl!);
+  const event = demo?.event ?? page!.event;
+  const talks = page ? programmeTalks(page) : [];
   let people = await directory(db,event,{collectEvent:demo ? async () => demo.roster : collectPublicEvent,
     enrichProfiles:async () => ({verified:[],deferred:[]}),normalizeFacets});
   if(!demo && process.env.GETXAPI_API_KEY && people.some(person=>person.socials.x) && await paidOwner(db,job.owner)) {
@@ -152,9 +172,13 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const detail = items.length ? 'People supported by the published programme. Participation labels reflect the source.'
       : geo ? 'The published programme did not confirm any completed investment with a verified European destination.'
       : 'No matching people could be confirmed from the published programme. A hidden guest list is not imported.';
+    await recordProgrammeEvidence(c,job,event.name,{meetings:[],talks},allEvidence);
     const answer: Answer = {answer_id:briefId,outcome:status,hud:items.slice(0,3).map(p=>p.name).join(' · ') || 'No verified matches',detail,
       evidence:[...new Map(allEvidence.map(e=>[e.id,e])).values()],as_of:allEvidence[0]?.observed_at,
-      missing:items.length ? [] : [geo ? 'verified_deal_geography' : 'public_programme_match']};
+      missing:items.length ? [] : [geo ? 'verified_deal_geography' : 'public_programme_match'],
+      recommendations:{meetings:items.map(person=>({title:person.name,
+        subtitle:[person.role,person.organization].filter(Boolean).join(' · '),
+        detail:ranks.get(person.id)?.reason,brief_id:person.brief_id})),talks}};
     await putBrief(c,job.owner,job.connection_id,event.name,event.name,answer);
     if (job.connection_id) await c.query("UPDATE connections SET coverage='program_only',synced_at=now() WHERE id=$1 AND owner=$2",[job.connection_id,job.owner]);
     return complete(c,job,items.length ? 'done' : 'partial','Complete',
@@ -226,18 +250,22 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       research.reason==='scope_required'?clarifications.scope:
       research.reason==='provider_unavailable'?clarifications.provider:clarifications.unknown;
     const title=ambiguous?(russian?'Уточни человека':'Choose a person'):research.title;
+    await recordProgrammeEvidence(c,job,title,research.recommendations,evidence);
     const answer:Answer={answer_id:id,outcome:ambiguous?'ambiguous':facts.length?'supported':'partial',
       hud:(facts[0]?.text ?? detail).slice(0,100),detail,evidence,missing:ambiguous?['identity']:facts.length?[]:[research.reason],
       ...((facts.length||ambiguous)?{as_of:observedAt}:{}),
-      ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact}:{}),
+      ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,
+        recommendations:research.recommendations}:{}),
       ...(ambiguous?{candidates:research.candidates.map((match,index)=>({
         id:String(index+1),name:match.name,organization:match.organization,role:'',url:match.source.url,
       }))}:{})};
     await putBrief(c,job.owner,job.connection_id,ambiguous?'':subject,title,answer);
-    await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
-      [randomUUID(),job.input.thread_id,id,message,job.input.channel]);
-    await c.query('UPDATE threads SET subject=$2,brief_id=$3 WHERE id=$1 AND owner=$4',
-      [job.input.thread_id,ambiguous?'':subject,id,job.owner]);
+    if(!job.input.topic_overview) {
+      await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
+        [randomUUID(),job.input.thread_id,id,message,job.input.channel]);
+      await c.query('UPDATE threads SET subject=$2,brief_id=$3 WHERE id=$1 AND owner=$4',
+        [job.input.thread_id,ambiguous?'':subject,id,job.owner]);
+    }
     await complete(c,job,answer.outcome==='supported'?'done':'partial','Complete',{brief_id:id,thread_id:job.input.thread_id,
       runtime:research.runtime,requested_runtime:research.requestedRuntime,reason:research.reason,tools:research.tools,fallback:research.fallback});
     return facts.length;

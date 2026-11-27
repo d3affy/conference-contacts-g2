@@ -286,3 +286,148 @@ test('a turn can reuse unused settled capacity but keeps uncertain holds',enable
   assert.equal(await call(null),true);
   assert.equal(await call(2),undefined);
 });
+
+test('event and linked meeting open one topic with one background brief across channels',enabled,async()=>{
+  const user=7995701;
+  const [telegramToken,other,installed]=await Promise.all([telegram(user),telegram(user+1),
+    api.inject({method:'POST',url:'/api/sessions'})]);
+  const glasses=installed.json().token;
+  const owner=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[user])).rows[0].id;
+  await db.query(`INSERT INTO account_installations(installation_id,account_id)
+    SELECT id,$2 FROM installations WHERE token_hash=$1`,[digest(glasses),owner]);
+  const eventId='evt-topic-'+randomUUID(), meetingId=randomUUID(), connection=randomUUID();
+  const url='https://luma.com/topic-test-programme';
+  const start=new Date(Date.now()+86_400_000).toISOString();
+  await db.query('INSERT INTO events(id,info) VALUES($1,$2)',[eventId,
+    {id:eventId,name:'Topic Test Conference',url,start,city:'Berlin',timezone:'Europe/Berlin'}]);
+  await db.query("INSERT INTO connections(id,owner,provider) VALUES($1,$2,'ics')",[connection,owner]);
+  await db.query(`INSERT INTO meetings(id,owner,connection_id,external_id,title,starts_at,ends_at,event_url)
+    VALUES($1,$2,$3,'fixture','Topic Test Conference',$4,$4,$5)`,[meetingId,owner,connection,start,url]);
+  const ref={kind:'event',event_id:eventId,url};
+  const open=(token,ref,options={})=>request('POST','/chat/topics/open',token,{ref,...options});
+  const responses=await Promise.all([open(telegramToken,ref),open(glasses,{kind:'meeting',meeting_id:meetingId}),
+    open(telegramToken,{kind:'event',url:'https://lu.ma/topic-test-programme/?utm_source=test'})]);
+  for(const response of responses)assert.equal(response.statusCode,200,response.body);
+  const [first,...equivalent]=responses.map(response=>response.json());
+  assert.equal(first.topic.title,'Topic Test Conference');
+  assert.ok(first.overview.job_id);
+  for(const next of equivalent) {
+    assert.equal(next.thread_id,first.thread_id);
+    assert.equal(next.overview.job_id,first.overview.job_id);
+  }
+  const threadPath='/chat/threads/'+first.thread_id;
+  assert.equal((await request('GET',threadPath,other)).statusCode,404);
+  assert.deepEqual((await request('GET',threadPath,glasses)).json().items,[]);
+  const started=await request('POST','/chat/turns',glasses,{thread_id:first.thread_id,
+    message:'Who is speaking?',client_request_id:'topic-first-question'});
+  assert.equal(started.statusCode,202,started.body);
+  const input=(await db.query('SELECT input FROM work_jobs WHERE id=$1',[started.json().job_id])).rows[0].input;
+  assert.ok(input.chat.context.event_id===eventId || input.chat.context.event_url===url);
+  assert.equal((await request('GET',threadPath,telegramToken)).json().items.length,1);
+  const data={event:{api_id:eventId,name:'Topic Test Conference',start_at:start},hosts:[
+    {api_id:'test-speaker',name:'Mira Lee',bio_short:'Tech Lead at Runbook and host of the infrastructure programme.'},
+    {api_id:'second-speaker',name:'Alex Rivera',bio_short:'Founder at Northline Robotics. Builds robots for factory inspections.'}],
+    description_mirror:{type:'doc',content:['17:00 · Doors open','17:30 · Incident response panel','18:10 — Live demo of alert grouping'].map(text=>
+      ({type:'paragraph',content:[{type:'text',text}]}))}};
+  const localWorker={...config,fetcher:async target=>{
+    assert.equal(new URL(target).hostname,'luma.com');
+    return new Response('<html><script id="__NEXT_DATA__">'+JSON.stringify({props:{pageProps:{initialData:{data}}}})+'</script></html>');
+  }};
+  await runBeforehiOne(db,localWorker);
+  await runBeforehiOne(db,localWorker);
+  const overview=(await request('GET','/jobs/'+first.overview.job_id,telegramToken)).json();
+  assert.equal(overview.result.brief.answer.outcome,'supported');
+  assert.match(overview.result.brief.answer.detail,/Mira Lee/);
+  const recommendations=overview.result.brief.answer.recommendations;
+  assert.deepEqual(recommendations.meetings.map(item=>item.title).sort(),['Alex Rivera','Mira Lee']);
+  assert.deepEqual(recommendations.talks,[
+    {title:'Incident response panel',subtitle:'17:30',url},
+    {title:'Live demo of alert grouping',subtitle:'18:10',url},
+  ]);
+  const fromPrepared=await open(telegramToken,{kind:'brief',brief_id:overview.result.brief.id,
+    thread_id:overview.result.brief.thread_id});
+  assert.equal(fromPrepared.statusCode,200,fromPrepared.body);
+  assert.equal(fromPrepared.json().thread_id,first.thread_id);
+  assert.deepEqual(fromPrepared.json().brief.answer.recommendations,recommendations);
+  const openRecommendation=(token,group,index)=>open(token,{kind:'recommendation',brief_id:overview.result.brief.id,group,index});
+  const mira=await openRecommendation(telegramToken,'meetings',0);
+  const talk=await openRecommendation(telegramToken,'talks',0);
+  assert.equal(mira.statusCode,200,mira.body);
+  assert.equal(talk.statusCode,200,talk.body);
+  assert.equal(mira.json().topic.kind,'person');
+  assert.equal(talk.json().topic.kind,'talk');
+  assert.equal(talk.json().topic.title,'Incident response panel');
+  assert.equal(talk.json().topic.source,'17:30 · Topic Test Conference');
+  assert.notEqual(talk.json().thread_id,mira.json().thread_id);
+  assert.notEqual(talk.json().thread_id,first.thread_id);
+  assert.equal((await openRecommendation(glasses,'talks',0)).json().thread_id,talk.json().thread_id);
+  assert.equal((await openRecommendation(other,'talks',0)).statusCode,404);
+  assert.equal((await openRecommendation(telegramToken,'talks',2)).statusCode,404);
+  const laterTalk=(await openRecommendation(telegramToken,'talks',1)).json();
+  assert.match(laterTalk.brief.answer.evidence[0].excerpt,/18:10 · Live demo of alert grouping/);
+  const history=(await request('GET','/history',telegramToken)).json();
+  assert.deepEqual(history.items.map(item=>item.question),['Who is speaking?']);
+  const fromHistory=(await open(telegramToken,{kind:'brief',brief_id:history.items[0].brief.id,thread_id:first.thread_id})).json();
+  assert.equal(fromHistory.thread_id,first.thread_id);
+  assert.equal(fromHistory.topic.kind,'event');
+  const saved=await request('POST','/bookmarks',telegramToken,{brief_id:history.items[0].brief.id,client_action_id:'topic-save'});
+  assert.equal(saved.statusCode,201,saved.body);
+  const fromSaved=(await open(glasses,{kind:'brief',brief_id:history.items[0].brief.id},{prepare:false})).json();
+  assert.equal(fromSaved.thread_id,first.thread_id);
+  assert.notEqual((await open(other,ref,{prepare:false})).json().thread_id,first.thread_id);
+  await db.query("UPDATE work_jobs SET state='failed',result=NULL WHERE id=$1",[first.overview.job_id]);
+  assert.equal((await open(telegramToken,ref)).json().overview.job_id,first.overview.job_id);
+  const retry=(await open(telegramToken,ref,{retry:true})).json();
+  assert.equal(retry.thread_id,first.thread_id);
+  assert.notEqual(retry.overview.job_id,first.overview.job_id);
+  await runBeforehiOne(db,localWorker);
+  const followUp=await request('POST','/chat/turns',telegramToken,{thread_id:talk.json().thread_id,
+    message:'What is this talk about?',client_request_id:'topic-talk-follow-up'});
+  assert.equal(followUp.statusCode,202,followUp.body);
+  await runBeforehiOne(db,localWorker);
+  const answer=(await request('GET','/jobs/'+followUp.json().job_id,telegramToken)).json().result.brief;
+  assert.match(answer.answer.detail,/17:30 · Incident response panel/);
+  assert.equal((await open(telegramToken,{kind:'brief',brief_id:answer.id,thread_id:talk.json().thread_id})).json().topic.kind,'talk');
+  const fromBrief=await open(glasses,{kind:'brief',brief_id:talk.json().brief.id,thread_id:talk.json().thread_id});
+  assert.equal(fromBrief.statusCode,200,fromBrief.body);
+  assert.equal(fromBrief.json().thread_id,talk.json().thread_id);
+});
+
+test('new evidence stays visible through the UTC date boundary',enabled,async()=>{
+  const {transaction}=await import('../server/db.ts');
+  const {getFacts,ingestObservation}=await import('../server/evidence.ts');
+  await transaction(db,async client=>{
+    await client.query("SET LOCAL TIME ZONE 'Europe/Berlin'");
+    const subject='UTC Boundary Robotics';
+    await ingestObservation('public',{url:'https://company.example/robots',issuer:subject,
+      excerpt:'The company builds inspection robots.',observedAt:'2026-11-26T23:30:00.000Z'},
+    [{subject,predicate:'organization_description',value:'Builds inspection robots'}],client);
+    const result=await getFacts(client,randomUUID(),subject,['organization_description'],'2026-11-26');
+    assert.equal(result.current[0]?.value,'Builds inspection robots');
+  });
+});
+
+test('topic identity reuses an exact directory match and keeps unconfirmed homonyms separate',enabled,async()=>{
+  const user=7995703;
+  const token=await telegram(user);
+  const owner=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[user])).rows[0].id;
+  const event='evt-topic-person-'+randomUUID(), person='person-topic-'+randomUUID();
+  await db.query('INSERT INTO events(id,info) VALUES($1,$2)',[event,{name:'Directory topic fixture'}]);
+  await db.query('INSERT INTO people(id,profile) VALUES($1,$2)',[person,{}]);
+  await db.query('INSERT INTO event_people(event_id,person_id,entry) VALUES($1,$2,$3)',[event,person,
+    {id:person,name:'Lane Kim',company:'Northline Robotics',role:'Founder'}]);
+  const makeBrief=async subject=>{
+    const id=randomUUID();
+    await db.query('INSERT INTO briefs(id,owner,subject,title,answer) VALUES($1,$2,$3,$3,$4)',[id,owner,subject,
+      {answer_id:id,outcome:'supported',hud:'A profile',detail:'A profile',missing:[],evidence:[]}]);
+    return id;
+  };
+  const refs=await Promise.all(['Lane Kim | Northline Robotics','Lane Kim | Northline Robotics','Lane Kim | Other company',
+    'Lane Kim | Other company'].map(makeBrief));
+  const opened=await Promise.all(refs.map(brief_id=>request('POST','/chat/topics/open',token,{ref:{kind:'brief',brief_id}})));
+  for(const response of opened)assert.equal(response.statusCode,200,response.body);
+  const [known,same,...unconfirmed]=opened.map(response=>response.json());
+  assert.equal(known.topic.kind,'person');
+  assert.equal(same.thread_id,known.thread_id);
+  assert.equal(new Set([known,...unconfirmed].map(item=>item.thread_id)).size,3);
+});

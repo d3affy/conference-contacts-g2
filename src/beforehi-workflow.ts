@@ -1,5 +1,5 @@
 import { BeforehiError } from './beforehi-client.ts';
-import type { Bookmark, Brief, ChatContext, ChatThread, Job, Page, Started } from './beforehi-client.ts';
+import type { Bookmark, Brief, ChatContext, ChatThread, Job, OpenTopic, Page, Started, TopicRef } from './beforehi-client.ts';
 
 type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
 type Question = { message: string; threadId?: string; context?: ChatContext };
@@ -103,6 +103,8 @@ export function createBeforehiWorkflow(request: Request) {
         return { ...result, thread_id: result.thread_id };
       });
     },
+    openTopic: (ref: TopicRef, { prepare = true, retry = false } = {}) =>
+      request<OpenTopic>('/chat/topics/open', 'POST', { ref, prepare, retry }),
     loadRecentChat: () => request<{ thread_id: string | null }>('/chat/recent'),
     loadThread: (id: string, before?: string) => request<ChatThread>('/chat/threads/' + encodeURIComponent(id) +
       (before ? '?before=' + encodeURIComponent(before) : '')),

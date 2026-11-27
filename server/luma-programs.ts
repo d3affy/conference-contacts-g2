@@ -1,5 +1,6 @@
 import { cleanText, fetchLuma, fingerprint, lumaUrl, personName } from './luma.ts';
 import type { Candidate, EventInfo } from './types.ts';
+import type { ProgrammeItem } from './personal.ts';
 
 type LumaPage = Awaited<ReturnType<typeof fetchLuma>>;
 const meetingKinds = [/\breception\b/iu, /\bmixer\b/iu, /\bnetworking\b/iu];
@@ -19,6 +20,21 @@ function agendaSlot(text: string) {
   if (!range) return '';
   const start = clockMinutes(range[1]), end = clockMinutes(range[2]);
   return Number.isFinite(start) && Number.isFinite(end) ? `${start}-${end}` : '';
+}
+
+export function programmeTalks(page:LumaPage):ProgrammeItem[] {
+  const items=new Map<string,ProgrammeItem>();
+  for(const {text} of page.description) {
+    const match=/^(\d{1,2}:[0-5]\d(?:\s*[ap]m)?)(?:\s*[-–—]\s*(\d{1,2}:[0-5]\d(?:\s*[ap]m)?))?(?:\s+[·|–—-]\s*|\s*:\s+|\s+)(.{3,140})$/iu.exec(text);
+    if(!match)continue;
+    const [,start,end,title]=match;
+    if(!Number.isFinite(clockMinutes(start))||(end&&!Number.isFinite(clockMinutes(end))))continue;
+    if(!/\b(?:keynote|panel|fireside|talk|workshop|demo|presentation|roundtable)\b/iu.test(title))continue;
+    const subtitle=end?`${start}–${end}`:start;
+    items.set(`${subtitle} ${title.toLowerCase()}`,{title,subtitle,url:page.event.url});
+    if(items.size===5)break;
+  }
+  return [...items.values()];
 }
 
 function participationEvidence(target: LumaPage, program: LumaPage) {
@@ -78,7 +94,7 @@ export async function linkedLumaInvestors(target: LumaPage): Promise<Candidate[]
     ...line.links.map(link=>link.url), ...(line.text.match(/https:\/\/(?:luma\.com|lu\.ma)\/[\w-]+\/?/gu) ?? []),
   ]);
   const urls = [...new Set(links.map(lumaUrl).filter(url => url && url !== target.event.url))].slice(0,4);
-  const pages = await Promise.allSettled(urls.map(fetchLuma));
+  const pages = await Promise.allSettled(urls.map(url=>fetchLuma(url)));
   const people = new Map<string, Candidate>();
   for (const page of pages) {
     if (page.status !== 'fulfilled' || page.value.event.id === target.event.id) continue;

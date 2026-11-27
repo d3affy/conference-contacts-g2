@@ -102,3 +102,24 @@ test('loads recent chats, chat pages, original brief context and paginated saved
     '/briefs/brief%2Fid', '/briefs/brief%2Fid', '/bookmarks?limit=8&cursor=a%2Bb',
   ]);
 });
+
+test('linked clients open the same topic without starting separate conversations', async () => {
+  const requests=[];
+  const shared={thread_id:'topic-thread',topic:{kind:'meeting',title:'Design review'}};
+  const workflow=createBeforehiWorkflow(async (path,method,data)=>{
+    requests.push({path,method,data});
+    if(path==='/chat/topics/open')return shared;
+    return {thread_id:data.thread_id,job_id:'question'};
+  });
+  const ref={kind:'meeting',meeting_id:'meeting-id'};
+  assert.deepEqual(await workflow.openTopic(ref),shared);
+  assert.deepEqual(await workflow.openTopic(ref,{prepare:false}),shared);
+  assert.deepEqual(await workflow.openTopic(ref,{retry:true}),shared);
+  await workflow.sendQuestion({message:'Who is speaking?',threadId:shared.thread_id});
+  assert.deepEqual(requests.slice(0,3),[
+    {path:'/chat/topics/open',method:'POST',data:{ref,prepare:true,retry:false}},
+    {path:'/chat/topics/open',method:'POST',data:{ref,prepare:false,retry:false}},
+    {path:'/chat/topics/open',method:'POST',data:{ref,prepare:true,retry:true}},
+  ]);
+  assert.equal(requests[3].data.thread_id,'topic-thread');
+});

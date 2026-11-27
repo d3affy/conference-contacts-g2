@@ -11,7 +11,7 @@ import { briefView,grantActive } from './personal.ts';
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
 type Preferences = { about:string; goal:string; runtime:RuntimePreference };
-export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string };
+export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string; event_url?:string };
 export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference };
 
 export function runtimeStatus() {
@@ -52,29 +52,36 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
   const key=field(body.client_request_id,100,'request key');
   const thread=body.thread_id===undefined?undefined:idField(body.thread_id);
   const scope=fields(body.context ?? {});
-  const context:ChatContext={
+  const requestedContext:ChatContext={
     brief_id:scope.brief_id===undefined?undefined:idField(scope.brief_id),
     meeting_id:scope.meeting_id===undefined?undefined:idField(scope.meeting_id),
     event_id:scope.event_id===undefined?undefined:field(scope.event_id,160,'event'),
   };
-  if (Object.values(context).filter(Boolean).length>1) throw problem(400,'Select one context for this turn.');
+  if (Object.values(requestedContext).filter(Boolean).length>1) throw problem(400,'Select one context for this turn.');
   return transaction(db,async c=>{
     await lockPrincipal(c,p);
-    return receipt(c,p.account,'chat',key,{thread,message,context},async()=>{
+    return receipt(c,p.account,'chat',key,{thread,message,context:requestedContext},async()=>{
       const threadId=thread ?? randomUUID();
       const inFlight=(await c.query<{count:number}>(`SELECT count(*)::int AS count FROM work_jobs
-        WHERE owner=$1 AND kind='brief' AND input ? 'chat' AND state IN ('queued','running')`,[p.account])).rows[0].count;
+        WHERE owner=$1 AND kind='brief' AND input ? 'chat' AND input->>'topic_overview' IS DISTINCT FROM 'true'
+        AND state IN ('queued','running')`,[p.account])).rows[0].count;
       if(inFlight>=3) throw problem(429,'Finish an active conversation before starting another.');
       let name='',organization='',connection:string|null=null;
-      let briefId=context.brief_id;
+      let context={...requestedContext};
+      let priorBrief:string|undefined;
       if (thread) {
-        const row=(await c.query<{brief_id:string|null}>('SELECT brief_id FROM threads WHERE id=$1 AND owner=$2',[thread,p.account])).rows[0];
+        const row=(await c.query<{brief_id:string|null;context:ChatContext|null}>(`
+          SELECT t.brief_id,x.context FROM threads t LEFT JOIN topic_threads x ON x.thread_id=t.id AND x.owner=t.owner
+          WHERE t.id=$1 AND t.owner=$2`,[thread,p.account])).rows[0];
         if (!row) throw problem(404,'Conversation not found.');
         const active=await c.query(`SELECT 1 FROM work_jobs WHERE owner=$1 AND kind='brief' AND input ? 'chat'
+          AND input->>'topic_overview' IS DISTINCT FROM 'true'
           AND input->>'thread_id'=$2 AND state IN ('queued','running') LIMIT 1`,[p.account,thread]);
         if (active.rowCount) throw problem(409,'This conversation already has a turn in progress.');
-        if (!context.meeting_id&&!context.event_id) briefId ??= row.brief_id ?? undefined;
+        if(row.context)context={...row.context};
+        priorBrief=row.brief_id ?? undefined;
       }
+      let briefId=context.brief_id ?? (context.meeting_id||context.event_id||context.event_url ? undefined : priorBrief);
       if (briefId) {
         const brief=await briefView(c,p.account,briefId);
         if (brief.answer.outcome==='unavailable' && context.brief_id) throw problem(404,'Brief not found.');
@@ -109,6 +116,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
 export async function recentChat(db:Pool,owner:string) {
   const row=(await db.query<{thread_id:string}>(`SELECT t.id AS thread_id FROM threads t JOIN work_jobs j
     ON j.owner=t.owner AND j.input->>'thread_id'=t.id::text WHERE t.owner=$1 AND j.kind='brief' AND j.input ? 'chat'
+    AND j.input->>'topic_overview' IS DISTINCT FROM 'true'
     ORDER BY j.created_at DESC,j.id DESC LIMIT 1`,[owner])).rows[0];
   return row ?? {thread_id:null};
 }
@@ -124,6 +132,7 @@ export async function chatTurns(db:Pool,owner:string,thread:string,before?:strin
       j.result->>'reason' AS reason,j.result->>'fallback' AS fallback,(j.connection_id IS NULL OR (c.owner=j.owner AND ${grantActive})) AS visible
       FROM work_jobs j LEFT JOIN connections c ON c.id=j.connection_id
       WHERE j.owner=$1 AND j.kind='brief' AND j.input ? 'chat' AND j.input->>'thread_id'=$2
+      AND j.input->>'topic_overview' IS DISTINCT FROM 'true'
       AND ($3::uuid IS NULL OR (j.created_at,j.id)<(SELECT p.created_at,p.id FROM work_jobs p WHERE p.id=$3 AND p.owner=$1 AND p.input->>'thread_id'=$2))
       ORDER BY j.created_at DESC,j.id DESC LIMIT 21`,[owner,thread,marker])).rows;
     const items=[];

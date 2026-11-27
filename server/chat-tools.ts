@@ -8,6 +8,8 @@ import { hostedWeb } from './runtime/chat-protocol.ts';
 import type { ResearchTool } from './runtime/chat-protocol.ts';
 import { localIntent } from './models.ts';
 import { rankPeople } from './ranking.ts';
+import { programmeTalks } from './luma-programs.ts';
+import type { Answer } from './personal.ts';
 
 const sourceId={type:'string',description:'An S-number returned by an approved tool in this turn.'};
 const query={type:'string',description:'Public professional search terms. For X use an exact person or event name, without query operators.'};
@@ -68,6 +70,7 @@ function acceptedLeadUrl(value:string) {
 
 export class ChatTools {
   readonly sources=new Map<string,ChatSource>();
+  readonly recommendations=new Map<string,NonNullable<Answer['recommendations']>>();
   readonly used=new Set<string>();
   readonly unavailable=new Set<string>();
   private readonly cache=new Map<string,Promise<Result>>();
@@ -198,16 +201,30 @@ export class ChatTools {
   private async programme(source:ChatSource) {
     const url=lumaUrl(source.url);
     if(!url)return result('policy_blocked');
-    const {event,people}=await fetchLuma(url);
+    const page=await fetchLuma(url,this.fetcher);
+    const {event,people}=page;
     source.title=event.name;
     const rank=await rankPeople(people,localIntent(this.programmeGoal,''),'',async()=>{throw Error('Local programme ranking.');});
     const places=new Map(rank.map((entry,index)=>[entry.id,index]));
     const selected=[...people].sort((a,b)=>(places.get(a.id)??Infinity)-(places.get(b.id)??Infinity)).slice(0,8);
+    const talks=programmeTalks(page);
+    const meetings=selected.slice(0,3).map(person=>{
+      const reference=person.sources.find(item=>lumaUrl(item.url)===url);
+      return {title:person.name,subtitle:[person.role,person.company].filter(Boolean).join(' · '),
+        detail:rank.find(item=>item.id===person.id)?.reason,organization:person.company,url:reference?.url ?? event.url,
+        excerpt:reference?.quote};
+    });
+    if(meetings.length||talks.length)this.recommendations.set(url,{meetings,talks});
     const rows=selected.flatMap(person=>{
       const reference=person.sources.find(item=>lumaUrl(item.url)===url);
       const text=tidy(reference?.quote || [person.name,person.role,person.company].filter(Boolean).join(' · '),480);
       return text?this.mark({url,title:event.name,text,channel:'luma',date:event.start,attendance:person.attendance},true)??[]:[];
     });
+    for(const talk of talks) {
+      const text=`${talk.subtitle} · ${talk.title}`;
+      const source=this.mark({url,title:event.name,text,channel:'luma',date:event.start},true);
+      if(source)rows.push(source);
+    }
     return result(rows.length?'ok':'empty',rows);
   }
 

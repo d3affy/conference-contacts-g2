@@ -64,7 +64,7 @@ export async function getFacts(db: Pool | PoolClient, owner: string, subject: st
     jsonb_build_object('id',e.id,'claim_id',c0.id,'url',s.url,'label',s.issuer,'observed_at',s.observed_at,'excerpt',s.excerpt) AS evidence
     FROM claims c0 JOIN claim_evidence e ON e.claim_id=c0.id JOIN source_observations s ON s.id=e.observation_id
     LEFT JOIN connections c ON c.id=s.connection_id
-    WHERE c0.subject=$2 AND c0.predicate=ANY($3) AND s.usable AND s.observed_at::date<=$4::date AND
+    WHERE c0.subject=$2 AND c0.predicate=ANY($3) AND s.usable AND (s.observed_at AT TIME ZONE 'UTC')::date<=$4::date AND
     (s.owner IS NULL OR s.owner=$1) AND (s.connection_id IS NULL OR (c.owner=$1 AND ${grantActive}))
     ORDER BY c0.effective_on DESC NULLS LAST,s.observed_at DESC,e.id LIMIT 30`, [owner, normalized(subject), predicates, asOf]);
   return relevantFacts(r.rows, asOf);

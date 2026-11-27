@@ -1,9 +1,11 @@
 export type Source = { id:string; label:string; url:string; observed_at:string; excerpt?:string };
+export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; url?:string; brief_id?:string };
 export type Brief = { id:string; subject:string; title:string; thread_id?:string; answer:{
   outcome:'supported'|'partial'|'ambiguous'|'unavailable'; hud:string; detail:string; evidence:Source[]; missing:string[];
   as_of?:string; contact?:{label:string;url:string}; conversation?:string;
   facts?:{text:string;evidence_id:string;kind:string;date?:string}[];
   candidates?:{id:string;name:string;organization:string;url?:string}[];
+  recommendations?:{meetings:ProgrammeItem[];talks:ProgrammeItem[]};
 } };
 export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null};
 export type HomeEvent = {event_id?:string;title:string;url:string;starts_at?:string;ends_at?:string;city?:string;timezone?:string;seen_at:string};
@@ -20,6 +22,17 @@ export type Started = {job_id:string;thread_id?:string;resolution_id?:string;can
 export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;brief?:Brief};
 export type ChatThread = {thread_id:string;items:ChatTurn[];next_cursor?:string|null};
 export type ChatContext = {brief_id?:string;meeting_id?:string;event_id?:string};
+export type TopicRef =
+  | {kind:'event';event_id?:string;url?:string}
+  | {kind:'meeting';meeting_id:string}
+  | {kind:'brief';brief_id:string;thread_id?:string}
+  | {kind:'recommendation';brief_id:string;group:'meetings'|'talks';index:number};
+export type TopicSummary = {
+  kind:'event'|'meeting'|'person'|'brief'|'talk';title:string;starts_at?:string;city?:string;
+  source?:string;url?:string;timezone?:string;
+};
+export type TopicOverview = {job_id:string;state:string;stage?:string};
+export type OpenTopic = {thread_id:string;topic:TopicSummary;brief?:Brief;overview?:TopicOverview};
 export type Preferences = {about:string;goal:string;runtime:'default'|'codex'|'responses';available:{codex:boolean;responses:boolean;default:'codex'|'responses'}};
 export type Pairing = {pairing_id:string;status?:string;code?:string;expires_at?:string;
   snapshot?:{briefs:number;bookmarks:number;conversations:number;jobs:number;busy:boolean;revision:string}};
@@ -35,11 +48,12 @@ export class BeforehiError extends Error {
   }
 }
 
-export async function beforehiRequest<T>(base:string,token:string,path:string,method='GET',data?:unknown,extra:Record<string,string>={}) {
+export async function beforehiRequest<T>(base:string,token:string,path:string,method='GET',data?:unknown,
+  extra:Record<string,string>={},fetcher:typeof fetch=(input,init)=>globalThis.fetch(input,init)) {
   const headers = new Headers(extra);
   if (token) headers.set('Authorization','Bearer '+token);
   if (data !== undefined) headers.set('Content-Type','application/json');
-  const response = await fetch(base.replace(/\/+$/,'') + '/v1' + path,{
+  const response = await fetcher(base.replace(/\/+$/,'') + '/v1' + path,{
     method,headers,body:data === undefined ? undefined : JSON.stringify(data),cache:'no-store',signal:AbortSignal.timeout(15_000),
   });
   if (response.status===204) return undefined as T;

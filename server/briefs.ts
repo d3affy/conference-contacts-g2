@@ -17,7 +17,7 @@ type BriefInput = {
 };
 export type WorkItem = {
   id: string; owner: string; connection_id: string | null; kind: 'brief'|'event'|'calendar'|'delivery'; input_key: string;
-  input: BriefInput & {eventUrl?: string; goal?: string; demo?: boolean; bookmark_id?: string; again?: boolean};
+  input: BriefInput & {eventUrl?: string; goal?: string; demo?: boolean; bookmark_id?: string; again?: boolean; topic_overview?: boolean};
   lease: string; attempts: number;
 };
 

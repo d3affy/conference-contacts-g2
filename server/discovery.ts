@@ -25,7 +25,7 @@ export async function resolveEvents(intent: Intent): Promise<EventInfo[]> {
   async function verify(hits: Hit[]) {
     const urls = [...new Set(hits.map(hit => lumaUrl(hit.url)).filter(Boolean))].filter(url => !visited.has(url)).slice(0, 5);
     for (const url of urls) visited.add(url);
-    const pages = await Promise.allSettled(urls.map(fetchLuma));
+    const pages = await Promise.allSettled(urls.map(url=>fetchLuma(url)));
     for (const page of pages) if (page.status === 'fulfilled') {
       const event = page.value.event;
       if (matchEventTitle(intent.eventName, event.name) && matchesEventEdition(event, intent)) relevant.set(event.id, event);

@@ -1,5 +1,5 @@
 import { escapeHtml as e,safeHref } from './mini-ui';
-import type { Brief,ChatTurn,Source } from './beforehi-client';
+import type { Brief,ChatTurn,ProgrammeItem,Source } from './beforehi-client';
 
 export function evidenceLink(source:Pick<Source,'url'|'label'>,kind='citation') {
   const href=safeHref(source.url);
@@ -16,6 +16,15 @@ export function briefFacts(brief:Brief) {
   }).join('');
 }
 
+export function recommendationList(label:string,items:ProgrammeItem[],group:'meetings'|'talks') {
+  return '<ul class="recommendation-list" aria-label="'+e(label)+'">'+items.map((item,index)=>{
+    const copy='<strong>'+e(item.title)+'</strong>'+(item.subtitle?'<small>'+e(item.subtitle)+'</small>':'');
+    return '<li><button type="button" class="recommendation-row" data-action="topic-recommendation" data-id="'+group+':'+index+'">'+
+      '<span class="recommendation-copy">'+copy+'</span><span class="recommendation-arrow" aria-hidden="true">›</span>'+
+      (item.detail?'<span class="recommendation-detail">'+e(item.detail)+'</span>':'')+'</button></li>';
+  }).join('')+'</ul>';
+}
+
 function options(brief:Brief,turnId:string) {
   if (brief.answer.outcome!=='ambiguous')return '';
   return '<div class="chat-options">'+(brief.answer.candidates ?? []).map(candidate=>{
@@ -25,10 +34,10 @@ function options(brief:Brief,turnId:string) {
   }).join('')+'</div>';
 }
 
-export function renderChatTurn(turn:ChatTurn) {
+export function renderChatTurn(turn:ChatTurn,showBrief=true) {
   const {brief}=turn;
   const pending=turn.state==='queued'||turn.state==='running';
-  const view=brief && (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
+  const view=showBrief && brief && (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
   const answer=brief?briefFacts(brief):
     '<p'+(pending?' aria-live="polite"':'')+'>'+e(turn.stage || (pending?'Preparing your answer…':'This turn could not be completed.'))+'</p>';
   const ask=brief?.answer.conversation?
@@ -40,5 +49,5 @@ export function renderChatTurn(turn:ChatTurn) {
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
       (brief?options(brief,turn.id):'')+
       (view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
-        '<small>Open brief in Cards</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
+        '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
 }

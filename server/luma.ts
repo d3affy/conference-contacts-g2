@@ -137,11 +137,11 @@ export function parseLumaPage(html: string, url: string) {
   }
   return {event,people:[...people.values()],agenda:lines,description};
 }
-export async function fetchLuma(url: string) {
+export async function fetchLuma(url: string, fetcher:typeof fetch=fetch) {
   let target = lumaUrl(url);
   const signal = AbortSignal.timeout(15000);
   for (let redirects = 0; target && redirects < 4; redirects++) {
-    const res = await fetch(target,{redirect:'manual',signal,headers:{accept:'text/html'}});
+    const res = await fetcher(target,{redirect:'manual',signal,headers:{accept:'text/html'}});
     if (res.status >= 300 && res.status < 400) { const next = res.headers.get('location'); if (!next) break; target = lumaUrl(new URL(next,target).href); continue; }
     if (!res.ok) throw Error('Luma could not open this public event. Check its link and retry.');
     const body = await res.text();

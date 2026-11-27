@@ -7,6 +7,7 @@ import { idField, problem } from './input.ts';
 
 type Queryable = Pool | PoolClient;
 export type Evidence = { id: string; claim_id: string; url: string; label: string; observed_at: string; excerpt?: string };
+export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; url?:string; brief_id?:string; organization?:string; excerpt?:string };
 export type Answer = {
   answer_id: string; outcome: 'supported' | 'partial' | 'ambiguous' | 'unavailable';
   hud: string; detail: string; as_of?: string; missing: string[]; evidence: Evidence[];
@@ -14,6 +15,8 @@ export type Answer = {
   facts?: {text:string;evidence_id:string;kind:string;date?:string}[];
   conversation?:string;
   contact?: { url: string; label: string };
+  recommendations?: { meetings:ProgrammeItem[]; talks:ProgrammeItem[] };
+  topic_context?: {kind:'person'|'talk'; source?:string};
 };
 export type Brief = { id: string; subject: string; title: string; answer: Answer; created_at: Date; thread_id?:string };
 

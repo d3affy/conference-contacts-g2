@@ -1,8 +1,8 @@
 import { BeforehiError } from './beforehi-client';
-import type {Brief,ChatContext,Meeting,Page,Pairing} from './beforehi-client';
+import type {Brief,ChatContext,Meeting,Page,Pairing,TopicRef} from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import type {HttpConferenceRepository} from './http-repository';
-import {escapeHtml as e,safeHref} from './mini-ui';
+import type {GlassesRoute} from './beforehi-plugin';
 
 export type GlassesAction = 'bh-open'|'bh-back'|'bh-select'|'bh-save'|'bh-question'|'bh-voice';
 export type GlassesView = {
@@ -24,6 +24,34 @@ export class GlassesAssistant {
     this.workflow=createBeforehiWorkflow(repository.beforehi.bind(repository));
   }
   snapshot():GlassesView {return this.work;}
+  route():GlassesRoute|undefined {
+    if(!this.work.active||this.work.busy)return;
+    if(this.work.error)return {kind:'error',message:this.work.error};
+    if(this.page==='home')return {kind:'home'};
+    if(this.page==='saved')return {kind:'saved'};
+    if(this.page==='pair')return {kind:'pairing',pairing:this.work.pairing};
+    if(this.work.brief)return {kind:'brief',brief:this.work.brief,threadId:this.thread};
+  }
+
+  presentBrief(brief:Brief,threadId?:string,saved=false) {
+    this.leavePendingAction();
+    this.openBrief(brief,threadId,saved);
+  }
+
+  openEventSearch() {
+    this.leavePendingAction();
+    this.page='home';
+    this.update({active:false,busy:'',error:'',voice:'',badge:''});
+  }
+
+  private leavePendingAction() {
+    this.stopPairing();
+    this.question?.abort();
+    this.question=undefined;
+    this.actionRevision++;
+    this.work={...this.work,busy:'',error:'',voice:'',badge:'',pairing:undefined};
+  }
+
   private data<T>(path:string,method='GET',value?:unknown) {return this.repository.beforehi<T>(path,method,value);}
 
   private update(fields:Partial<GlassesView>) {
@@ -85,19 +113,28 @@ export class GlassesAssistant {
     } catch { /* The next poll retries a temporary network error. */ }
   }
 
-  private async openBrief(brief:Brief,thread?:string,saved=false) {
+  private openBrief(brief:Brief,thread?:string,saved=false) {
     this.page='detail';
     this.thread=thread ?? brief.thread_id;
     const candidates=brief.answer.candidates ?? [];
     if(brief.answer.outcome==='ambiguous'&&candidates.length) this.page='choose';
-    this.update({brief,title:brief.title,info:brief.answer.hud,
+    this.update({active:true,brief,title:brief.title,info:brief.answer.hud,
       rows:this.page==='choose'?candidates.map(item=>({id:'choice:'+item.id,label:[item.name,item.organization].filter(Boolean).join(' · ')})):[],saved});
   }
 
-  private async ask(message:string,context?:ChatContext,thread?:string) {
+  private async ask(message:string,context?:ChatContext,thread?:string,topic?:TopicRef) {
     const controller=new AbortController();
     this.question=controller;
     try {
+      if(topic) {
+        const opened=await this.workflow.openTopic(topic,{prepare:false});
+        controller.signal.throwIfAborted();
+        thread=opened.thread_id;
+        if(opened.brief?.answer.outcome==='supported') {
+          await this.openBrief(opened.brief,thread);
+          return;
+        }
+      }
       const started=await this.workflow.sendQuestion({message,context,threadId:thread});
       const result=await this.workflow.waitForBrief(started,{
         signal:controller.signal,
@@ -139,9 +176,16 @@ export class GlassesAssistant {
         else if(id==='saved') await this.pinScreen();
         else if(id.startsWith('card:')) {
           const card=await this.workflow.loadBrief(id.slice(5));
-          await this.openBrief(card.brief,card.thread_id,true);
+          const topic=card.brief.answer.outcome==='unavailable'?undefined:await this.workflow.openTopic({
+            kind:'brief',brief_id:card.brief.id,thread_id:card.thread_id ?? undefined,
+          },{prepare:false});
+          await this.openBrief(card.brief,topic?.thread_id ?? card.thread_id,true);
         }
-        else if(id.startsWith('meeting:')) {this.thread=undefined;await this.ask('Prepare for this meeting',{meeting_id:id.slice(8)});}
+        else if(id.startsWith('meeting:')) {
+          const meeting_id=id.slice(8);
+          this.thread=undefined;
+          await this.ask('Prepare for this meeting',{meeting_id},undefined,{kind:'meeting',meeting_id});
+        }
         else if(id.startsWith('chat:')) {
           const thread=await this.workflow.loadThread(id.slice(5));
           const latest=[...thread.items].reverse().find(turn=>turn.brief);
@@ -169,27 +213,4 @@ export class GlassesAssistant {
     } finally {if(revision===this.actionRevision)this.update({busy:''});}
   }
 
-  render(root:HTMLElement) {
-    const model=this.work;
-    const items=model.rows.map(row=>'<button class="event-card" data-bh="'+e(row.id)+'">'+e(row.label)+'</button>').join('');
-    const sources=model.brief?.answer.evidence.filter(item=>safeHref(item.url)).map(item=>'<li><a target="_blank" rel="noopener noreferrer" href="'+e(safeHref(item.url))+'">'+e(item.label)+'</a></li>').join('') ?? '';
-    root.innerHTML='<section class="beforehi-panel"><button type="button" class="quiet-button" data-bh=":back">‹ Back</button><h1>'+e(model.title)+'</h1>'+
-      (model.badge||model.error||model.busy ? '<p role="status">'+e(model.error||model.busy||model.badge)+'</p>' : '')+
-      (model.pairing?.code ? '<p class="beforehi-code">'+e(model.pairing.code)+'</p>' : '')+
-      '<p>'+e(model.brief?.answer.detail ?? model.info)+'</p>'+items+(sources?'<ul>'+sources+'</ul>':'')+
-      (model.brief&&this.linked&&/^[a-zA-Z0-9_]{5,32}$/.test(String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? ''))?
-        '<a class="quiet-button" target="_blank" rel="noopener noreferrer" href="https://t.me/'+e(String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME))+'">Continue in Telegram</a>':'')+
-      (model.brief&&!model.saved&&model.brief.answer.outcome!=='unavailable'?'<button type="button" data-bh=":save" class="save-button">Save card</button>':'')+
-      '<form id="beforehi-question"><label><span>Ask about this meeting or enter a name</span><input name="question" maxlength="800" required></label>'+
-      '<button type="submit" class="save-button">Ask</button></form></section>';
-    root.querySelectorAll<HTMLButtonElement>('button[data-bh]').forEach(button=>button.addEventListener('click',()=>{
-      const id=button.dataset.bh;
-      void this.act(id===':back'?'bh-back':id===':save'?'bh-save':'bh-select',id);
-    }));
-    root.querySelector<HTMLFormElement>('#beforehi-question')?.addEventListener('submit',event=>{
-      event.preventDefault();
-      const value=new FormData(event.currentTarget as HTMLFormElement).get('question');
-      if(typeof value==='string') void this.act('bh-question',undefined,value);
-    });
-  }
 }

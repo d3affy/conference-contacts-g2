@@ -28,6 +28,7 @@ export async function migrate(db: Pool) {
   const schema = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
   const beforeHi = await readFile(new URL('./schema-beforehi.sql', import.meta.url), 'utf8');
   const chat = await readFile(new URL('./schema-chat.sql', import.meta.url), 'utf8');
+  const topic = await readFile(new URL('./schema-topic.sql', import.meta.url), 'utf8');
   await transaction(db, async c => {
     await c.query("SELECT pg_advisory_xact_lock(hashtext('g2-schema-v1'))");
     await c.query(schema);
@@ -36,6 +37,11 @@ export async function migrate(db: Pool) {
     if (migration.rowCount) await c.query(beforeHi);
     const chatMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (2) ON CONFLICT DO NOTHING RETURNING version');
     if (chatMigration.rowCount) await c.query(chat);
+    const topicMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (3) ON CONFLICT DO NOTHING RETURNING version');
+    if (topicMigration.rowCount) await c.query(topic);
+    const talkMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (4) ON CONFLICT DO NOTHING RETURNING version');
+    if (talkMigration.rowCount) await c.query(`ALTER TABLE topic_threads DROP CONSTRAINT topic_threads_topic_kind_check,
+      ADD CONSTRAINT topic_threads_topic_kind_check CHECK (topic_kind IN ('event','meeting','person','brief','talk'))`);
   });
 }
 

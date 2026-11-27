@@ -15,6 +15,7 @@ import { importData } from './imports.ts';
 import { directorySearch, selectCandidate, startBrief, viewJob } from './briefs.ts';
 import { chatTurns,readPreferences,recentChat,savePreferences,startChat } from './chat.ts';
 import { listHomeEvents } from './home-events.ts';
+import { openTopic } from './topics.ts';
 
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
@@ -124,6 +125,10 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.get('/preferences', req => readPreferences(db, principal(req).account));
     api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
     api.get('/chat/recent',req=>recentChat(db,principal(req).account));
+    api.post('/chat/topics/open',{bodyLimit:4096},async (req,reply)=>{
+      const p=principal(req); await limit('topic:'+p.account,60);
+      return reply.send(await openTopic(db,p,req.body));
+    });
     api.get<Id & {Querystring:{before?:string}}>('/chat/threads/:id',req=>chatTurns(db,principal(req).account,idField(req.params.id),req.query.before));
     api.post('/chat/turns',{bodyLimit:8192},async (req,reply)=>{
       const p=principal(req);

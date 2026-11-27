@@ -7,5 +7,17 @@
     <title>BeforeHi</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
   </head>
-  <body><main id="beforehi" class="shell"></main><script type="module" src="/src/mini.ts"></script></body>
+  <body>
+    <main id="beforehi" class="shell">
+      <div class="mini-screen"></div>
+      <div class="dock-glow" aria-hidden="true" hidden></div>
+      <nav class="tab-dock" aria-label="BeforeHi" hidden></nav>
+      <div class="mini-feedback">
+        <p class="feedback-status" role="status"></p>
+        <p class="feedback-error" role="alert"></p>
+      </div>
+      <div id="list-actions-menu" class="list-actions-menu" role="group" aria-label="Row actions" hidden></div>
+    </main>
+    <script type="module" src="/src/mini.ts"></script>
+  </body>
 </html>

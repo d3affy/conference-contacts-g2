@@ -5,6 +5,7 @@ import { LocalConferenceRepository } from './local-repository';
 import { createRepository, HttpConferenceRepository } from './http-repository';
 import { GlassesAssistant } from './glasses-assistant';
 import type { GlassesAction } from './glasses-assistant';
+import type { GlassesRoute } from './beforehi-plugin';
 import { renderPhone } from './phone';
 import { ConferenceSession, type SearchCheckpoint } from './session';
 import { readTabState, writeTabState } from './tab-storage';
@@ -32,16 +33,64 @@ const act: Act = (action, id, value) => {
 let device = 'On phone';
 let refreshHud: (() => void) | undefined;
 const currentView = () => ({...session.view(device),beforehi:assistant?.snapshot()});
+let sharedFrame:HTMLIFrameElement|undefined;
+let eventSearchOpen=false;
+let glassesListener:((route:GlassesRoute)=>void)|undefined;
+let lastGlassesRoute='';
+let reflectingBrief=false;
+
+if(repository instanceof HttpConferenceRepository && assistant) {
+  const http=repository, glasses=assistant;
+  const frame=document.createElement('iframe');
+  sharedFrame=frame;
+  frame.title='BeforeHi';
+  frame.className='beforehi-webview';
+  frame.allow='clipboard-write';
+  root.hidden=true;
+  window.beforeHiPluginHost=source=>{
+    if(source!==frame.contentWindow)return;
+    return {
+      request:http.beforehi.bind(http),
+      observeGlasses(listener) {glassesListener=listener;lastGlassesRoute='';publishGlassesRoute();},
+      presentBrief(brief,thread,saved) {
+        reflectingBrief=true;
+        try {glasses.presentBrief(brief,thread,saved);}
+        finally {reflectingBrief=false;}
+      },
+      pairing(action) {void glasses.act('bh-select',action);},
+      openEventSearch() {eventSearchOpen=true;glasses.openEventSearch();},
+    };
+  };
+  frame.src=new URL('./mini.html',document.baseURI).href;
+  root.after(frame);
+}
+
+function publishGlassesRoute() {
+  const route=assistant?.route();
+  if(!assistant?.snapshot().active)lastGlassesRoute='';
+  if(!route||!glassesListener)return;
+  const key=JSON.stringify(route);
+  if(lastGlassesRoute===key)return;
+  lastGlassesRoute=key;
+  if(reflectingBrief)return;
+  eventSearchOpen=false;
+  glassesListener(route);
+}
 
 function phone() {
-  if(assistant?.snapshot().active) {assistant.render(root);return;}
+  publishGlassesRoute();
+  if(sharedFrame) {
+    sharedFrame.hidden=eventSearchOpen;
+    root.hidden=!eventSearchOpen;
+    if(!eventSearchOpen)return;
+  }
   renderPhone(root,currentView(),act);
-  if(!assistant) return;
+  if(!sharedFrame)return;
   const launch=document.createElement('button');
   launch.type='button';
-  launch.textContent='BeforeHi · meetings and Telegram';
+  launch.textContent='‹ Back to BeforeHi';
   launch.className='quiet-button beforehi-launch';
-  launch.addEventListener('click',()=>act('bh-open'));
+  launch.addEventListener('click',()=>{eventSearchOpen=false;draw();});
   root.prepend(launch);
 }
 
