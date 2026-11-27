@@ -13,7 +13,11 @@ import talkIcon from '@phosphor-icons/core/assets/regular/presentation-chart.svg
 import personIcon from '@phosphor-icons/core/assets/regular/user-focus.svg?raw';
 import moreIcon from '@phosphor-icons/core/assets/regular/dots-three.svg?raw';
 import sendIcon from '@phosphor-icons/core/assets/regular/paper-plane-tilt.svg?raw';
-import { BeforehiError,beforehiRequest } from './beforehi-client';
+import microphoneIcon from '@phosphor-icons/core/assets/regular/microphone.svg?raw';
+import stopIcon from '@phosphor-icons/core/assets/fill/stop-fill.svg?raw';
+import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
+import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
+import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
 import type { Bookmark,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,Started,OpenTopic,TopicRef } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
@@ -23,6 +27,8 @@ import type { TelegramAppearance,Theme } from './mini-ui';
 import { evidenceLink,recommendationList,renderChatTurn } from './chat-ui';
 import { chatHome,historyItemKind } from './chat-home';
 import type { HomeCard } from './chat-home';
+import { createPhoneVoice } from './phone-voice';
+import { dictationCancelProgress,dictationZone } from './dictation-gesture';
 
 type Telegram = TelegramAppearance & {
   initData:string;themeParams?:Theme;ready():void;expand():void;
@@ -122,6 +128,16 @@ let scrollChat=false;
 let listMenuTrigger:HTMLButtonElement|undefined;
 let displayedFeedback='';
 let feedbackTimer:number|undefined;
+let renderedPage:{key:string;depth:number;tabIndex:number;panel?:TopicPanel}|undefined;
+let pageMotion:Animation|undefined;
+const reducedMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
+const navigationMotion={duration:200,easing:'cubic-bezier(.2,.7,.2,1)'};
+const tabMotion={duration:300,easing:'cubic-bezier(.25,.55,.3,1)'};
+type HeldDictation={pointerId:number;start:{x:number;y:number};bounds:DOMRect;
+  zone:ReturnType<typeof dictationZone>;cancelProgress:number;started:boolean;timer?:number};
+let heldDictation:HeldDictation|undefined;
+let voiceLocked=false;
+let voiceHint='';
 
 async function request<T>(path:string,method='GET',data?:unknown,extra?:Record<string,string>) {
   if(!plugin)return beforehiRequest<T>(base,token,path,method,data,extra);
@@ -136,6 +152,64 @@ async function request<T>(path:string,method='GET',data?:unknown,extra?:Record<s
   }
 }
 const workflow = createBeforehiWorkflow(request);
+const phoneVoice=createPhoneVoice(async (wav,signal)=>{
+  try {return await (plugin?plugin.dictate(wav,signal):beforehiTranscribe(base,token,wav,signal));}
+  catch(err) {
+    if((err as Partial<BeforehiError>)?.status===401&&!signal.aborted) {loseSession();render();}
+    throw err;
+  }
+},state=>{
+  if(state.phase==='idle'||state.phase==='transcribing') {
+    clearHeldDictation();
+    voiceLocked=false;
+  }
+  syncComposer();
+},text=>putChatDraft(text,undefined,false));
+
+function clearHeldDictation() {
+  window.clearTimeout(heldDictation?.timer);
+  heldDictation=undefined;
+}
+
+function cancelDictation(hint='') {
+  clearHeldDictation();
+  voiceLocked=false;
+  voiceHint=hint;
+  phoneVoice.cancel();
+  syncComposer();
+}
+
+function beginHeldDictation(hold:HeldDictation) {
+  if(heldDictation!==hold||hold.started||hold.zone==='cancel')return;
+  hold.started=true;
+  voiceHint='';
+  void phoneVoice.start();
+}
+
+function updateDictationGesture(event:PointerEvent) {
+  const hold=heldDictation;
+  if(!hold||hold.pointerId!==event.pointerId)return;
+  const zone=dictationZone(hold.start,{x:event.clientX,y:event.clientY},hold.bounds);
+  if(zone==='lock') {
+    hold.zone=zone;
+    voiceLocked=true;
+    beginHeldDictation(hold);
+    clearHeldDictation();
+    syncComposer();
+    return;
+  }
+  const progress=dictationCancelProgress(hold.start.x,event.clientX);
+  const progressChanged=progress!==hold.cancelProgress;
+  hold.cancelProgress=progress;
+  if(hold.zone!==zone) {
+    hold.zone=zone;
+    if(zone==='hold'&&hold.timer===undefined)beginHeldDictation(hold);
+    syncComposer();
+  } else if(progressChanged) {
+    screen.querySelector<HTMLElement>('.voice-feedback')?.style.setProperty('--voice-cancel-progress',String(progress));
+  }
+  return hold;
+}
 const action = (label:string,actionName:string,id='',kind='secondary') =>
   '<button type="button" class="button '+kind+'" data-action="' + actionName + '" data-id="' + e(id) +
   '"' + (busy ? ' disabled' : '') + '>' + e(label) + '</button>';
@@ -233,9 +307,75 @@ function home() {
 }
 
 function renderComposer(prompts:string,placeholder:string,waiting=false) {
-  return '<div class="chat-controls">'+prompts+'<form class="composer" data-form="chat"><label class="sr-only" for="chat-message">Message BeforeHi</label>'+
+  return '<div class="chat-controls">'+(prompts?'<div class="chat-prompt-list">'+prompts+'</div>':'')+
+    '<div class="voice-notice" role="status" hidden></div>'+
+    '<form class="composer" data-form="chat" data-waiting="'+waiting+'"><label class="sr-only" for="chat-message">Message BeforeHi</label>'+
     '<textarea id="chat-message" name="message" rows="1" maxlength="800" placeholder="'+e(placeholder)+'" required>'+e(chatDraft)+'</textarea>'+
-    '<button class="button primary" type="submit" aria-label="Send"'+(waiting||sending||turns.some(pendingTurn)?' disabled':'')+'>'+icon(sendIcon)+'</button></form></div>';
+    '<div class="voice-feedback" inert><span class="voice-dot" aria-hidden="true"></span>'+
+    '<span class="voice-timer" aria-hidden="true"></span><span class="voice-status" role="status"></span>'+
+    '<button class="button quiet voice-cancel" type="button" data-action="voice-cancel" aria-label="Cancel dictation">Cancel</button></div>'+
+    '<div class="voice-lock-guide" aria-hidden="true">'+icon(lockIcon)+icon(caretUpIcon)+'</div>'+
+    '<button class="button primary composer-action" type="button">'+
+    '<span class="composer-icon" data-icon="microphone" aria-hidden="true">'+icon(microphoneIcon)+'</span>'+
+    '<span class="composer-icon" data-icon="stop" aria-hidden="true">'+icon(stopIcon)+'</span>'+
+    '<span class="composer-icon" data-icon="send" aria-hidden="true">'+icon(sendIcon)+'</span>'+
+    '<span class="composer-icon" data-icon="busy" aria-hidden="true"><span class="voice-spinner"></span></span></button></form></div>';
+}
+
+function syncComposer() {
+  const controls=screen.querySelector<HTMLElement>('.chat-controls');
+  if(!controls)return;
+  const form=controls.querySelector<HTMLFormElement>('.composer')!;
+  const field=form.querySelector<HTMLTextAreaElement>('textarea')!;
+  const button=form.querySelector<HTMLButtonElement>('.composer-action')!;
+  const feedback=controls.querySelector<HTMLElement>('.voice-feedback')!;
+  const status=controls.querySelector<HTMLElement>('.voice-status')!;
+  const timer=controls.querySelector<HTMLElement>('.voice-timer')!;
+  const cancel=controls.querySelector<HTMLButtonElement>('.voice-cancel')!;
+  const prompts=controls.querySelector<HTMLElement>('.chat-prompt-list');
+  const notice=controls.querySelector<HTMLElement>('.voice-notice')!;
+  const {phase,seconds,error:voiceError}=phoneVoice.state();
+  const active=phase!=='idle';
+  const hasDraft=Boolean(chatDraft.trim());
+  const mode=phase==='recording'?(voiceLocked?'locked':'holding'):active?phase:hasDraft?'send':'microphone';
+  const buttonLabels={send:'Send',microphone:'Hold to dictate',opening:'Opening microphone…',
+    holding:'Recording',locked:'Stop recording',transcribing:'Transcribing…'};
+  const cancelZone=heldDictation?.zone==='cancel';
+  if(button.dataset.mode!==mode) {
+    button.dataset.mode=mode;
+    button.setAttribute('aria-label',buttonLabels[mode]);
+    button.title=buttonLabels[mode];
+    button.type=mode==='send'?'submit':'button';
+    if(mode==='microphone'||mode==='locked')button.dataset.action=mode==='microphone'?'voice-start':'voice-stop';
+    else delete button.dataset.action;
+  }
+  button.disabled=form.dataset.waiting==='true'||sending||mode==='transcribing'||
+    (mode==='send'&&turns.some(pendingTurn));
+  field.inert=active;
+  field.readOnly=active;
+  if(prompts)prompts.inert=active||field.value.length>0;
+  feedback.inert=!active;
+  feedback.style.setProperty('--voice-cancel-progress',String(heldDictation?.cancelProgress??0));
+  form.toggleAttribute('data-voice-discard',cancelZone);
+  form.toggleAttribute('data-voice-pressed',!!heldDictation&&!active);
+  form.toggleAttribute('data-voice-guide',!!heldDictation&&active);
+  if(active) {
+    feedback.dataset.phase=phase;
+    const text=cancelZone?'Release to cancel':mode==='holding'?'Swipe up to lock · Left to cancel':
+      mode==='locked'?'Recording locked':buttonLabels[mode];
+    if(status.textContent!==text) {
+      const label=document.createElement('span');
+      label.textContent=text;
+      status.replaceChildren(label);
+    }
+    const time=phase==='recording'?'0:'+String(seconds).padStart(2,'0'):'';
+    if(timer.textContent!==time)timer.textContent=time;
+    cancel.hidden=!voiceLocked&&phase!=='transcribing';
+  }
+  notice.hidden=!voiceError&&!voiceHint;
+  notice.toggleAttribute('data-error',!!voiceError);
+  const message=voiceError||voiceHint;
+  if(notice.textContent!==message)notice.textContent=message;
 }
 
 function settings() {
@@ -350,7 +490,9 @@ function topicView() {
     value.topic.kind==='meeting'?['What should I know before this meeting?','What should I ask?','Give me a concise briefing.']:
     value.topic.kind==='talk'?['What is this talk about?','What should I ask the speaker?','What should I know before attending?']:
     ['What should I ask them?','What are they working on?','How can I help them?'];
-  const prompts='<div class="chat-suggestions" aria-label="Suggested questions">'+suggestions.map(text=>'<button type="button" data-action="topic-suggestion" data-id="'+e(text)+'">'+icon(chatIcon)+'<span>'+e(text)+'</span></button>').join('')+'</div>';
+  const [firstPrompt,...extraPrompts]=suggestions.map(text=>'<button type="button" data-action="topic-suggestion" data-id="'+e(text)+'">'+icon(chatIcon)+'<span>'+e(text)+'</span></button>');
+  const prompts='<div class="chat-suggestions" aria-label="Suggested questions">'+firstPrompt+
+    '<div class="chat-suggestions-extra"><div>'+extraPrompts.join('')+'</div></div></div>';
   return '<div class="topic-screen"><div class="topic-pinned"><div class="topic-top">'+action('‹ Back','topic-back','','quiet')+moreActions+'</div>'+pageHeading(summary.title,meta)+
     (topicDemo?'<p class="notice">Fictional demo programme</p>':'')+
     '<section class="topic-summary">'+(preview?'<p class="topic-excerpt">'+e(preview)+'</p>':'')+
@@ -415,6 +557,33 @@ function renderFeedback() {
   positionFeedback();
 }
 
+function animateNavigation(key:string) {
+  const previous=renderedPage;
+  const depth=topicOrigins.length;
+  const tabIndex=ready&&signed&&!setup?tabs.findIndex(item=>item.id===tab):-1;
+  renderedPage={key,depth,tabIndex,panel:topicPanel};
+  if(!previous||reducedMotion.matches)return;
+  if(key===previous.key&&depth===previous.depth) {
+    if(topicPanel!==previous.panel)screen.querySelector('.topic-content')?.animate?.([{opacity:.66},{opacity:1}],navigationMotion);
+    return;
+  }
+  pageMotion?.cancel();
+  const tabDirection=tabIndex>=0&&previous.tabIndex>=0?Math.sign(tabIndex-previous.tabIndex):0;
+  const offset=tabDirection?tabDirection*32:Math.sign(depth-previous.depth)*12;
+  const start:Keyframe={opacity:tabDirection ? 0.55 : 0.66};
+  const end:Keyframe={opacity:1};
+  const fixedComposer=tab==='home'&&!topic&&turns.length>0;
+  if(offset&&fixedComposer) {
+    // A transform on the page would move its fixed composer out of the viewport's coordinate space.
+    start.left=`${offset}px`;
+    end.left='0px';
+  } else if(offset) {
+    start.transform=`translateX(${offset}px)`;
+    end.transform='none';
+  }
+  pageMotion=screen.animate?.([start,end],tabDirection?tabMotion:navigationMotion);
+}
+
 function render() {
   closeListMenu();
   const previousTopic=screen.querySelector<HTMLElement>('.topic-content');
@@ -428,6 +597,7 @@ function render() {
   if (!ready || !signed) {
     screen.innerHTML = pageHeading(ready ? (plugin?'Could not open BeforeHi':'Open BeforeHi in Telegram') : 'Opening BeforeHi…','',
       ready ? (plugin?action('Retry','plugin-retry','','quiet'):botLink?link('Open the BeforeHi bot',botLink):'') : '');
+    animateNavigation(ready?'signed-out':'loading');
     renderFeedback();
     return;
   }
@@ -441,6 +611,8 @@ function render() {
   root.classList.toggle('chat-home-shell',inChat&&!topic&&!turns.length);
   root.classList.toggle('topic-shell',Boolean(topic));
   screen.innerHTML = body;
+  animateNavigation(setup?'setup':topic?`topic:${JSON.stringify(topicRef)}`:tab==='home'&&turns.length?'conversation':tab);
+  syncComposer();
   const topicContent=screen.querySelector<HTMLElement>('.topic-content');
   if(topicContent) {
     topicContent.scrollTop=topicScrollTop;
@@ -511,6 +683,7 @@ async function loadHomeContext(apply=()=>true) {
 async function selectTab(next:Tab) {
   const revision=++tabRevision;
   if(!signed||busy||(next===tab&&!topic))return;
+  cancelDictation();
   const current=()=>revision===tabRevision&&signed&&!busy;
   const needsRefresh=(data:Tab)=>Date.now()-(tabLoadedAt[data] ?? 0)>tabFreshForMs;
   const showsUpcoming=next==='home'||next==='cards';
@@ -549,6 +722,7 @@ function stopChatWatch() {
 function stopTopicWatch(){topicWatch?.abort();topicWatch=undefined;}
 
 function stopTopicWork() {
+  cancelDictation();
   stopTopicWatch();stopChatWatch();topicRevision++;chatRevision++;sending=false;scrollChat=false;
 }
 
@@ -742,7 +916,7 @@ function resetChat(keepQuestionReceipt=false) {
   homeScrollTop=0;
 }
 async function sendChat(message:string,context?:ChatContext) {
-  if(sending||turns.some(pendingTurn)||!message.trim()||(topic&&!topic.thread_id))return;
+  if(sending||phoneVoice.state().phase!=='idle'||turns.some(pendingTurn)||!message.trim()||(topic&&!topic.thread_id))return;
   const text=message.trim();
   const revision=chatRevision;
   const topicThread=topic?.thread_id;
@@ -780,7 +954,10 @@ async function operation(name:string,fn:()=>Promise<void>) {
 
 root.addEventListener('input',event=>{
   tabRevision++;
-  if(event.target instanceof HTMLTextAreaElement&&event.target.id==='chat-message') chatDraft=event.target.value;
+  if(event.target instanceof HTMLTextAreaElement&&event.target.id==='chat-message') {
+    chatDraft=event.target.value;
+    cancelDictation();
+  }
 });
 root.addEventListener('submit', event => {
   const target=event.target;
@@ -825,13 +1002,17 @@ root.addEventListener('submit', event => {
   });
 });
 
-function putChatDraft(text:string,context?:ChatContext) {
+function putChatDraft(text:string,context?:ChatContext,focus=true) {
   const field=root.querySelector<HTMLTextAreaElement>('#chat-message');
   if(!field)return;
+  cancelDictation();
   chatDraft=field.value=text.slice(0,field.maxLength);
   chatDraftContext=context ? {text:chatDraft,context} : undefined;
-  field.focus({preventScroll:true});
-  field.setSelectionRange(chatDraft.length,chatDraft.length);
+  syncComposer();
+  if(focus) {
+    field.focus({preventScroll:true});
+    field.setSelectionRange(chatDraft.length,chatDraft.length);
+  }
 }
 
 function closeListMenu(restoreFocus=false) {
@@ -875,11 +1056,47 @@ const handleViewportChange=()=>{
 document.addEventListener('scroll',handleViewportChange,{capture:true,passive:true});
 window.addEventListener('resize',handleViewportChange);
 root.addEventListener('pointerdown',event=>{
-  if(topic&&document.activeElement?.id==='chat-message'&&(event.target as Element).closest('.chat-suggestions button'))
+  const target=event.target as Element;
+  const mic=target.closest<HTMLButtonElement>('button[data-action="voice-start"]');
+  if(mic?.form&&!mic.disabled&&event.isPrimary&&event.button===0&&!heldDictation) {
+    event.preventDefault();
+    closeListMenu();
+    tabRevision++;
+    const hold:HeldDictation={pointerId:event.pointerId,start:{x:event.clientX,y:event.clientY},
+      bounds:mic.form.getBoundingClientRect(),zone:'hold',cancelProgress:0,started:false};
+    heldDictation=hold;
+    try {root.setPointerCapture(event.pointerId);} catch { /* Window listeners still track the gesture. */ }
+    hold.timer=window.setTimeout(()=>{
+      hold.timer=undefined;
+      beginHeldDictation(hold);
+    },160);
+    syncComposer();
+    return;
+  }
+  if(topic&&document.activeElement?.id==='chat-message'&&target.closest('.chat-suggestions button'))
     event.preventDefault();
 });
+window.addEventListener('pointermove',updateDictationGesture);
+window.addEventListener('pointerup',event=>{
+  const hold=updateDictationGesture(event);
+  if(!hold)return;
+  clearHeldDictation();
+  if(hold.zone==='cancel')cancelDictation();
+  else if(phoneVoice.state().phase==='recording')phoneVoice.stop();
+  else cancelDictation(hold.started?'Hold until recording starts.':'Hold to record. Swipe up to lock.');
+});
+const cancelHeldDictation=(event:PointerEvent)=>{
+  if(heldDictation?.pointerId===event.pointerId)cancelDictation();
+};
+window.addEventListener('pointercancel',cancelHeldDictation);
+root.addEventListener('lostpointercapture',cancelHeldDictation);
+root.addEventListener('contextmenu',event=>{
+  if(heldDictation||(event.target as Element).closest('[data-mode="microphone"]'))event.preventDefault();
+});
 root.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&listMenuTrigger) {event.preventDefault();closeListMenu(true);}
+  if(event.key!=='Escape')return;
+  if(listMenuTrigger) {event.preventDefault();closeListMenu(true);}
+  else if(heldDictation||phoneVoice.state().phase!=='idle') {event.preventDefault();cancelDictation();}
 });
 
 root.addEventListener('click',event=>{
@@ -901,6 +1118,16 @@ root.addEventListener('click',event=>{
     return;
   }
   tabRevision++;
+  if(kind==='voice-start') {
+    if(event.detail===0&&!heldDictation&&phoneVoice.state().phase==='idle') {
+      voiceLocked=true;
+      voiceHint='';
+      void phoneVoice.start();
+    }
+    return;
+  }
+  if(kind==='voice-stop') {phoneVoice.stop();return;}
+  if(kind==='voice-cancel') {cancelDictation();return;}
   if (kind==='finish-setup' || kind==='setup-luma') {
     if(kind==='setup-luma')stopChatWatch();
     setup=false;localStorage.setItem(launchKey,'done');tab=kind==='setup-luma'?'settings':'home';render();return;
@@ -1052,9 +1279,11 @@ if (viewport) {
 }
 
 document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='hidden')cancelDictation();
   if (document.visibilityState==='visible' && signed && !busy)
     void Promise.all([refresh(),tab==='home'||tab==='cards'?loadHomeContext():undefined]).then(render).catch(()=>{});
 });
+window.addEventListener('pagehide',()=>cancelDictation());
 
 async function followGlasses(route:GlassesRoute) {
   const revision=++tabRevision;

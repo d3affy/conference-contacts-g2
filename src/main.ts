@@ -45,12 +45,13 @@ if(repository instanceof HttpConferenceRepository && assistant) {
   sharedFrame=frame;
   frame.title='BeforeHi';
   frame.className='beforehi-webview';
-  frame.allow='clipboard-write';
+  frame.allow='clipboard-write; microphone';
   root.hidden=true;
   window.beforeHiPluginHost=source=>{
     if(source!==frame.contentWindow)return;
     return {
       request:http.beforehi.bind(http),
+      dictate:http.dictate.bind(http),
       observeGlasses(listener) {glassesListener=listener;lastGlassesRoute='';publishGlassesRoute();},
       presentBrief(brief,thread,saved) {
         reflectingBrief=true;

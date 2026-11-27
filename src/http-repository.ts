@@ -1,5 +1,5 @@
 import type { Attendee, Conference, ConferenceRepository, ConferenceResults, ContactState, SearchOptions, SearchStatus } from './domain';
-import { BeforehiError, beforehiRequest } from './beforehi-client';
+import { BeforehiError, beforehiRequest,beforehiTranscribe } from './beforehi-client';
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
 type FetchLike = typeof fetch;
@@ -37,14 +37,20 @@ export class HttpConferenceRepository implements ConferenceRepository {
     if (!response.ok) throw new HttpRequestError(response.status);
     return response;
   }
-  async beforehi<T>(path:string, method='GET', data?:unknown, extra?:Record<string,string>,renew=true):Promise<T> {
+  private async withBeforehiSession<T>(send:(token:string)=>Promise<T>,renew=true):Promise<T> {
     const token=await this.sessionToken();
-    try {return await beforehiRequest<T>(this.baseUrl,token,path,method,data,extra,this.fetcher);}
+    try {return await send(token);}
     catch(error) {
       if(!(error instanceof BeforehiError)||error.status!==401||!renew)throw error;
       if(this.token===token) {this.token=undefined;this.storage.setItem(this.originKey(),'');}
-      return this.beforehi<T>(path,method,data,extra,false);
+      return this.withBeforehiSession(send,false);
     }
+  }
+  beforehi<T>(path:string,method='GET',data?:unknown,extra?:Record<string,string>):Promise<T> {
+    return this.withBeforehiSession(token=>beforehiRequest<T>(this.baseUrl,token,path,method,data,extra,this.fetcher));
+  }
+  dictate(wav:ArrayBuffer,signal:AbortSignal) {
+    return this.withBeforehiSession(token=>beforehiTranscribe(this.baseUrl,token,wav,signal,this.fetcher));
   }
   async listConferences(): Promise<Conference[]> { return await (await this.request('/conferences')).json(); }
   async listAttendees(conferenceId: string, searchId?: string): Promise<Attendee[]> {

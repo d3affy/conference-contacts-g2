@@ -56,8 +56,20 @@ export async function beforehiRequest<T>(base:string,token:string,path:string,me
   const response = await fetcher(base.replace(/\/+$/,'') + '/v1' + path,{
     method,headers,body:data === undefined ? undefined : JSON.stringify(data),cache:'no-store',signal:AbortSignal.timeout(15_000),
   });
+  return beforehiJson<T>(response);
+}
+
+async function beforehiJson<T>(response:Response):Promise<T> {
   if (response.status===204) return undefined as T;
   const json = await response.json().catch(()=>({}));
   if (!response.ok) throw new BeforehiError(response.status,json);
   return json as T;
+}
+
+export async function beforehiTranscribe(base:string,token:string,wav:ArrayBuffer,signal:AbortSignal,
+  fetcher:typeof fetch=(input,init)=>globalThis.fetch(input,init)) {
+  const response=await fetcher(base.replace(/\/+$/,'')+'/v1/transcriptions',{
+    method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'audio/wav'},body:wav,cache:'no-store',signal,
+  });
+  return (await beforehiJson<{text:string}>(response)).text;
 }

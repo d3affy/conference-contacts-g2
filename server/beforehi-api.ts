@@ -20,7 +20,8 @@ import { openTopic } from './topics.ts';
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
 
-export async function beforehiApi(app: FastifyInstance, db: Pool, config: BeforehiConfig) {
+export async function beforehiApi(app: FastifyInstance, db: Pool, config: BeforehiConfig,
+  transcribe:(audio:unknown,account:string)=>Promise<{text:string}>) {
   const pairingSecret = () => {
     const key = config.pairingSecret ?? config.botToken;
     if (!key) throw problem(503, 'Device linking is unavailable.');
@@ -67,6 +68,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.get('/connections', req => listConnections(db, principal(req).account));
     api.get('/meetings', req => listMeetings(db, principal(req).account));
     api.get('/home-events', req => listHomeEvents(db, principal(req).account));
+    api.post('/transcriptions',req=>transcribe(req.body,principal(req).account));
     api.post('/imports', {bodyLimit:1_300_000}, async (req, reply) => {
       const p = principal(req);
       await limit('imports:' + p.account, 20);

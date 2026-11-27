@@ -5,6 +5,7 @@ export type GlassesRoute = { kind:'home'|'saved' } | { kind:'pairing'; pairing?:
 
 export interface BeforeHiPluginHost {
   request<T>(path:string,method?:string,data?:unknown,extra?:Record<string,string>):Promise<T>;
+  dictate(wav:ArrayBuffer,signal:AbortSignal):Promise<string>;
   observeGlasses(listener:(route:GlassesRoute)=>void):void;
   presentBrief(brief:Brief,threadId?:string,saved?:boolean):void;
   pairing(action:'pair'|'transfer'|'keep'):void;

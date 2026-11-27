@@ -6,6 +6,7 @@ import { buildApi } from '../server/api.ts';
 import { digest, migrate } from '../server/db.ts';
 import { runBeforehiOne } from '../server/beforehi-work.ts';
 import { ResearchBudget, reserve, settle } from '../server/budget.ts';
+import { pcm16MonoWav } from '../src/voice.ts';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const enabled = { skip: !databaseUrl };
@@ -78,6 +79,16 @@ function signedInit(user, age = 0) {
 
 const request = (method, path, token, payload, headers = {}) => api.inject({
   method, url: prefix + path, headers: token ? { ...headers, authorization: 'Bearer ' + token } : headers, payload,
+});
+
+test('the phone composer can transcribe WAV with a Telegram session', enabled, async () => {
+  const token = (await request('POST','/auth/telegram',undefined,{initData:signedInit(7995400)})).json().token;
+  const send=(authorization, payload)=>request('POST','/transcriptions',authorization,payload,{'content-type':'audio/wav'});
+  assert.equal((await send(undefined,Buffer.from(pcm16MonoWav(new Uint8Array(3200))))).statusCode,401);
+  assert.equal((await send(token,Buffer.from('bad encoding'))).statusCode,400);
+  const result=await send(token,Buffer.from(pcm16MonoWav(new Uint8Array(3200))));
+  assert.equal(result.statusCode,200,result.body);
+  assert.equal(result.json().text,'Who is next?');
 });
 
 test('the chat home lists only the account’s imported and linked Luma events', enabled, async () => {

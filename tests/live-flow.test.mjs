@@ -13,6 +13,28 @@ const {connectHud}=await vite.ssrLoadModule('/src/hud.ts');
 const {OsEventTypeList:G}=await import('@evenrealities/even_hub_sdk');
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('dictation distinguishes a normal release, upward lock and cancellation', async()=>{
+  const {dictationZone}=await import('../src/dictation-gesture.ts');
+  const start={x:315,y:410};
+  const bounds={left:20,right:360,top:390,bottom:435};
+  assert.equal(dictationZone(start,{x:310,y:401},bounds),'hold');
+  assert.equal(dictationZone(start,{x:310,y:342},bounds),'lock');
+  assert.equal(dictationZone(start,{x:220,y:338},bounds),'cancel');
+  assert.equal(dictationZone(start,{x:230,y:412},bounds),'cancel');
+  assert.equal(dictationZone(start,{x:315,y:451},bounds),'cancel');
+  assert.equal(dictationZone(start,{x:389,y:413},bounds),'cancel');
+});
+
+test('dictation cancel feedback follows the leftward drag before and after the threshold', async()=>{
+  const {dictationCancelProgress}=await import('../src/dictation-gesture.ts');
+  assert.equal(dictationCancelProgress(315,330),0);
+  assert.equal(dictationCancelProgress(315,315),0);
+  assert.equal(dictationCancelProgress(315,279),0.25);
+  assert.equal(dictationCancelProgress(315,243),0.5);
+  assert.equal(dictationCancelProgress(315,207),0.75);
+  assert.equal(dictationCancelProgress(315,150),1);
+});
+
 test('a failed optional profile request leaves the conference list usable', async () => {
   const session = new ConferenceSession({
     demo: false,
