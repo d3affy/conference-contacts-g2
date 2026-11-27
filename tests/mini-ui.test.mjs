@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyTheme } from '../src/mini-ui.ts';
+import { applyTheme,keyboardLayout } from '../src/mini-ui.ts';
+
+test('the keyboard is detected whether it covers the page or resizes the WebView', () => {
+  assert.deepEqual(keyboardLayout(720,720,{height:390,offsetTop:22,scale:1},true),
+    {open:true,height:390,bottom:308});
+  assert.deepEqual(keyboardLayout(720,390,{height:390,offsetTop:0,scale:1},true),
+    {open:true,height:390,bottom:0});
+});
+
+test('normal resizing, desktop focus and zoom do not activate keyboard layout', () => {
+  assert.equal(keyboardLayout(720,480,{height:480,offsetTop:0,scale:1},false).open,false);
+  assert.equal(keyboardLayout(720,720,{height:720,offsetTop:0,scale:1},true).open,false);
+  assert.equal(keyboardLayout(720,720,{height:390,offsetTop:0,scale:1.5},true).open,false);
+});
 
 test('Telegram chrome follows the Mini App surface when the theme changes', () => {
   const properties = new Map();

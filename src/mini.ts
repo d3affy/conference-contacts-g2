@@ -28,7 +28,7 @@ import type { Bookmark,Brief,ChatContext,ChatTurn,Connection,EventPerson,History
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
-import { applyTheme,escapeHtml as e,parseThemeMode,safeHref } from './mini-ui';
+import { applyTheme,escapeHtml as e,keyboardLayout,parseThemeMode,safeHref } from './mini-ui';
 import type { TelegramAppearance,Theme,ThemeMode } from './mini-ui';
 import { briefFacts,recommendationList,renderChatTurn } from './chat-ui';
 import { chatHome,historyItemKind } from './chat-home';
@@ -38,6 +38,7 @@ import { dictationCancelProgress,dictationZone } from './dictation-gesture';
 
 type Telegram = TelegramAppearance & {
   initData:string;themeParams?:Theme;ready():void;expand():void;
+  platform?:string;
   SettingsButton?:{isVisible:boolean;show():void;hide():void};
   onEvent?(type:string,callback:()=>void):void;openLink?(url:string):void;
 };
@@ -755,9 +756,15 @@ function rememberTopicReading() {
   }
 }
 
+function keyboardChatFeed() {
+  return document.documentElement.hasAttribute('data-keyboard-open')
+    ? screen.querySelector<HTMLElement>(':scope > .chat-feed') : null;
+}
+
 function render() {
   closeListMenu();
   rememberTopicReading();
+  const chatFeedTop=keyboardChatFeed()?.scrollTop;
   const composer=document.activeElement instanceof HTMLTextAreaElement && document.activeElement.id==='chat-message'?document.activeElement:undefined;
   const selection=composer?[composer.selectionStart,composer.selectionEnd] as const:undefined;
   controlsSize?.disconnect();
@@ -784,6 +791,8 @@ function render() {
   animateNavigation(setup?'setup':topic?`topic:${JSON.stringify(topicRef)}`:tab==='home'&&turns.length?'conversation':tab);
   syncComposer();
   const topicContent=screen.querySelector<HTMLElement>('.topic-content');
+  const chatFeed=keyboardChatFeed();
+  if(chatFeed&&chatFeedTop!==undefined)chatFeed.scrollTop=chatFeedTop;
   if(topicContent) {
     for(const details of topicContent.querySelectorAll('details'))details.open=topicDisclosures.has(disclosureKey(details));
     topicContent.scrollTop=topicScrolls[topicMode] ?? (topicMode==='ask'?topicContent.scrollHeight:0);
@@ -806,10 +815,11 @@ function render() {
   if(scrollChat&&inChat) {
     scrollChat=false;
     const revision=chatRevision;
+    const scrollArea=topicContent ?? chatFeed;
     requestAnimationFrame(()=>{
       if(revision!==chatRevision)return;
-      if(topicContent?.isConnected)topicContent.scrollTop=topicContent.scrollHeight;
-      else if(topicContent)return;
+      if(scrollArea?.isConnected)scrollArea.scrollTop=scrollArea.scrollHeight;
+      else if(scrollArea)return;
       else window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
     });
   }
@@ -1028,8 +1038,8 @@ async function pollChat(thread:string) {
     }
     if(changed) {
       if(!pendingTurn(turn))delete tabLoadedAt.history;
-      const content=screen.querySelector('.topic-content');
-      scrollChat=content?topicMode==='ask'&&content.scrollHeight-content.scrollTop-content.clientHeight<160:
+      const content=screen.querySelector('.topic-content') ?? keyboardChatFeed();
+      scrollChat=content?(!topic||topicMode==='ask')&&content.scrollHeight-content.scrollTop-content.clientHeight<160:
         document.documentElement.scrollHeight-window.scrollY-window.innerHeight<160;
       render();
     }
@@ -1482,15 +1492,43 @@ telegram?.ready();
 telegram?.expand();
 
 const viewport = window.visualViewport;
-if (viewport) {
-  const updateViewport = () => {
-    const covered = viewport.scale === 1 ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) : 0;
-    document.documentElement.style.setProperty('--viewport-bottom', covered + 'px');
-  };
-  viewport.addEventListener('resize',updateViewport);
-  viewport.addEventListener('scroll',updateViewport);
-  updateViewport();
+const mobileViewport=navigator.maxTouchPoints>0||telegram?.platform==='ios'||telegram?.platform==='android';
+let restingViewportHeight=window.innerHeight;
+let viewportWidth=window.innerWidth;
+let keyboardOpen=false;
+let viewportFrame=0;
+function updateViewport() {
+  viewportFrame=0;
+  const layoutHeight=window.innerHeight;
+  const field=document.activeElement;
+  const editing=field instanceof HTMLTextAreaElement||field instanceof HTMLInputElement
+    &&['text','search','email','tel','url','password','number'].includes(field.type);
+  if(viewportWidth!==window.innerWidth) {
+    viewportWidth=window.innerWidth;
+  restingViewportHeight=layoutHeight;
+  }
+  const {open,height,bottom}=keyboardLayout(mobileViewport?restingViewportHeight:layoutHeight,layoutHeight,viewport,
+    keyboardOpen||editing&&!field.disabled&&!field.readOnly);
+  const html=document.documentElement;
+  html.style.setProperty('--viewport-bottom',bottom+'px');
+  if(open)html.style.setProperty('--keyboard-viewport-height',height+'px');
+  html.toggleAttribute('data-keyboard-open',open);
+  if(open&&!keyboardOpen) {
+    const feed=keyboardChatFeed();
+    if(feed)feed.scrollTop=feed.scrollHeight;
+  }
+  keyboardOpen=open;
+  restingViewportHeight=!open&&!editing?layoutHeight:Math.max(restingViewportHeight,layoutHeight);
 }
+function scheduleViewportUpdate() {
+  if(!viewportFrame)viewportFrame=requestAnimationFrame(updateViewport);
+}
+viewport?.addEventListener('resize',scheduleViewportUpdate);
+viewport?.addEventListener('scroll',scheduleViewportUpdate);
+window.addEventListener('resize',scheduleViewportUpdate);
+document.addEventListener('focusin',scheduleViewportUpdate);
+document.addEventListener('focusout',scheduleViewportUpdate);
+updateViewport();
 
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden')cancelDictation();

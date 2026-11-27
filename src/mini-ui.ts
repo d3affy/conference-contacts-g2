@@ -8,6 +8,16 @@ export function safeHref(value:string) {
   } catch { return ''; }
 }
 
+export function keyboardLayout(restingHeight:number,layoutHeight:number,
+  viewport:Pick<VisualViewport,'height'|'offsetTop'|'scale'>|null,editing:boolean) {
+  const unzoomed=viewport?.scale===1;
+  const height=unzoomed?Math.min(layoutHeight,viewport.height):layoutHeight;
+  const bottom=unzoomed?Math.max(0,layoutHeight-viewport.height-viewport.offsetTop):0;
+  // Ignore small viewport changes caused by browser chrome.
+  const open=editing&&(!viewport||unzoomed)&&Math.max(restingHeight,layoutHeight)-height>=96;
+  return {open,height,bottom};
+}
+
 export type Theme = Record<string,string|undefined>;
 type ColorScheme = 'light' | 'dark';
 export type ThemeMode = 'telegram' | ColorScheme;
