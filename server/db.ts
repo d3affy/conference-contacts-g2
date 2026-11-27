@@ -64,6 +64,8 @@ export async function migrate(db: Pool) {
         END IF;
       END $$;
     `);
+    const chatTitleMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (7) ON CONFLICT DO NOTHING RETURNING version');
+    if (chatTitleMigration.rowCount) await c.query('ALTER TABLE threads ADD COLUMN title text');
   });
 }
 

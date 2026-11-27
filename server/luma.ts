@@ -1,16 +1,11 @@
 import { createHash } from 'node:crypto';
 import { load } from 'cheerio';
 import type { Candidate, EventInfo } from './types.ts';
+import { lumaUrl } from './event-links.ts';
+export { lumaUrl } from './event-links.ts';
 
 export const cleanText = (value: unknown) => typeof value === 'string' ? value.replace(/\u200b/g,'').replace(/\s+/g,' ').trim() : '';
 export const fingerprint = (value: string) => createHash('sha256').update(value).digest('hex').slice(0,32);
-export function lumaUrl(raw: string) {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== 'https:' || u.username || u.password || u.port || !['luma.com','lu.ma'].includes(u.hostname) || !/^\/[A-Za-z0-9_-]+\/?$/.test(u.pathname)) return '';
-    return 'https://luma.com' + u.pathname.replace(/\/$/,'');
-  } catch { return ''; }
-}
 interface Profile { api_id?: string; name?: string; bio_short?: string; linkedin_handle?: string; twitter_handle?: string; telegram_handle?:string; website?:string }
 interface RichNode {
   type?: string;
@@ -91,8 +86,10 @@ export function parseLumaPage(html: string, url: string) {
   let day = start.slice(0,10);
   if (start && timezone) try { day = new Intl.DateTimeFormat('en-CA',{timeZone:timezone, dateStyle:'medium'}).format(new Date(start)); } catch { /* retain ISO date */ }
   const organizer=cleanText(Array.isArray(d.hosts)?d.hosts[0]?.name:undefined);
+  const geo=e.geo_address_info;
+  const venue=e.geo_address_visibility==='public'?cleanText(geo?.place_name||geo?.short_address||geo?.address):'';
   const event: EventInfo = {id:e.api_id,name:cleanText(e.name),url:lumaUrl(url),start,end:cleanText(e.end_at),city,timezone,
-    detail:[day,city].filter(Boolean).join(' · '),organizer:organizer||undefined};
+    detail:[day,city].filter(Boolean).join(' · '),organizer:organizer||undefined,venue:venue||undefined,source:'luma'};
   const people = new Map<string,Candidate>();
   for (const [list,attendance] of [[d.hosts,'host'],[d.featured_guests,'featured']] as const) {
     for (const p of (Array.isArray(list) ? list : []) as Profile[]) {

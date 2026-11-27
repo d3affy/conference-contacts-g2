@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { lumaUrl } from './luma.ts';
+import { eventPageUrl,eventSource } from './event-links.ts';
 import { grantActive } from './personal.ts';
 import type { EventInfo } from './types.ts';
 
@@ -30,11 +30,12 @@ export async function listHomeEvents(db: Pool, owner: string) {
 
   const items = new Map();
   for (const row of rows) {
-    const url = lumaUrl(row.info?.url ?? row.url ?? '');
+    const url = eventPageUrl(row.info?.url ?? row.url ?? '');
     const title = row.info?.name?.trim() || row.title?.trim();
     if (!url || !title || items.has(url)) continue;
     items.set(url,{
       event_id:row.event_id ?? undefined,title,url,city:row.info?.city,timezone:row.info?.timezone,
+      source:row.info?.source ?? eventSource(url),venue:row.info?.venue,source_urls:row.info?.source_urls,
       starts_at:row.info?.start,ends_at:row.info?.end,seen_at:row.seen_at,
     });
   }

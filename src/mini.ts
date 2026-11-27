@@ -35,6 +35,7 @@ import { applyTheme,escapeHtml as e,keyboardLayout,parseThemeMode,safeHref } fro
 import type { TelegramAppearance,Theme,ThemeMode } from './mini-ui';
 import { briefFacts,recommendationList,renderChatTurn } from './chat-ui';
 import { chatHome,historyItemKind } from './chat-home';
+import { eventSource,eventSourceLabel } from '../server/event-links.ts';
 import { selectFollowups } from '../server/chat-followups';
 import type { Followup } from '../server/chat-followups';
 import type { HomeCard } from './chat-home';
@@ -62,6 +63,7 @@ const base = import.meta.env.VITE_API_BASE_URL || '/api';
 const bot = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? '');
 const botLink = /^[a-z0-9_]{5,32}$/i.test(bot) ? 'https://t.me/' + bot : '';
 const sessionKey = 'beforehi:telegram-session';
+const activeChatKey = 'beforehi:active-chat';
 const launchKey = 'beforehi:telegram-launch';
 const themeKey = 'beforehi:appearance';
 let themeMode:ThemeMode='telegram';
@@ -117,6 +119,7 @@ let pluginLinked=false;
 let devices = 0;
 let preference:Preferences|undefined;
 let chatId:string|undefined;
+let chatTitle='';
 let turns:ChatTurn[]=[];
 let chatCursor:string|null=null;
 let chatDraft='';
@@ -129,7 +132,7 @@ type TopicExtras={people?:EventPerson[];demo?:boolean;note?:string};
 type TopicReturn={value:OpenTopic;ref:TopicRef;mode:TopicMode;scrolls:Partial<Record<TopicMode,number>>;
   expanded:Set<RecommendationGroup>;disclosures:Set<string>;extras:TopicExtras;
   mirror:boolean;problem:string;loading:boolean};
-const topicOrigins:{tab:Tab;thread?:string;turns:ChatTurn[];cursor:string|null;draft:string;
+const topicOrigins:{tab:Tab;thread?:string;title:string;turns:ChatTurn[];cursor:string|null;draft:string;
   context:typeof chatDraftContext;scroll:number;topic?:TopicReturn}[]=[];
 const topicDrafts=new Map<string,string>();
 let topicProblem='';
@@ -294,7 +297,13 @@ function homeDate(stamp:Date,options:Intl.DateTimeFormatOptions,timeZone?:string
 function eventMeta(event:NonNullable<Brief['answer']['event']>) {
   const stamp=Date.parse(event.start);
   const when=Number.isFinite(stamp)?homeDate(new Date(stamp),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},event.timezone):'';
-  return [when,event.city,'Luma'].filter(Boolean).join(' · ');
+  const city=event.city&&event.venue?.toLowerCase().includes(event.city.toLowerCase())?'':event.city;
+  return [when,event.venue,city,eventSourceLabel(event.source ?? eventSource(event.url))].filter(Boolean).join(' · ');
+}
+
+function eventTopicSummary(event:NonNullable<Brief['answer']['event']>):OpenTopic['topic'] {
+  return {kind:'event',title:event.name,starts_at:event.start||undefined,city:event.city,
+    source:eventSourceLabel(event.source ?? eventSource(event.url)),url:event.url,timezone:event.timezone};
 }
 
 function upcomingAction(item:BookmarkState,event?:Brief['answer']['event']) {
@@ -302,20 +311,19 @@ function upcomingAction(item:BookmarkState,event?:Brief['answer']['event']) {
   return action(item.upcoming?'Remove from Upcoming':'Add to Upcoming','event-upcoming',item.id,'quiet');
 }
 
-function eventCard(brief:Brief) {
-  const event=brief.answer.event!;
+function eventCard(event:NonNullable<Brief['answer']['event']>,briefId:string) {
   const item=eventBookmarks.get(event.id);
   const canAdd=Date.parse(event.start)>=Date.now();
   const disabled=busy?' disabled':'';
   const saved=item?'<span class="event-card-menu"><button type="button" class="button secondary" data-action="list-actions" '+
     'aria-expanded="false" aria-controls="list-actions-menu"'+disabled+'>'+icon(checkIcon)+'<span>Saved</span>'+icon(caretDownIcon)+
     '</button><template>'+action('Remove from Saved','remove-card',item.id,'quiet danger')+'</template></span>':
-    action('Save','save',brief.id,'secondary',savedIcon);
+    action('Save','save',briefId,'secondary',savedIcon);
   const upcoming=item?.upcoming?'<span class="event-card-menu"><button type="button" class="button secondary" data-action="list-actions" '+
     'aria-expanded="false" aria-controls="list-actions-menu"'+disabled+'>'+icon(prepIcon)+'<span>In Upcoming</span>'+icon(caretDownIcon)+
     '</button><template>'+upcomingAction(item,event)+'</template></span>':item&&canAdd?
     action('Add to Upcoming','event-upcoming',item.id,'primary',calendarIcon):'';
-  return '<div class="event-card"><button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+
+  return '<div class="event-card"><button type="button" class="inline-card" data-action="chat-card" data-id="'+e(briefId)+
     '"'+disabled+'><span><strong>'+e(event.name)+'</strong><small>'+e(eventMeta(event))+'</small></span><span aria-hidden="true">›</span></button>'+
     '<div class="event-card-actions'+(upcoming?' split':'')+'">'+saved+upcoming+'</div></div>';
 }
@@ -391,7 +399,7 @@ function home() {
   const prompts=emptyChat?'<div class="chat-suggestions" aria-label="Suggested questions">'+suggestions.map(item=>
     '<button type="button" data-action="home-suggestion" data-id="'+item.id+'"'+(busy?' disabled':'')+'>'+
     icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':renderFollowups();
-  return (emptyChat?'':'<div class="chat-head">'+pageHeading('Chat')+action('New chat','new-chat','','quiet')+'</div>')+
+  return (emptyChat?'':'<div class="chat-head">'+pageHeading(chatTitle||'Chat')+action('New chat','new-chat','','quiet')+'</div>')+
     (emptyChat?'<div class="chat-start">'+welcome+'</div>':'<div class="chat-feed">'+
       (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn,{eventCard,eventChoices})).join('')+'</div>')+
     renderComposer(prompts,'Ask BeforeHi');
@@ -500,7 +508,7 @@ function sourcesSettings() {
 }
 
 function sourceEvents() {
-  const events=new Map(homeEvents.map(event=>[event.url,event]));
+  const events=new Map(homeEvents.filter(event=>eventSource(event.url)==='luma').map(event=>[event.url,event]));
   const imports=new Map<string,Connection>();
   for(const connection of connections) {
     const url=connection.provider==='luma'&&connection.luma_url&&safeHref(connection.luma_url);
@@ -620,7 +628,7 @@ function bookRow(item:Bookmark) {
 function historyRow(item:History) {
   const saved=bookmarks.some(bookmark=>bookmark.brief_id===item.brief.id)||
     Boolean(item.brief.answer.event&&eventBookmarks.has(item.brief.answer.event.id));
-  const canSave=!saved&&(item.brief.answer.outcome==='supported'||item.brief.answer.outcome==='partial');
+  const canSave=!saved&&!item.brief.answer.events&&(item.brief.answer.outcome==='supported'||item.brief.answer.outcome==='partial');
   const menu=action('Open brief','open-brief',item.brief.id,'quiet')+
     (canSave?action('Save brief','save',item.brief.id,'quiet'):'')+
     action('Copy question','copy-question',item.id,'quiet');
@@ -689,8 +697,9 @@ function topicView() {
     bookmarks.find(item=>item.brief_id===selectedId || item.brief_id===brief?.id);
   const details=answer&&(answer.facts?.length||answer.evidence.length||answer.conversation||answer.detail!==answer.hud)?
     action('Details & sources','topic-details','','quiet'):'';
-  const source=summary.url?link(summary.source==='Luma'?'Open on Luma':'Open event page',summary.url):'';
-  const save=brief&&answer?.outcome!=='unavailable'?(saved?upcomingAction(saved,event)+action(saved.pinned?'Unpin':'Pin','pin',saved.id,'quiet')+
+  const source=summary.url?link(['Luma','Meetup','Eventbrite'].includes(summary.source ?? '')?
+    'Open on '+summary.source:'Open event page',summary.url):'';
+  const save=brief&&!answer?.events&&answer?.outcome!=='unavailable'?(saved?upcomingAction(saved,event)+action(saved.pinned?'Unpin':'Pin','pin',saved.id,'quiet')+
     action('Remove from Saved','remove-card',saved.id,'quiet danger'):action('Save brief','save',brief.id,'quiet')):'';
   const menu=details+source+save;
   const moreActions=menu?'<span><button class="list-entry-action" type="button" data-action="list-actions" aria-label="Brief actions" aria-expanded="false" aria-controls="list-actions-menu"'+
@@ -710,12 +719,12 @@ function topicView() {
       {intent:'conversation',text:'What could I ask them?'},{intent:'intro',text:'How should I introduce myself?'}]:[];
   const prompts=renderFollowups(starterPrompts,brief);
   return '<div class="topic-screen"><div class="topic-pinned"><div class="topic-top">'+action('‹ Back','topic-back','','quiet')+moreActions+'</div>'+
-    pageHeading(summary.title,meta)+switcher+'</div>'+
+    pageHeading(summary.kind==='brief'&&chatTitle?chatTitle:summary.title,meta)+switcher+'</div>'+
     '<div class="topic-content" id="topic-body" role="region" tabindex="0" aria-label="'+(isBrief?'Topic brief':'Topic chat')+
     '" data-topic-ref="'+e(JSON.stringify(topicRef))+'" data-mode="'+topicMode+'">'+
     (isBrief?topicBrief(value,feedback):'<section class="chat-feed" aria-label="Conversation">'+feedback+
       (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+
-      turns.map(turn=>renderChatTurn(turn,{showBrief:false,collapseSources:true})).join('')+'</section>')+'</div>'+
+      turns.map(turn=>renderChatTurn(turn,{showBrief:false,collapseSources:true,eventCard})).join('')+'</section>')+'</div>'+
     (isBrief?'':renderComposer(prompts,'Ask about this topic',!value.thread_id))+'</div>';
 }
 
@@ -879,7 +888,10 @@ function render() {
     const scrollArea=topicContent ?? chatFeed;
     requestAnimationFrame(()=>{
       if(revision!==chatRevision)return;
-      if(scrollArea?.isConnected)scrollArea.scrollTop=scrollArea.scrollHeight;
+      if(scrollArea?.isConnected) {
+        const result=turns.at(-1)?.brief?.answer.events?.length&&scrollArea.querySelector('.chat-turn:last-child');
+        scrollArea.scrollTop=result?scrollArea.scrollTop+result.getBoundingClientRect().top-scrollArea.getBoundingClientRect().top:scrollArea.scrollHeight;
+      }
       else if(scrollArea)return;
       else window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
     });
@@ -991,7 +1003,7 @@ function leaveTopic(all=false) {
   topicExpanded=previous?.expanded ?? new Set();topicDisclosures=previous?.disclosures ?? new Set();
   topicExtras=previous?.extras ?? {};showTopicOnGlasses=previous?.mirror ?? false;
   topicProblem=previous?.problem ?? '';topicLoading=previous?.loading ?? false;
-  tab=origin.tab;chatId=origin.thread;turns=origin.turns;chatCursor=origin.cursor;
+  tab=origin.tab;chatId=origin.thread;chatTitle=origin.title;turns=origin.turns;chatCursor=origin.cursor;
   chatDraft=origin.draft;chatDraftContext=origin.context;
   return origin.scroll;
 }
@@ -1027,7 +1039,7 @@ async function loadTopic(ref:TopicRef,retry=false) {
     if(opened.thread_id!==chatId) {
       const dialogue=await workflow.loadThread(opened.thread_id);
       if(revision!==topicRevision||!topic)return;
-      chatId=dialogue.thread_id;turns=dialogue.items;chatCursor=dialogue.next_cursor ?? null;
+      chatId=dialogue.thread_id;chatTitle=dialogue.thread_title ?? '';turns=dialogue.items;chatCursor=dialogue.next_cursor ?? null;
       chatDraft=chatDraft||topicDrafts.get(chatId)||'';
     }
     topic={...opened,brief:opened.brief ?? topic.brief};
@@ -1052,12 +1064,12 @@ function openTopic(ref:TopicRef,origin:Tab,local:Omit<OpenTopic,'thread_id'>,ext
     scrolls:topicScrolls,expanded:topicExpanded,disclosures:topicDisclosures,extras:topicExtras,
     mirror:showTopicOnGlasses,problem:topicProblem,loading:topicLoading}:undefined;
   if(previous)topicDrafts.set(topicDraftKey(),chatDraft);
-  topicOrigins.push({tab:previous?tab:origin,thread:chatId,turns,cursor:chatCursor,draft:chatDraft,
+  topicOrigins.push({tab:previous?tab:origin,thread:chatId,title:chatTitle,turns,cursor:chatCursor,draft:chatDraft,
     context:chatDraftContext,scroll:window.scrollY,topic:previous});
   stopTopicWork();
   topicRef=ref;topicMode=mode;topicScrolls={};topicExpanded=new Set();topicDisclosures=new Set();topicExtras=extras;
   showTopicOnGlasses=mirror;
-  topic={...local,thread_id:''};tab=origin;chatId=undefined;turns=[];chatCursor=null;
+  topic={...local,thread_id:''};tab=origin;chatId=undefined;chatTitle='';turns=[];chatCursor=null;
   chatDraft=topicDrafts.get(topicDraftKey()) ?? '';chatDraftContext=undefined;error='';notice='';
   window.scrollTo(0,0);
   return loadTopic(ref);
@@ -1067,7 +1079,7 @@ function showBrief(brief:Brief,thread:string|undefined,origin:Tab=tab,extras?:To
   const kind=extras?.demo?'event':historyItemKind({brief});
   const event=brief.answer.event;
   return openTopic({kind:'brief',brief_id:brief.id,thread_id:thread ?? undefined},origin,
-    {brief,topic:event?{kind:'event',title:event.name,starts_at:event.start||undefined,city:event.city,source:'Luma',url:event.url,timezone:event.timezone}:
+    {brief,topic:event?eventTopicSummary(event):
       {kind:kind==='question'?'brief':kind,title:brief.title}},extras,mirror,mode);
 }
 
@@ -1082,6 +1094,7 @@ function loseSession() {
   homeEvents=[];homeHistory=[];homeScrollTop=0;
   eventBookmarks.clear();
   sessionStorage.removeItem(sessionKey);
+  sessionStorage.removeItem(activeChatKey);
   token='';
   signed=false;
 }
@@ -1098,6 +1111,7 @@ async function pollChat(thread:string) {
     if(!active())return;
     const changed=turn.stage!==job.stage||turn.state!==job.state;
     Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback,reason:job.result?.reason});
+    if(job.result?.thread_title)chatTitle=job.result.thread_title;
     if(plugin&&job.id===phoneQuestionId&&!pendingTurn(turn)) {
       phoneQuestionId=undefined;
       if(turn.brief&&turn.brief.answer.outcome!=='unavailable')plugin.presentBrief(turn.brief,thread);
@@ -1121,6 +1135,7 @@ async function pollChat(thread:string) {
       try {
         const fresh=await workflow.loadThread(thread);
         if(!active())return;
+        chatTitle=fresh.thread_title ?? chatTitle;
         const refreshed=fresh.items.find(item=>item.id===turn.id);
         if(refreshed&&!pendingTurn(refreshed)) {Object.assign(turn,refreshed);render();return;}
       } catch(refreshError) {
@@ -1152,18 +1167,21 @@ async function loadChat(thread:string,older=false,pendingOnly=false) {
   if(revision!==chatRevision||(older&&chatId!==thread))return;
   if(pendingOnly&&!response.items.some(pendingTurn))return;
   chatId=response.thread_id;
+  chatTitle=response.thread_title ?? (older?chatTitle:'');
   turns=older?[...response.items,...turns]:response.items;
   chatCursor=response.next_cursor ?? null;
   if(!older)scrollChat=turns.length>0;
+  if(!topic&&!plugin&&turns.length)sessionStorage.setItem(activeChatKey,chatId);
   void pollChat(response.thread_id);
 }
 function resetChat(keepQuestionReceipt=false) {
   stopTopicWork();
   if(!keepQuestionReceipt)workflow.resetQuestions();
   phoneQuestionId=undefined;
-  chatId=undefined;turns=[];chatCursor=null;chatDraft='';chatDraftContext=undefined;
+  chatId=undefined;chatTitle='';turns=[];chatCursor=null;chatDraft='';chatDraftContext=undefined;
   topic=undefined;topicRef=undefined;topicOrigins.length=0;
   homeScrollTop=0;
+  if(!plugin)sessionStorage.removeItem(activeChatKey);
 }
 async function sendChat(message:string,context?:ChatContext) {
   if(sending||phoneVoice.state().phase!=='idle'||turns.some(pendingTurn)||!message.trim()||(topic&&!topic.thread_id))return;
@@ -1177,6 +1195,8 @@ async function sendChat(message:string,context?:ChatContext) {
     if(topicThread&&topicDrafts.get(topicThread)?.trim()===text)topicDrafts.delete(topicThread);
     if(revision!==chatRevision)return;
     chatId=start.thread_id;
+    chatTitle=start.thread_title ?? chatTitle;
+    if(!topicThread&&!plugin)sessionStorage.setItem(activeChatKey,chatId);
     if(plugin)phoneQuestionId=start.job_id;
     delete tabLoadedAt.history;
     if(!turns.some(item=>item.id===start.job_id))turns.push({id:start.job_id,question:text,state:'queued',stage:'Starting your search'});
@@ -1489,6 +1509,10 @@ root.addEventListener('click',event=>{
     if(kind==='chat-card') {
       const brief=turns.find(item=>item.brief?.id===id)?.brief;
       if(brief)void showBrief(brief,chatId);
+      else {
+        const event=turns.flatMap(turn=>turn.brief?.answer.events ?? []).find(item=>item.brief_id===id);
+        if(event)void openTopic({kind:'brief',brief_id:id},tab,{topic:eventTopicSummary(event)});
+      }
     } else if(kind==='card') {
       const brief=bookmarks.find(item=>item.id===id)?.brief;
       if(brief)void showBrief(brief,brief.thread_id,'cards');
@@ -1685,8 +1709,18 @@ async function boot() {
     signed=true;
     setup=!plugin&&localStorage.getItem(launchKey)!=='done';
     await Promise.all([refresh(),loadCards(),loadHomeContext()]);
-    const recent=await workflow.loadRecentChat();
-    if(recent.thread_id) await loadChat(recent.thread_id,false,true);
+    const activeChat=!plugin&&!setup?sessionStorage.getItem(activeChatKey):null;
+    if(activeChat) {
+      try {await loadChat(activeChat);}
+      catch(err) {
+        if(!(err instanceof BeforehiError)||err.status!==404)throw err;
+        sessionStorage.removeItem(activeChatKey);
+      }
+    }
+    if(!chatId) {
+      const recent=await workflow.loadRecentChat();
+      if(recent.thread_id)await loadChat(recent.thread_id,false,true);
+    }
     const saved=new URLSearchParams(location.search).get('saved');
     const matching=saved && bookmarks.find(item=>item.id===saved);
     if(matching) {setup=false;await showBrief(matching.brief,matching.brief.thread_id,'cards');}

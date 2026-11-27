@@ -10,6 +10,7 @@ import { sourceUrl } from './evidence.ts';
 import { normalized,sameSubject,splitLookup } from './identity.ts';
 import { field,fields,idField,problem } from './input.ts';
 import { lumaUrl } from './luma.ts';
+import { eventPageUrl,eventSource,eventSourceLabel } from './event-links.ts';
 import type { Brief } from './personal.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import type { EventInfo } from './types.ts';
@@ -27,8 +28,8 @@ function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|RecommendationRef 
   const ref=fields(value);
   if(ref.kind==='event') {
     const event_id=ref.event_id===undefined?undefined:field(ref.event_id,180,'event id');
-    const url=ref.url===undefined?undefined:lumaUrl(field(ref.url,500,'event URL'));
-    if((!event_id&&!url)||(ref.url!==undefined&&!url))throw problem(400,'Choose an event or enter a public Luma link.');
+    const url=ref.url===undefined?undefined:eventPageUrl(field(ref.url,1500,'event URL'));
+    if((!event_id&&!url)||(ref.url!==undefined&&!url))throw problem(400,'Choose an event or enter a public event link.');
     return {kind:'event',event_id,url};
   }
   if(ref.kind==='meeting')return {kind:'meeting',meeting_id:idField(ref.meeting_id)};
@@ -45,15 +46,16 @@ function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|RecommendationRef 
 async function eventTopic(c:PoolClient,ref:EventRef):Promise<Descriptor> {
   const {event_id,url}=ref;
   const row=(await c.query<{id:string;info:EventInfo}>(`SELECT id,info FROM events
-    WHERE CASE WHEN $1::text IS NOT NULL THEN id=$1 ELSE info->>'url'=$2 END
+    WHERE CASE WHEN $1::text IS NOT NULL THEN id=$1 ELSE info->>'url'=$2 OR (info->'source_urls') ? $2 END
     ORDER BY collected_at DESC NULLS LAST,id LIMIT 1`,[event_id ?? null,url ?? null])).rows[0];
-  if(event_id&&!row)throw problem(404,'Event not found.');
+  if(!row&&(event_id||!lumaUrl(url ?? '')))throw problem(404,'Event not found.');
   const info=row?.info;
-  const canonical=lumaUrl(info?.url ?? '')||undefined;
-  if(event_id&&url&&canonical!==url)throw problem(409,'The event and Luma link do not match.');
+  const canonical=eventPageUrl(info?.url ?? '')||undefined;
+  if(event_id&&url&&canonical!==url&&!info?.source_urls?.includes(url))throw problem(409,'The event and link do not match.');
   const page=canonical ?? url;
   const title=info?.name || (page?.split('/').at(-1)?.replaceAll('-',' ') || 'Public event');
-  return {key:page ?? row!.id,topic:{kind:'event',title,url:page,source:page?'Luma':undefined,
+  const key=row&&!lumaUrl(page ?? '')?row.id:page ?? row!.id;
+  return {key,topic:{kind:'event',title,url:page,source:page?eventSourceLabel(info?.source ?? eventSource(page)):undefined,
     city:info?.city,timezone:info?.timezone,starts_at:info?.start||undefined},
     context:row?{event_id:row.id}:{event_url:page}};
 }
@@ -195,7 +197,7 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
     const binding=(await c.query<Binding>(`SELECT * FROM topic_threads WHERE owner=$1 AND topic_kind=$2 AND topic_key=$3`,
       [p.account,topic.kind,key])).rows[0] ?? (source.thread?(await c.query<Binding>(
         'SELECT * FROM topic_threads WHERE owner=$1 AND thread_id=$2',[p.account,source.thread])).rows[0]:undefined);
-    if(!binding&&ref.kind!=='brief'&&context.event_id) {
+    if(ref.kind!=='brief'&&context.event_id&&(!binding||topic.source!=='Luma')) {
       const saved=(await c.query<{brief_id:string}>('SELECT brief_id FROM bookmarks WHERE owner=$1 AND event_id=$2',
         [p.account,context.event_id])).rows[0];
       if(saved) {

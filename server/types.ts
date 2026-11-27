@@ -13,6 +13,7 @@ export interface Intent extends Facets {
   upcoming: boolean;
   requiredRoles: string[];
 }
+export type EventSource='luma'|'meetup'|'eventbrite'|'organizer';
 export interface EventInfo {
   id: string;
   name: string;
@@ -23,6 +24,9 @@ export interface EventInfo {
   city: string;
   timezone: string;
   organizer?: string;
+  venue?: string;
+  source?: EventSource;
+  source_urls?: string[];
 }
 export interface Evidence { url: string; label: string; quote: string; retrievedAt?:string; publishedAt?:string }
 export interface Candidate {

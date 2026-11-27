@@ -15,14 +15,17 @@ import { getFacts,independentEvidence,ingestObservation,sourceUrl } from './evid
 import type { Claim,Fact,Predicate } from './evidence.ts';
 import { normalized } from './identity.ts';
 import { fetchLuma } from './luma.ts';
+import { combineEventListings,sameEventListing } from './event-search.ts';
+import { eventSource,eventSourceLabel } from './event-links.ts';
 import { programmeTalks } from './luma-programs.ts';
 import { structuredLog } from './logs.ts';
 import { localIntent } from './models.ts';
 import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
-import type { Candidate,Ranked } from './types.ts';
+import type { Candidate,EventInfo,Ranked } from './types.ts';
 import { sendBotMessage } from './telegram-bot.ts';
 import { intentPredicates,researchFacts } from './agent.ts';
 import { researchChat } from './chat-research.ts';
+import type { ChatResearch } from './chat-research.ts';
 import { paidOwner,ResearchBudget } from './budget.ts';
 import { EvidenceGateway } from './providers.ts';
 import type { XPost } from './providers.ts';
@@ -205,6 +208,48 @@ function composeFacts(job:WorkItem,facts:Fact[]):Answer {
     missing:unclear ? ['resolve_conflict'] : known.length ? [] : ['verified_evidence'],evidence,as_of:evidence[0]?.observed_at};
 }
 
+async function discoveredEventCards(c:PoolClient,job:WorkItem,search:NonNullable<ChatResearch['eventSearch']>) {
+  const cards:NonNullable<Answer['events']>=[];
+  // Two accounts can see the same events in a different order.
+  const starts=[...new Set(search.events.map(({event})=>new Date(event.start).toISOString()))].sort();
+  for(const start of starts)await c.query("SELECT pg_advisory_xact_lock(hashtext('beforehi-event:' || $1))",[start]);
+  for(const {event:listing,description,recommendations} of search.events) {
+    const startsAt=new Date(listing.start);
+    const observed={...listing,start:startsAt.toISOString()};
+    const aliases=[observed.url,...(observed.source_urls ?? [])];
+    const seen=await c.query<{id:string;info:EventInfo}>(
+      `SELECT id,info FROM events WHERE id=$1 OR info->>'url'=ANY($2::text[]) OR info->'source_urls' ?| $2::text[]
+        OR left(info->>'start',10) BETWEEN to_char($3::date-1,'YYYY-MM-DD') AND to_char($3::date+1,'YYYY-MM-DD')
+        ORDER BY (id=$1) DESC,collected_at DESC NULLS LAST,id`,[observed.id,aliases,observed.start.slice(0,10)]);
+    const same=seen.rows.find(row=>sameEventListing(row.info,observed));
+    const event=same?{...combineEventListings(same.id===observed.id?observed:same.info,
+      same.id===observed.id?same.info:observed),id:same.id}:observed;
+    if(cards.some(card=>card.id===event.id))continue;
+    await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
+      ON CONFLICT(id) DO UPDATE SET info=EXCLUDED.info`,[event.id,event]);
+    const briefId=randomUUID();
+    const detail=description.slice(0,420)||[event.name,event.detail,event.venue].filter(Boolean).join(' · ');
+    const source=await ingestObservation({owner:job.owner},{url:observed.url,
+      issuer:eventSourceLabel(observed.source ?? eventSource(observed.url))+' · '+observed.name,excerpt:detail,
+      observedAt:new Date().toISOString()},[{subject:event.name,predicate:'public_program',value:detail}],c);
+    const evidence=source.evidence;
+    await recordProgrammeEvidence(c,job,event.name,recommendations,evidence);
+    await putBrief(c,job.owner,job.connection_id,'',event.name,{answer_id:briefId,outcome:'supported',hud:detail.slice(0,140),
+      detail,evidence,missing:[],event,recommendations});
+    cards.push({...event,brief_id:briefId});
+  }
+  return cards;
+}
+
+function eventSearchDetail(search:NonNullable<ChatResearch['eventSearch']>,reason:string,russian:boolean) {
+  const dates=new Intl.DateTimeFormat(russian?'ru':'en',{month:'long',day:'numeric',timeZone:'UTC'})
+    .formatRange(new Date(search.from+'T00:00:00Z'),new Date(search.through+'T00:00:00Z'));
+  if(search.events.length)return russian?'Нашёл события на '+dates+'.':'I found these events for '+dates+'.';
+  if(reason==='no_matching_events')return russian?'Не удалось подтвердить подходящие события на '+dates+'.':
+    'I couldn’t verify any matching events for '+dates+'.';
+  return russian?'Поиск событий сейчас недоступен. Попробуй ещё раз чуть позже.':'Event search is unavailable right now. Try again in a moment.';
+}
+
 async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
   const research=await researchChat(db,job,config.fetcher ?? fetch);
   const {message}=job.input.chat!;
@@ -250,13 +295,15 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     };
     const ambiguous=research.candidates.length>1;
     const ambiguousEvent=Boolean(research.eventChoices?.length);
-    const supported=research.reason==='observed'&&facts.length>0;
+    const events=research.eventSearch?await discoveredEventCards(c,job,research.eventSearch):undefined;
+    const supported=research.reason==='observed'&&(facts.length>0||Boolean(events?.length));
     const reply=research.reply?.flatMap(({sources,...block})=>{
       if(block.kind==='clarification'&&!sources.length)return [{...block,evidence_ids:[]}];
       const ids=[...new Set(sources.map(source=>evidenceBySource.get(source)))];
       return ids.length&&ids.every((item):item is string=>Boolean(item))?[{...block,evidence_ids:ids}]:[];
     }) ?? [];
-    const detail=ambiguousEvent?clarifications.eventAmbiguity:ambiguous?clarifications.ambiguity:facts.length?(reply.length?reply:facts).map(f=>f.text).join('\n\n'):
+    const detail=research.eventSearch?eventSearchDetail(research.eventSearch,research.reason,russian):
+      ambiguousEvent?clarifications.eventAmbiguity:ambiguous?clarifications.ambiguity:facts.length?(reply.length?reply:facts).map(f=>f.text).join('\n\n'):
       research.reason==='external_search_unavailable'?clarifications.searchUnavailable:
       research.reason==='scope_required'?clarifications.scope:
       research.reason==='identity_hint_needed'?clarifications.identity:
@@ -264,13 +311,14 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const title=ambiguous?(russian?'Уточни человека':'Choose a person'):research.title;
     const event=ambiguous?undefined:research.event;
     if(event)await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
-      ON CONFLICT(id) DO UPDATE SET info=EXCLUDED.info`,[event.id,event]);
+      ON CONFLICT(id) DO UPDATE SET info=events.info || EXCLUDED.info`,[event.id,event]);
     await recordProgrammeEvidence(c,job,title,research.recommendations,evidence);
     const answer:Answer={answer_id:id,outcome:ambiguous||ambiguousEvent?'ambiguous':supported?'supported':'partial',
       hud:(reply[0]?.text ?? facts[0]?.text ?? detail).replace(/\s+/g,' ').slice(0,100),
       detail,evidence,missing:ambiguous?['identity']:supported?[]:[research.reason],
-      reply:facts.length?reply:[{kind:'clarification',text:detail,evidence_ids:[]}],
-      followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,event_choices:research.eventChoices,
+      reply:events?.length?undefined:facts.length?reply:[{kind:'clarification',text:detail,evidence_ids:[]}],
+      followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,events,
+      event_links:research.eventSearch?.links,event_choices:research.eventChoices,
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,
         recommendations:research.recommendations}:{}),
@@ -284,8 +332,11 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       if(research.establishesSubject)
         await c.query('UPDATE threads SET subject=COALESCE(NULLIF(subject,\'\'),$2),brief_id=$3 WHERE id=$1 AND owner=$4 AND brief_id IS NULL',
           [job.input.thread_id,subject,id,job.owner]);
+      if(research.threadTitle)
+        await c.query('UPDATE threads SET title=$3 WHERE id=$1 AND owner=$2',[job.input.thread_id,job.owner,research.threadTitle]);
     }
     await complete(c,job,answer.outcome==='supported'?'done':'partial','Complete',{brief_id:id,thread_id:job.input.thread_id,
+      thread_title:research.threadTitle,
       runtime:research.runtime,requested_runtime:research.requestedRuntime,reason:research.reason,tools:research.tools,fallback:research.fallback});
     return facts.length;
   });

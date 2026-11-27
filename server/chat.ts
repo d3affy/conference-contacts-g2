@@ -7,12 +7,13 @@ import { transaction } from './db.ts';
 import { field,fields,idField,problem } from './input.ts';
 import { splitLookup } from './identity.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
+import { firstChatTitle } from './chat-title.ts';
 
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
 type Preferences = { about:string; goal:string; runtime:RuntimePreference };
 export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string; event_url?:string };
-export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference };
+export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean };
 
 export function runtimeStatus() {
   const socket=process.env.BEFOREHI_CODEX_SOCKET;
@@ -67,12 +68,14 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
         AND state IN ('queued','running')`,[p.account])).rows[0].count;
       if(inFlight>=3) throw problem(429,'Finish an active conversation before starting another.');
       let name='',organization='',connection:string|null=null;
+      let title:string|undefined;
       let context={...requestedContext};
       if (thread) {
-        const row=(await c.query<{context:ChatContext|null}>(`
-          SELECT x.context FROM threads t LEFT JOIN topic_threads x ON x.thread_id=t.id AND x.owner=t.owner
+        const row=(await c.query<{context:ChatContext|null;title:string|null}>(`
+          SELECT x.context,t.title FROM threads t LEFT JOIN topic_threads x ON x.thread_id=t.id AND x.owner=t.owner
           WHERE t.id=$1 AND t.owner=$2`,[thread,p.account])).rows[0];
         if (!row) throw problem(404,'Conversation not found.');
+        title=row.title ?? undefined;
         const active=await c.query(`SELECT 1 FROM work_jobs WHERE owner=$1 AND kind='brief' AND input ? 'chat'
           AND input->>'topic_overview' IS DISTINCT FROM 'true'
           AND input->>'thread_id'=$2 AND state IN ('queued','running') LIMIT 1`,[p.account,thread]);
@@ -103,13 +106,16 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
         connection=m.connection_id;
       }
       if (context.event_id && !(await c.query('SELECT 1 FROM events WHERE id=$1',[context.event_id])).rowCount) throw problem(404,'Event not found.');
-      if (!thread) await c.query('INSERT INTO threads(id,owner,subject,brief_id) VALUES($1,$2,$3,$4)',[threadId,p.account,name,briefId ?? null]);
+      if (!thread) {
+        title=connection?(/\p{Script=Cyrillic}/u.test(message)?'Подготовка к встрече':'Meeting prep'):firstChatTitle(message);
+        await c.query('INSERT INTO threads(id,owner,subject,brief_id,title) VALUES($1,$2,$3,$4,$5)',[threadId,p.account,name,briefId ?? null,title]);
+      }
       const id=randomUUID();
       const preference=(await readPreferences(c,p.account)).runtime as RuntimePreference;
-      const chat:ChatInput={message,context,runtime:preference};
+      const chat:ChatInput={message,context,runtime:preference,name_chat:!thread&&!connection||undefined};
       await c.query("INSERT INTO work_jobs(id,owner,connection_id,kind,input_key,input) VALUES($1,$2,$3,'brief',$4,$5)",
         [id,p.account,connection,'chat:'+key,{chat,name,organization,question:message,thread_id:threadId,channel:p.channel,external:true}]);
-      return {thread_id:threadId,job_id:id};
+      return {thread_id:threadId,job_id:id,thread_title:title};
     });
   });
 }
@@ -125,7 +131,18 @@ export async function recentChat(db:Pool,owner:string) {
 export async function chatTurns(db:Pool,owner:string,thread:string,before?:string) {
   return transaction(db,async c=>{
     await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    if (!(await c.query('SELECT 1 FROM threads WHERE owner=$1 AND id=$2',[owner,thread])).rowCount) throw problem(404,'Conversation not found.');
+    const chat=(await c.query<{title:string|null;topic:boolean}>(`SELECT t.title,EXISTS(
+      SELECT 1 FROM topic_threads x WHERE x.owner=t.owner AND x.thread_id=t.id AND x.topic_kind<>'brief'
+    ) AS topic FROM threads t WHERE t.owner=$1 AND t.id=$2`,[owner,thread])).rows[0];
+    if(!chat)throw problem(404,'Conversation not found.');
+    let title=chat.title ?? undefined;
+    if(!title&&!chat.topic) {
+      const first=(await c.query<{question:string|null}>(`SELECT CASE WHEN connection_id IS NULL THEN input->>'question' END AS question
+        FROM work_jobs WHERE owner=$1 AND kind='brief' AND input ? 'chat' AND input->>'thread_id'=$2
+          AND input->>'topic_overview' IS DISTINCT FROM 'true'
+        ORDER BY created_at,id LIMIT 1`,[owner,thread])).rows[0];
+      if(first?.question)title=firstChatTitle(first.question);
+    }
     const marker=before?idField(before):null;
     const jobRows=(await c.query<{id:string;state:string;stage:string;question:string;created_at:Date;brief_id:string|null;
         runtime?:'codex'|'responses'|'local';reason?:string;fallback?:string; visible:boolean}>(`SELECT j.id,j.state,j.stage,j.created_at,
@@ -141,6 +158,6 @@ export async function chatTurns(db:Pool,owner:string,thread:string,before?:strin
       if (!visible) items.push({...row,question:'Source disconnected'});
       else items.push({...row,...(brief_id?{brief:await briefView(c,owner,brief_id)}:{})});
     }
-    return {thread_id:thread,items,next_cursor:jobRows.length>20?jobRows[19].id:null};
+    return {thread_id:thread,thread_title:title,items,next_cursor:jobRows.length>20?jobRows[19].id:null};
   });
 }

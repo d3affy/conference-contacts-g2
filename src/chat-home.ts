@@ -1,6 +1,7 @@
 import type { ChatContext, History, HomeEvent, Meeting } from './beforehi-client';
 import { selectFollowups } from '../server/chat-followups.ts';
 import type { Followup } from '../server/chat-followups.ts';
+import { eventPageUrl,eventSource,eventSourceLabel } from '../server/event-links.ts';
 
 type Draft = { text:string; context?:ChatContext };
 export type HomeCard = {
@@ -27,7 +28,7 @@ const eventDraft = (title:string,url?:string,eventId?:string):Draft => ({
 });
 
 export function historyItemKind({question='',brief}:{question?:string;brief:History['brief']}) {
-  if(brief.answer.event||brief.answer.event_choices?.length)return 'event';
+  if(brief.answer.event||brief.answer.events||brief.answer.event_choices?.length)return 'event';
   if(/^(?:help me prep for|brief me for my next meeting|prepare (?:me )?for (?:this|my|a) meeting)\b/i.test(question.trim()))return 'meeting';
   if(/\b(?:who should i meet at|find people to meet at|who(?:['’]s| is) (?:attending|speaking at)|(?:guest|speaker) list)\b|(?:кто (?:ид[её]т|будет|выступает) на|с кем познакомиться на)/iu.test(question))return 'event';
   if(brief.subject.split('|',1)[0].trim()||brief.answer.candidates?.length)return 'person';
@@ -45,14 +46,18 @@ export function chatHome(meetings:Meeting[],events:HomeEvent[],history:History[]
     const startsAt=event.starts_at;
     if(!startsAt||!(Date.parse(startsAt)>=now))continue;
     const slug=lumaSlug(event.url);
+    const urls=[event.url,...(event.source_urls ?? [])].map(eventPageUrl);
     const duplicate=upcoming.some(item=>{
+      const previousUrl=item.eventUrl&&eventPageUrl(item.eventUrl);
+      if(previousUrl&&urls.includes(previousUrl))return true;
       const previousSlug=lumaSlug(item.eventUrl);
       if(slug&&previousSlug)return slug===previousSlug;
       return item.kind==='calendar'&&normalized(item.title)===normalized(event.title)&&
         (dateOrder(item.startsAt,startsAt)===0||item.startsAt.slice(0,10)===startsAt.slice(0,10));
     });
     if(duplicate)continue;
-    upcoming.push({id:'event:'+event.url,kind:'event',title:event.title,source:'Luma',detail:event.city,
+    upcoming.push({id:'event:'+event.url,kind:'event',title:event.title,source:eventSourceLabel(event.source ?? eventSource(event.url)),
+      detail:event.venue||event.city,
       startsAt,timeZone:event.timezone,eventUrl:event.url,draft:eventDraft(event.title,event.url,event.event_id)});
   }
   upcoming.sort((a,b)=>dateOrder(a.startsAt,b.startsAt));

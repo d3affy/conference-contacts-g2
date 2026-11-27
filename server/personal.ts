@@ -5,7 +5,7 @@ import type { Principal } from './accounts.ts';
 import { transaction } from './db.ts';
 import { idField, problem } from './input.ts';
 import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
-import { lumaUrl } from './luma.ts';
+import { eventPageUrl } from './event-links.ts';
 import type { EventInfo } from './types.ts';
 
 type Queryable = Pool | PoolClient;
@@ -24,6 +24,8 @@ export type Answer = {
   contact?: { url: string; label: string };
   recommendations?: { meetings:ProgrammeItem[]; talks:ProgrammeItem[] };
   event?:EventInfo;
+  events?:Array<EventInfo & {brief_id:string}>;
+  event_links?:Array<{url:string;label:string}>;
   event_choices?:EventInfo[];
   topic_context?: {kind:'person'|'talk'; source?:string};
 };
@@ -166,7 +168,7 @@ export async function updateBookmark(db: Pool, p: Principal, id: string, change:
     const pinned=change.pinned ?? bookmark.pinned;
     const upcoming=change.upcoming ?? bookmark.upcoming;
     if (bookmark.pinned===pinned && bookmark.upcoming===upcoming)return {id,pinned,upcoming,version};
-    if (upcoming&&!bookmark.upcoming&&(!bookmark.visible||!lumaUrl(bookmark.event?.url ?? '')||
+    if (upcoming&&!bookmark.upcoming&&(!bookmark.visible||!eventPageUrl(bookmark.event?.url ?? '')||
       !(Date.parse(bookmark.event?.start ?? '')>=Date.now())))throw problem(409,'Only a verified future event can be added to Upcoming.');
     const updated = await c.query(`UPDATE bookmarks SET pinned=$3,upcoming=$4,version=version+1
       WHERE owner=$1 AND id=$2 RETURNING id,pinned,upcoming,version`, [p.account,id,pinned,upcoming]);

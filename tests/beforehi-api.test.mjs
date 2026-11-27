@@ -222,6 +222,220 @@ test('a Luma connection can be identified by its public event link in Sources', 
   }
 });
 
+test('event discovery filters the requested Berlin week and every card can be saved independently', enabled, async t => {
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-27T13:00:00Z')});
+  const previous={BEFOREHI_PAID:process.env.BEFOREHI_PAID,EXA_API_KEY:process.env.EXA_API_KEY};
+  process.env.BEFOREHI_PAID='1';
+  process.env.EXA_API_KEY='test-event-discovery';
+  t.after(()=>{
+    for(const [key,value] of Object.entries(previous))
+      if(value===undefined)delete process.env[key];
+      else process.env[key]=value;
+  });
+  const [owner,other]=await Promise.all([telegram(7995441),telegram(7995442)]);
+  const cases={
+    'monday-ai':{name:'Monday AI Meetup',starts:'2026-11-29T23:30:00Z'},
+    'sunday-ml':{name:'Sunday ML Meetup',starts:'2026-12-06T22:45:00Z'},
+    'previous-sunday':{name:'Previous Sunday AI Meetup',starts:'2026-11-29T22:30:00Z'},
+    'next-monday':{name:'Next Monday AI Meetup',starts:'2026-12-06T23:15:00Z'},
+    'wrong-city':{name:'AI Meetup in Hamburg',starts:'2026-12-03T18:00:00Z',city:'Hamburg'},
+    'wrong-topic':{name:'Gardening Meetup',starts:'2026-12-03T18:00:00Z'},
+  };
+  const platforms=[
+    {url:'https://www.meetup.com/berlin-ai/events/12345678/',name:cases['monday-ai'].name,starts:cases['monday-ai'].starts,organizer:'Monday AI'},
+    {url:'https://www.meetup.com/berlin-ai/events/12345679/',name:'Berlin GenAI Meetup',starts:'2026-12-02T18:00:00+01:00'},
+    {url:'https://www.eventbrite.de/e/ai-engineering-tickets-123456789',name:'AI Engineering Meetup',starts:'2026-12-03T18:00:00+01:00'},
+    {url:'https://events.example.org/meetups/ml',name:'ML Community Meetup',starts:'2026-12-04T18:00:00+01:00'},
+    {url:'https://events.example.org/meetups/cancelled',name:'Cancelled AI Meetup',starts:'2026-12-04T18:00:00+01:00',status:'EventCancelled'},
+    {url:'https://events.example.org/meetups/no-date',name:'Undated AI Meetup'},
+    {url:'https://www.meetup.com/berlin-ai/events/12345680/',name:'Outside range AI Meetup',starts:'2026-12-09T18:00:00+01:00'},
+  ];
+  const searchQueries=[];
+  let meetupOnly=false;
+  const fetcher=async (input,options)=>{
+    const target=new URL(input);
+    if(target.hostname==='api.exa.ai') {
+      const query=JSON.parse(options.body);
+      searchQueries.push(query);
+      const domains=query.includeDomains ?? [];
+      if(meetupOnly) {
+        const alias=platforms[0];
+        return Response.json({results:domains.includes('meetup.com')?[{title:alias.name,url:alias.url}]:[],costDollars:{total:0}});
+      }
+      if(!domains.includes('luma.com')) {
+        const contains=domains.some(domain=>domain.includes('meetup'))?'meetup.com':
+          domains.some(domain=>domain.includes('eventbrite'))?'eventbrite.de':'example.org';
+        return Response.json({results:platforms.filter(item=>item.url.includes(contains)).map(item=>({title:item.name,url:item.url})),costDollars:{total:0}});
+      }
+      const slugs=query.query.includes('2026-11-30')?Object.keys(cases).slice(0,5):['wrong-topic','monday-ai'];
+      return Response.json({results:slugs.map(slug=>({title:cases[slug].name,url:'https://luma.com/'+slug})),costDollars:{total:0}});
+    }
+    const platform=platforms.find(item=>item.url===target.href);
+    if(platform) {
+      const event={'@type':'Event',name:platform.name,startDate:platform.starts,eventStatus:platform.status?
+        'https://schema.org/'+platform.status:undefined,description:'Meetup on AI and machine learning',
+        location:{'@type':'Place',name:'Community Hub',address:{'@type':'PostalAddress',addressLocality:'Berlin'}},
+        organizer:platform.organizer&&{name:platform.organizer}};
+      return new Response('<script type="application/ld+json">'+JSON.stringify({'@context':'https://schema.org','@graph':[event]})+'</script>');
+    }
+    const slug=target.pathname.slice(1), item=cases[slug];
+    assert.equal(target.hostname,'luma.com');
+    assert.ok(item,slug);
+    const data={event:{api_id:'evt-discovery-'+slug,name:item.name,start_at:item.starts,timezone:slug==='monday-ai'?'UTC':'Europe/Berlin',
+      geo_address_visibility:'public',geo_address_info:{city:item.city??'Berlin',place_name:'Community Hub'}}};
+    return new Response('<script id="__NEXT_DATA__" type="application/json">'+
+      JSON.stringify({props:{pageProps:{initialData:{data}}}})+'</script>');
+  };
+  const asked=await request('POST','/chat/turns',owner,{
+    message:'найди AI-митапы в Берлине на следующей неделе',client_request_id:'discover-ai-meetups'});
+  assert.equal(asked.statusCode,202,asked.body);
+  assert.equal(asked.json().thread_title,'AI-митапы в Берлине');
+  await runBeforehiOne(db,{...config,fetcher});
+  const result=(await request('GET','/jobs/'+asked.json().job_id,owner)).json().result;
+  const events=result.brief.answer.events;
+  assert.ok(Array.isArray(events),JSON.stringify(result.brief.answer));
+  assert.deepEqual(events.map(event=>event.name),['Monday AI Meetup','Berlin GenAI Meetup','AI Engineering Meetup','ML Community Meetup','Sunday ML Meetup']);
+  assert.deepEqual(events.map(event=>event.source),['luma','meetup','eventbrite','organizer','luma']);
+  assert.equal(result.brief.answer.event_links?.[0]?.label,'Undated AI Meetup');
+  assert.ok(events.every(event=>event.venue==='Community Hub'));
+  assert.ok(events.every(event=>event.timezone==='Europe/Berlin'));
+  assert.match(result.brief.answer.detail,/30 ноября.*6 декабря/);
+  assert.ok(searchQueries.every(query=>/berlin/i.test(query.query)));
+  const roundTrip=await request('GET','/chat/threads/'+asked.json().thread_id,owner);
+  assert.equal(roundTrip.json().thread_title,'AI-митапы в Берлине');
+  assert.deepEqual(roundTrip.json().items[0].brief.answer.events,events);
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
+  for(const event of events) {
+    assert.equal((await request('GET','/briefs/'+event.brief_id,other)).statusCode,404);
+    const opened=await request('POST','/chat/topics/open',owner,{ref:{kind:'brief',brief_id:event.brief_id},prepare:false});
+    assert.equal(opened.statusCode,200,opened.body);
+    assert.equal(opened.json().topic.title,event.name);
+    const saved=await request('POST','/bookmarks',owner,{brief_id:event.brief_id,client_action_id:'discover-save-'+event.id});
+    assert.equal(saved.statusCode,201,saved.body);
+  }
+  const saved=(await request('GET','/bookmarks',owner)).json().items;
+  assert.deepEqual(new Set(saved.map(item=>item.event.name)),new Set(events.map(item=>item.name)));
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
+  for(const item of saved) {
+    const updated=await request('PATCH','/bookmarks/'+item.id,owner,{upcoming:true},{'if-match':'"'+item.version+'"'});
+    assert.equal(updated.statusCode,200,updated.body);
+  }
+  const upcoming=(await request('GET','/home-events',owner)).json().items;
+  assert.deepEqual(new Set(upcoming.map(item=>item.title)),new Set(events.map(item=>item.name)));
+  const external=upcoming.find(item=>item.source==='eventbrite');
+  const opened=await request('POST','/chat/topics/open',owner,
+    {ref:{kind:'event',event_id:external.event_id,url:external.url},prepare:false});
+  assert.equal(opened.statusCode,200,opened.body);
+  assert.equal(opened.json().topic.source,'Eventbrite');
+  const nextQuestion=await request('POST','/chat/turns',owner,{thread_id:opened.json().thread_id,
+    message:'What should I know about this event?',client_request_id:'discover-external-followup'});
+  assert.equal(nextQuestion.statusCode,202,nextQuestion.body);
+  await runBeforehiOne(db,{...config,fetcher});
+  const nextReply=(await request('GET','/jobs/'+nextQuestion.json().job_id,owner)).json().result.brief.answer;
+  assert.equal(nextReply.outcome,'supported',JSON.stringify(nextReply));
+  assert.ok(nextReply.evidence.some(item=>item.url===external.url));
+
+  meetupOnly=true;
+  const repeated=await request('POST','/chat/turns',owner,{
+    message:'найди AI-митапы в Берлине на следующей неделе',client_request_id:'discover-meetup-alias'});
+  assert.equal(repeated.statusCode,202,repeated.body);
+  await runBeforehiOne(db,{...config,fetcher});
+  const rediscovered=(await request('GET','/jobs/'+repeated.json().job_id,owner)).json().result.brief.answer.events;
+  assert.deepEqual(rediscovered.map(event=>event.id),[events[0].id]);
+  const savedAgain=await request('POST','/bookmarks',owner,{brief_id:rediscovered[0].brief_id,client_action_id:'discover-save-alias'});
+  assert.equal(savedAgain.statusCode,201,savedAgain.body);
+  assert.equal(savedAgain.json().bookmark_id,saved.find(item=>item.event.id===events[0].id).id);
+});
+
+test('Berlin discovery ranks verified results using profile, other chats and active event sources', enabled, async t => {
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-27T13:00:00Z')});
+  const publicQueries=[];
+  const listings=[
+    {name:'Berlin Health AI Meetup',start:'2026-11-30T18:00:00+01:00',city:'Berlin',description:'AI in healthcare and medical imaging'},
+    {name:'Berlin LLM Meetup',start:'2026-12-02T18:00:00+01:00',city:'Berlin',description:'Build RAG and LLM agent workflows with automated software testing'},
+    {name:'Berlin AI Robotics Meetup',start:'2026-12-04T18:00:00+01:00',city:'Berlin',description:'Robotics, humanoids and autonomous vehicles'},
+    {name:'Berlin AI Climate Meetup',start:'2026-12-05T18:00:00+01:00',city:'Berlin',description:'Climate and energy efficiency'},
+    {name:'Hamburg LLM Meetup',start:'2026-12-03T18:00:00+01:00',city:'Hamburg',description:'LLM agents, RAG and robotics'},
+    {name:'Berlin RAG Meetup on Monday',start:'2026-12-07T18:00:00+01:00',city:'Berlin',description:'LLM agents and AI robotics'},
+  ];
+  const pages=new Map(listings.map((event,index)=>['https://www.meetup.com/berlin-ai/events/'+(100001+index)+'/',event]));
+  const fetcher=async (input,options)=>{
+    const url=new URL(input);
+    if(url.hostname==='api.exa.ai') {
+      const query=JSON.parse(options.body);
+      publicQueries.push(query.query);
+      const batch=query.includeDomains?.includes('meetup.com')?[...pages].slice(0,5):query.excludeDomains?
+        [['https://events.example.org/rag',listings[5]]]:[];
+      return Response.json({results:batch.map(([url,event])=>({url,title:event.name})),costDollars:{total:0}});
+    }
+    const event=pages.get(url.href) ?? listings[5];
+    return new Response('<script type="application/ld+json">'+JSON.stringify({'@type':'Event',name:event.name,
+      startDate:event.start,description:event.description,location:{address:{addressLocality:event.city}}})+'</script>');
+  };
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',EXA_API_KEY:'test-personalized-discovery',OPENAI_API_KEY:''})) {
+    const previous=process.env[key];
+    process.env[key]=value;
+    t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
+  }
+  const [owner,other]=await Promise.all([telegram(7995446),telegram(7995447)]);
+  const query='найди AI-митапы в Берлине на следующей неделе';
+  let sequence=0;
+  const ask=async (token,message=query)=>{
+    const accepted=await request('POST','/chat/turns',token,{message,client_request_id:'personal-events-'+ ++sequence});
+    assert.equal(accepted.statusCode,202,accepted.body);
+    await runBeforehiOne(db,{...config,fetcher});
+    const job=(await request('GET','/jobs/'+accepted.json().job_id,token)).json();
+    assert.ok(job.result?.brief,JSON.stringify(job));
+    return {thread:accepted.json().thread_id,events:job.result.brief.answer.events};
+  };
+  const order=async token=>(await ask(token)).events.map(event=>event.name);
+  const baseline=listings.slice(0,4).map(event=>event.name);
+  assert.deepEqual(await order(owner),baseline);
+
+  const chat=await ask(owner,'Я интересуюсь большими языковыми моделями, RAG и AI-агентами.');
+  assert.deepEqual(await order(owner),[baseline[1],baseline[0],baseline[2],baseline[3]]);
+  assert.deepEqual(await order(other),baseline);
+  assert.equal((await request('DELETE','/threads/'+chat.thread,owner)).statusCode,204);
+  assert.deepEqual(await order(owner),baseline);
+
+  const testingChat=await ask(owner,'Меня интересуют автоматизация тестирования ПО и качество кода, который генерирует AI.');
+  assert.equal((await order(owner))[0],baseline[1]);
+  assert.equal((await request('DELETE','/threads/'+testingChat.thread,owner)).statusCode,204);
+
+  assert.equal((await request('PATCH','/preferences',owner,{about:'Разрабатываю робототехнику и автономные системы'})).statusCode,200);
+  assert.deepEqual(await order(owner),[baseline[2],baseline[0],baseline[1],baseline[3]]);
+  assert.equal((await request('PATCH','/preferences',owner,{about:''})).statusCode,200);
+
+  const result=await ask(owner);
+  const saved=await request('POST','/bookmarks',owner,{brief_id:result.events[2].brief_id,client_action_id:'save-robotics-interest'});
+  assert.equal(saved.statusCode,201,saved.body);
+  assert.deepEqual(await order(owner),[baseline[2],baseline[0],baseline[1],baseline[3]]);
+  assert.equal((await request('DELETE','/bookmarks/'+saved.json().bookmark_id,owner)).statusCode,204);
+
+  const account=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[7995446])).rows[0].id;
+  const eventId=result.events[1].id;
+  await db.query(`INSERT INTO work_jobs(id,owner,kind,input_key,input,state,result)
+    VALUES($1,$2,'event','rank-import',$3,'done',$4)`,[randomUUID(),account,
+    {eventUrl:result.events[1].url},{event_id:eventId,brief_id:result.events[1].brief_id}]);
+  assert.deepEqual(await order(owner),[baseline[1],baseline[0],baseline[2],baseline[3]]);
+  assert.equal((await request('PATCH','/preferences',owner,{goal:'Хочу заниматься робототехникой'})).statusCode,200);
+  assert.equal((await order(owner))[0],baseline[2]);
+  assert.equal((await request('PATCH','/preferences',owner,{goal:''})).statusCode,200);
+  await db.query("DELETE FROM work_jobs WHERE owner=$1 AND input_key='rank-import'",[account]);
+  const connection=randomUUID();
+  await db.query("INSERT INTO connections(id,owner,provider) VALUES($1,$2,'google_calendar')",[connection,account]);
+  await db.query(`INSERT INTO meetings(id,owner,connection_id,external_id,title,starts_at,ends_at)
+    VALUES($1,$2,$3,'climate-meeting','Climate and energy efficiency', '2026-12-01T10:00:00Z', '2026-12-01T11:00:00Z')`,
+  [randomUUID(),account,connection]);
+  assert.deepEqual(await order(owner),[baseline[3],baseline[0],baseline[1],baseline[2]]);
+  await db.query('UPDATE connections SET active=false WHERE id=$1',[connection]);
+  assert.deepEqual(await order(owner),baseline);
+  assert.ok(publicQueries.length>0);
+  assert.deepEqual(new Set(publicQueries),new Set([
+    'AI meetup berlin 2026-11-30 to 2026-12-06','AI meetup berlin November 30 December 6 2026 Luma',
+  ]));
+});
+
 test('chat queues a complete new-name question, tolerates retries and isolates pending turns', enabled, async () => {
   const signed = async user => {
     const response = await request('POST','/auth/telegram',undefined,{initData:signedInit(user)});
@@ -234,7 +448,7 @@ test('chat queues a complete new-name question, tolerates retries and isolates p
   const initial=await request('POST','/chat/turns',owner,payload);
   assert.equal(initial.statusCode,202);
   const {thread_id,job_id}=initial.json();
-  assert.deepEqual((await request('POST','/chat/turns',owner,payload)).json(),{thread_id,job_id});
+  assert.deepEqual((await request('POST','/chat/turns',owner,payload)).json(),initial.json());
   const pending=await request('GET','/chat/threads/'+thread_id,owner);
   assert.equal(pending.json().items[0].question,message);
   assert.equal(pending.json().items[0].state,'queued');
@@ -245,6 +459,50 @@ test('chat queues a complete new-name question, tolerates retries and isolates p
   assert.equal(completed.items.length,1);
   assert.equal(completed.items[0].question,message);
   assert.ok(completed.items[0].brief.answer.missing.includes('external_search_unavailable'));
+});
+
+test('the first question names the chat and only its reply can refine the title',enabled,async t=>{
+  const previous={BEFOREHI_PAID:process.env.BEFOREHI_PAID,OPENAI_API_KEY:process.env.OPENAI_API_KEY,
+    BEFOREHI_RESEARCH_RUNTIME:process.env.BEFOREHI_RESEARCH_RUNTIME};
+  process.env.BEFOREHI_PAID='1';
+  process.env.OPENAI_API_KEY='synthetic-title-key';
+  process.env.BEFOREHI_RESEARCH_RUNTIME='responses';
+  t.after(()=>{
+    for(const [name,value] of Object.entries(previous))
+      if(value===undefined)delete process.env[name];
+      else process.env[name]=value;
+  });
+  const owner=await telegram(7995443);
+  const message='Help me prepare a few questions for an intro call with a hardware supplier';
+  const first=await request('POST','/chat/turns',owner,{message,client_request_id:'name-first'});
+  assert.equal(first.statusCode,202,first.body);
+  const {thread_id,thread_title}=first.json();
+  assert.ok(thread_title?.length>0&&thread_title.length<=64);
+  const threadPath='/chat/threads/'+thread_id;
+  assert.equal((await request('GET',threadPath,owner)).json().thread_title,thread_title);
+  let calls=0;
+  const fetcher=async (url,options)=>{
+    assert.equal(url,'https://api.openai.com/v1/responses');
+    const {input,text}=JSON.parse(options.body);
+    assert.equal(JSON.parse(input[0].content).nameChat,calls===0);
+    assert.equal(text.format.schema.properties.chat_title.type,'string');
+    const chat_title=calls++===0?'Hardware supplier intro':'A different title';
+    return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},
+      output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({chat_title,facts:[]})}]}]});
+  };
+  await runBeforehiOne(db,{...config,fetcher});
+  const job=(await request('GET','/jobs/'+first.json().job_id,owner)).json();
+  assert.equal(job.result.thread_title,'Hardware supplier intro');
+  assert.equal((await request('GET',threadPath,owner)).json().thread_title,'Hardware supplier intro');
+  const accepted=await request('POST','/chat/turns',owner,
+    {message:'Make them shorter',client_request_id:'name-second',thread_id});
+  assert.equal(accepted.statusCode,202,accepted.body);
+  assert.equal(accepted.json().thread_title,'Hardware supplier intro');
+  await runBeforehiOne(db,{...config,fetcher});
+  assert.equal(calls,2);
+  assert.equal((await request('GET',threadPath,owner)).json().thread_title,'Hardware supplier intro');
+  await db.query('UPDATE threads SET title=NULL WHERE id=$1',[thread_id]);
+  assert.equal((await request('GET',threadPath,owner)).json().thread_title,thread_title);
 });
 
 async function telegram(id) {

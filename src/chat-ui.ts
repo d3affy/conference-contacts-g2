@@ -52,10 +52,15 @@ function options(brief:Brief,turnId:string) {
 }
 
 export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=false,eventCard,eventChoices}:{showBrief?:boolean;collapseSources?:boolean;
-  eventCard?:(brief:Brief)=>string;eventChoices?:(turn:ChatTurn)=>string}={}) {
+  eventCard?:(event:NonNullable<Brief['answer']['event']>,briefId:string)=>string;eventChoices?:(turn:ChatTurn)=>string}={}) {
   const {brief}=turn;
   const pending=turn.state==='queued'||turn.state==='running';
-  const view=showBrief && brief && (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
+  const view=showBrief && brief && !brief.answer.events && (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
+  const events=brief?.answer.events;
+  const suggestedLinks=brief?.answer.event_links?.flatMap(source=>{
+    const link=evidenceLink(source);
+    return link?['<li>'+link+'</li>']:[];
+  }) ?? [];
   const answer=brief?briefFacts(brief,collapseSources):
     '<p'+(pending?' aria-live="polite"':'')+'>'+e(turn.stage || (pending?'Preparing your answer…':'This turn could not be completed.'))+'</p>';
   const ask=brief?.answer.conversation?
@@ -69,6 +74,9 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
       (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
       (brief?options(brief,turn.id):'')+(brief?.answer.event_choices?.length&&eventChoices?eventChoices(turn):'')+retry+
-      (showBrief&&brief?.answer.event&&eventCard?eventCard(brief):view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
+      (events?.length&&eventCard?'<div class="event-result-list">'+events.map(event=>eventCard(event,event.brief_id)).join('')+'</div>':'')+
+      (suggestedLinks.length?'<details class="chat-sources"><summary>'+(/\p{Script=Cyrillic}/u.test(turn.question)?
+        'Ссылки для проверки даты или места':'Check the date or location')+'</summary><ul>'+suggestedLinks.join('')+'</ul></details>':'')+
+      (showBrief&&brief?.answer.event&&eventCard?eventCard(brief.answer.event,brief.id):view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
         '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
 }
