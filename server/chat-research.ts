@@ -27,6 +27,7 @@ export type ChatResearch={
   contact?:Answer['contact'];
   recommendations?:Answer['recommendations'];
   event?:Answer['event'];
+  eventChoices?:Answer['event_choices'];
   reply?:ReplyDraft[];
   followups?:Followup[];
   covered?:FollowupIntent[];
@@ -367,8 +368,11 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
       const future=event&&namedEvent.upcoming&&!namedEvent.date&&Date.parse(event.start)>=Date.now();
       return title&&event?[{source,event,rank:(title==='exact'?2:1)+(future?2:0)}]:[];
     }).sort((a,b)=>b.rank-a.rank);
-    if(matches.length&&new Set(matches.filter(match=>match.rank===matches[0].rank).map(match=>match.event.id)).size===1)
-      programme=matches[0].source;
+    const best=[...new Map(matches.filter(match=>match.rank===matches[0].rank).map(match=>[match.event.id,match])).values()];
+    if(best.length>1)return {title:namedEvent.title,person:'',organization:'',facts:[],candidates:[],conversation:'',
+      clarification:'',reason:'ambiguous_event',runtime:'local',requestedRuntime:requested,
+      tools:[...tools.used],eventChoices:best.map(match=>match.event)};
+    programme=best[0]?.source;
     // Unselected editions do not contribute attendance or programme evidence.
     for(const [id,source] of tools.sources)
       if(source.channel==='luma'&&lumaUrl(source.url)!==lumaUrl(programme?.url ?? ''))tools.sources.delete(id);

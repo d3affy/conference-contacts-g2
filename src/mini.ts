@@ -320,6 +320,14 @@ function eventCard(brief:Brief) {
     '<div class="event-card-actions'+(upcoming?' split':'')+'">'+saved+upcoming+'</div></div>';
 }
 
+function eventChoices(turn:ChatTurn) {
+  return '<div class="chat-options">'+(turn.brief?.answer.event_choices ?? []).map((event,index)=>
+    '<button type="button" class="inline-card" data-action="chat-event-choice" data-id="'+e(turn.id+'|'+index)+
+    '"'+(busy||sending?' disabled':'')+'><span><strong>'+e(event.name)+'</strong><small>'+
+    e([eventMeta(event),event.organizer || event.url.split('/').at(-1)].filter(Boolean).join(' · '))+
+    '</small></span><span aria-hidden="true">›</span></button>').join('')+'</div>';
+}
+
 function updateScrollFade(area:HTMLElement) {
   const remaining=Math.max(0,area.scrollHeight-area.clientHeight-area.scrollTop);
   area.classList.toggle('has-more',remaining>1);
@@ -385,7 +393,7 @@ function home() {
     icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':renderFollowups();
   return (emptyChat?'':'<div class="chat-head">'+pageHeading('Chat')+action('New chat','new-chat','','quiet')+'</div>')+
     (emptyChat?'<div class="chat-start">'+welcome+'</div>':'<div class="chat-feed">'+
-      (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn,{eventCard})).join('')+'</div>')+
+      (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn,{eventCard,eventChoices})).join('')+'</div>')+
     renderComposer(prompts,'Ask BeforeHi');
 }
 
@@ -1495,6 +1503,13 @@ root.addEventListener('click',event=>{
     const [turn,candidate]=id.split('|');
     const choice=turns.find(row=>row.id===turn)?.brief?.answer.candidates?.find(row=>row.id===candidate);
     if(choice) void sendChat([choice.name,choice.organization].filter(Boolean).join(' at '));
+    return;
+  }
+  if(kind==='chat-event-choice') {
+    const [turnId,index]=id.split('|');
+    const turn=turns.find(row=>row.id===turnId);
+    const selected=turn?.brief?.answer.event_choices?.[Number(index)];
+    if(turn&&selected)void sendChat(turn.question.slice(0,799-selected.url.length).trimEnd()+' '+selected.url);
     return;
   }
   void operation('Loading…',async()=>{

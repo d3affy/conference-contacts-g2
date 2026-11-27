@@ -90,7 +90,9 @@ export function parseLumaPage(html: string, url: string) {
   const start = cleanText(e.start_at), city = cleanText(e.geo_address_info?.city), timezone = cleanText(e.timezone);
   let day = start.slice(0,10);
   if (start && timezone) try { day = new Intl.DateTimeFormat('en-CA',{timeZone:timezone, dateStyle:'medium'}).format(new Date(start)); } catch { /* retain ISO date */ }
-  const event: EventInfo = {id:e.api_id,name:cleanText(e.name),url:lumaUrl(url),start,end:cleanText(e.end_at),city,timezone,detail:[day,city].filter(Boolean).join(' · ')};
+  const organizer=cleanText(Array.isArray(d.hosts)?d.hosts[0]?.name:undefined);
+  const event: EventInfo = {id:e.api_id,name:cleanText(e.name),url:lumaUrl(url),start,end:cleanText(e.end_at),city,timezone,
+    detail:[day,city].filter(Boolean).join(' · '),organizer:organizer||undefined};
   const people = new Map<string,Candidate>();
   for (const [list,attendance] of [[d.hosts,'host'],[d.featured_guests,'featured']] as const) {
     for (const p of (Array.isArray(list) ? list : []) as Profile[]) {

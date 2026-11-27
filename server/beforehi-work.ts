@@ -236,6 +236,8 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     }
     const clarifications={
       ambiguity:russian?'Кого ты имеешь в виду? Выбери человека из списка.':'Which person did you mean? Choose a match below.',
+      eventAmbiguity:russian?'Нашёл несколько событий с таким названием. Какое ты имеешь в виду?':
+        'I found multiple events with that name. Which one did you mean?',
       searchUnavailable:russian?'Внешний поиск сейчас недоступен для этого аккаунта. Можно открыть опубликованную программу или уточнить известный контекст.':
         'Public search is currently unavailable for this account. You can open a published programme or add known context.',
       provider:russian?'Источники сейчас не отвечают. Есть публичная ссылка, которую можно проверить?':
@@ -247,13 +249,14 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
         'I couldn’t confirm the answer from the available sources. Is there a public link I can check?',
     };
     const ambiguous=research.candidates.length>1;
+    const ambiguousEvent=Boolean(research.eventChoices?.length);
     const supported=research.reason==='observed'&&facts.length>0;
     const reply=research.reply?.flatMap(({sources,...block})=>{
       if(block.kind==='clarification'&&!sources.length)return [{...block,evidence_ids:[]}];
       const ids=[...new Set(sources.map(source=>evidenceBySource.get(source)))];
       return ids.length&&ids.every((item):item is string=>Boolean(item))?[{...block,evidence_ids:ids}]:[];
     }) ?? [];
-    const detail=ambiguous?clarifications.ambiguity:facts.length?(reply.length?reply:facts).map(f=>f.text).join('\n\n'):
+    const detail=ambiguousEvent?clarifications.eventAmbiguity:ambiguous?clarifications.ambiguity:facts.length?(reply.length?reply:facts).map(f=>f.text).join('\n\n'):
       research.reason==='external_search_unavailable'?clarifications.searchUnavailable:
       research.reason==='scope_required'?clarifications.scope:
       research.reason==='identity_hint_needed'?clarifications.identity:
@@ -263,11 +266,11 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     if(event)await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
       ON CONFLICT(id) DO UPDATE SET info=EXCLUDED.info`,[event.id,event]);
     await recordProgrammeEvidence(c,job,title,research.recommendations,evidence);
-    const answer:Answer={answer_id:id,outcome:ambiguous?'ambiguous':supported?'supported':'partial',
+    const answer:Answer={answer_id:id,outcome:ambiguous||ambiguousEvent?'ambiguous':supported?'supported':'partial',
       hud:(reply[0]?.text ?? facts[0]?.text ?? detail).replace(/\s+/g,' ').slice(0,100),
       detail,evidence,missing:ambiguous?['identity']:supported?[]:[research.reason],
       reply:facts.length?reply:[{kind:'clarification',text:detail,evidence_ids:[]}],
-      followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,
+      followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,event_choices:research.eventChoices,
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,
         recommendations:research.recommendations}:{}),

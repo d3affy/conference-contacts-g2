@@ -150,23 +150,27 @@ test('chat can save a verified event separately from adding it to Upcoming', ena
   });
   const owner=await telegram(7995431),other=await telegram(7995432);
   const url='https://luma.com/upcoming-event-test', title='BeforeHi Robotics Demo Day';
+  const alternate='https://luma.com/upcoming-event-alternate-test';
+  let multiple=false;
   const start=new Date(Date.now()+3*86_400_000).toISOString();
   const data={event:{api_id:'evt-upcoming-event-test',name:title,start_at:start,timezone:'Europe/Berlin',
     geo_address_info:{city:'Berlin'}},hosts:[{api_id:'robotics-host',name:'Mira Lee',bio_short:'Engineering lead at Runbook, building tooling for distributed robotics teams.'}]};
   const fetcher=async input=>{
     const target=new URL(input);
-    if(target.hostname==='api.exa.ai')return Response.json({results:[{title,url}],costDollars:{total:0}});
+    if(target.hostname==='api.exa.ai')return Response.json({results:multiple?[{title,url},{title,url:alternate}]:[{title,url}],costDollars:{total:0}});
     if(target.hostname==='api.openai.com')return Response.json({output:[]});
-    assert.equal(target.href,url);
+    assert.ok([url,alternate].includes(target.href));
+    const edition=target.href===alternate?{event:{...data.event,api_id:'evt-alternate-test'},hosts:[
+      {api_id:'alternate-host',name:'Alex Rivera',bio_short:'Robotics founder.'}]}:data;
     return new Response('<script id="__NEXT_DATA__" type="application/json">'+
-      JSON.stringify({props:{pageProps:{initialData:{data}}}})+'</script>');
+      JSON.stringify({props:{pageProps:{initialData:{data:edition}}}})+'</script>');
   };
-  async function ask(message,key) {
+  async function ask(message,key,expected=title) {
     const started=await request('POST','/chat/turns',owner,{message,client_request_id:key});
     assert.equal(started.statusCode,202,started.body);
     await runBeforehiOne(db,{...config,fetcher});
     const job=(await request('GET','/jobs/'+started.json().job_id,owner)).json();
-    assert.equal(job.result.brief.answer.event?.name,title,JSON.stringify(job));
+    assert.equal(job.result.brief.answer.event?.name,expected ?? undefined,JSON.stringify(job));
     return job.result;
   }
   const first=await ask('I’m going to '+title+'. Who should I meet?','event-find-by-name');
@@ -196,6 +200,11 @@ test('chat can save a verified event separately from adding it to Upcoming', ena
   assert.equal(removed.statusCode,200,removed.body);
   assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
   assert.equal((await request('GET','/bookmarks',owner)).json().items.length,1);
+  multiple=true;
+  const choice=await ask('I’m going to '+title+'. Who should I meet?','event-find-ambiguous',null);
+  assert.equal(choice.brief.answer.outcome,'ambiguous');
+  assert.deepEqual(choice.brief.answer.event_choices.map(item=>item.organizer),['Mira Lee','Alex Rivera']);
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
 });
 
 test('a Luma connection can be identified by its public event link in Sources', enabled, async () => {

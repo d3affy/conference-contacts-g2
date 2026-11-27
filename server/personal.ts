@@ -24,6 +24,7 @@ export type Answer = {
   contact?: { url: string; label: string };
   recommendations?: { meetings:ProgrammeItem[]; talks:ProgrammeItem[] };
   event?:EventInfo;
+  event_choices?:EventInfo[];
   topic_context?: {kind:'person'|'talk'; source?:string};
 };
 export type Brief = { id: string; subject: string; title: string; answer: Answer; created_at: Date; thread_id?:string };

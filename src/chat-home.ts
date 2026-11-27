@@ -27,7 +27,7 @@ const eventDraft = (title:string,url?:string,eventId?:string):Draft => ({
 });
 
 export function historyItemKind({question='',brief}:{question?:string;brief:History['brief']}) {
-  if(brief.answer.event)return 'event';
+  if(brief.answer.event||brief.answer.event_choices?.length)return 'event';
   if(/^(?:help me prep for|brief me for my next meeting|prepare (?:me )?for (?:this|my|a) meeting)\b/i.test(question.trim()))return 'meeting';
   if(/\b(?:who should i meet at|find people to meet at|who(?:['’]s| is) (?:attending|speaking at)|(?:guest|speaker) list)\b|(?:кто (?:ид[её]т|будет|выступает) на|с кем познакомиться на)/iu.test(question))return 'event';
   if(brief.subject.split('|',1)[0].trim()||brief.answer.candidates?.length)return 'person';

@@ -51,8 +51,8 @@ function options(brief:Brief,turnId:string) {
   }).join('')+'</div>';
 }
 
-export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=false,eventCard}:{showBrief?:boolean;collapseSources?:boolean;
-  eventCard?:(brief:Brief)=>string}={}) {
+export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=false,eventCard,eventChoices}:{showBrief?:boolean;collapseSources?:boolean;
+  eventCard?:(brief:Brief)=>string;eventChoices?:(turn:ChatTurn)=>string}={}) {
   const {brief}=turn;
   const pending=turn.state==='queued'||turn.state==='running';
   const view=showBrief && brief && (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
@@ -68,7 +68,7 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
     '<section class="bubble-assistant'+(pending?' pending':'')+'" aria-label="BeforeHi">'+
       (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
-      (brief?options(brief,turn.id):'')+retry+
+      (brief?options(brief,turn.id):'')+(brief?.answer.event_choices?.length&&eventChoices?eventChoices(turn):'')+retry+
       (showBrief&&brief?.answer.event&&eventCard?eventCard(brief):view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
         '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
 }

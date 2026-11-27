@@ -14,6 +14,7 @@ export type Brief = { id:string; subject:string; title:string; thread_id?:string
   candidates?:{id:string;name:string;organization:string;url?:string}[];
   recommendations?:{meetings:ProgrammeItem[];talks:ProgrammeItem[]};
   event?:EventInfo;
+  event_choices?:EventInfo[];
   topic_context?:{kind:'person'|'talk';source?:string};
 } };
 export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null};
