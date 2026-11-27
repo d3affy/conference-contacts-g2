@@ -44,7 +44,9 @@ test('chat home deduplicates calendar and Luma events and uses recent people onl
     lookup('hidden','Removed Person','2026-11-26T09:45:00Z','unavailable'),
   ],now);
   assert.deepEqual(model.cards.map(card=>card.title),['Demo Day','Design Meetup']);
-  assert.equal(model.suggestions.find(item=>item.id==='person').draft.text,'What should I know about Mira Lee from Runbook?');
+  assert.deepEqual(model.suggestions.find(item=>item.id==='person').draft,{
+    text:'Which of Mira Lee’s projects can I look at?',context:{brief_id:'brief-mira-new'},
+  });
   assert.deepEqual(model.suggestions.find(item=>item.id==='meeting').draft.context,{meeting_id:'calendar-id'});
 });
 

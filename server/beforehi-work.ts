@@ -219,6 +219,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const subject=[research.person,research.organization].filter(Boolean).join(' | ');
     const safeSubject=subject || research.title;
     const evidence:Evidence[]=[];
+    const evidenceBySource=new Map<string,string>();
     const facts: NonNullable<Answer['facts']>=[];
     for(const item of research.facts) {
       const {source,quote,kind}=item;
@@ -226,34 +227,45 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       const label=source.channel==='x'?'X · @'+source.author:source.channel==='luma'?'Luma · '+source.title:
         new URL(source.url).hostname.replace(/^www\./,'');
       const predicate:Predicate=kind==='role'?'role_at':kind==='organization'?'organization_description':kind==='attendance'?'public_program':'public_statement';
-      const observation=await ingestObservation(scope,{url:source.url,issuer:label,excerpt:quote,observedAt,publishedOn:date},
-        [{subject:safeSubject,predicate,value:quote,effectiveOn:date}],c);
-      const ref=observation.evidence[0];
+      const ref=item.evidence ?? (await ingestObservation(scope,{url:source.url,issuer:label,excerpt:quote,observedAt,publishedOn:date},
+        [{subject:safeSubject,predicate,value:quote,effectiveOn:date}],c)).evidence[0];
+      evidenceBySource.set(source.id,ref.id);
       if(evidence.some(old=>old.id===ref.id))continue;
       evidence.push(ref);
       facts.push({text:quote,evidence_id:ref.id,kind,date});
     }
     const clarifications={
-      ambiguity:russian?'О ком именно речь? Выбери совпадение или уточни компанию.':'Which person did you mean? Choose a match or add a company.',
+      ambiguity:russian?'Кого ты имеешь в виду? Выбери человека из списка.':'Which person did you mean? Choose a match below.',
       searchUnavailable:russian?'Внешний поиск сейчас недоступен для этого аккаунта. Можно открыть опубликованную программу или уточнить известный контекст.':
         'Public search is currently unavailable for this account. You can open a published programme or add known context.',
-      provider:russian?'Часть источников не ответила. Попробуй позже или пришли публичную ссылку.':
-        'Some sources did not respond. Try again later or share a public link.',
+      provider:russian?'Источники сейчас не отвечают. Есть публичная ссылка, которую можно проверить?':
+        'The sources aren’t responding right now. Do you have a public link I can check?',
       scope:russian?'Могу помочь с публичной информацией о человеке, компании или мероприятии.':
         'I can help with public information about a person, company, or event.',
-      unknown:russian?'Подтверждённых сведений пока мало. Можешь добавить компанию, название события или публичную ссылку?':
-        'I could not verify this yet. Can you add a company, an event name or a public link?',
+      identity:russian?'Можешь уточнить компанию этого человека?':'Which company is this person associated with?',
+      unknown:russian?'Подтвердить ответ по доступным источникам не удалось. Есть публичная ссылка по этому вопросу?':
+        'I couldn’t confirm the answer from the available sources. Is there a public link I can check?',
     };
     const ambiguous=research.candidates.length>1;
-    const detail=ambiguous?clarifications.ambiguity:facts.length?facts.map(f=>f.text).join('\n\n'):
+    const supported=research.reason==='observed'&&facts.length>0;
+    const reply=research.reply?.flatMap(({sources,...block})=>{
+      if(block.kind==='clarification'&&!sources.length)return [{...block,evidence_ids:[]}];
+      const ids=[...new Set(sources.map(source=>evidenceBySource.get(source)))];
+      return ids.length&&ids.every((item):item is string=>Boolean(item))?[{...block,evidence_ids:ids}]:[];
+    }) ?? [];
+    const detail=ambiguous?clarifications.ambiguity:facts.length?(reply.length?reply:facts).map(f=>f.text).join('\n\n'):
       research.reason==='external_search_unavailable'?clarifications.searchUnavailable:
       research.reason==='scope_required'?clarifications.scope:
+      research.reason==='identity_hint_needed'?clarifications.identity:
       research.reason==='provider_unavailable'?clarifications.provider:clarifications.unknown;
     const title=ambiguous?(russian?'Уточни человека':'Choose a person'):research.title;
     await recordProgrammeEvidence(c,job,title,research.recommendations,evidence);
-    const answer:Answer={answer_id:id,outcome:ambiguous?'ambiguous':facts.length?'supported':'partial',
-      hud:(facts[0]?.text ?? detail).slice(0,100),detail,evidence,missing:ambiguous?['identity']:facts.length?[]:[research.reason],
-      ...((facts.length||ambiguous)?{as_of:observedAt}:{}),
+    const answer:Answer={answer_id:id,outcome:ambiguous?'ambiguous':supported?'supported':'partial',
+      hud:(reply[0]?.text ?? facts[0]?.text ?? detail).replace(/\s+/g,' ').slice(0,100),
+      detail,evidence,missing:ambiguous?['identity']:supported?[]:[research.reason],
+      reply:facts.length?reply:[{kind:'clarification',text:detail,evidence_ids:[]}],
+      followups:research.followups ?? [],covered:research.covered, intent:research.intent,
+      ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,
         recommendations:research.recommendations}:{}),
       ...(ambiguous?{candidates:research.candidates.map((match,index)=>({
@@ -263,8 +275,9 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     if(!job.input.topic_overview) {
       await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
         [randomUUID(),job.input.thread_id,id,message,job.input.channel]);
-      await c.query('UPDATE threads SET subject=$2,brief_id=$3 WHERE id=$1 AND owner=$4',
-        [job.input.thread_id,ambiguous?'':subject,id,job.owner]);
+      if(research.establishesSubject)
+        await c.query('UPDATE threads SET subject=COALESCE(NULLIF(subject,\'\'),$2),brief_id=$3 WHERE id=$1 AND owner=$4 AND brief_id IS NULL',
+          [job.input.thread_id,subject,id,job.owner]);
     }
     await complete(c,job,answer.outcome==='supported'?'done':'partial','Complete',{brief_id:id,thread_id:job.input.thread_id,
       runtime:research.runtime,requested_runtime:research.requestedRuntime,reason:research.reason,tools:research.tools,fallback:research.fallback});

@@ -1,4 +1,4 @@
-import { escapeHtml as e,safeHref } from './mini-ui';
+import { escapeHtml as e,safeHref } from './mini-ui.ts';
 import type { Brief,ChatTurn,ProgrammeItem,Source } from './beforehi-client';
 
 export function evidenceLink(source:Pick<Source,'url'|'label'>,kind='citation') {
@@ -7,21 +7,26 @@ export function evidenceLink(source:Pick<Source,'url'|'label'>,kind='citation') 
 }
 
 export function briefFacts(brief:Brief,collapseSources=false) {
-  const {facts,evidence}=brief.answer;
+  const {facts,evidence,reply}=brief.answer;
   const sources=new Map<string,number>();
   const list=collapseSources?evidence.flatMap(source=>{
     const href=safeHref(source.url);
     if(!href||sources.has(href))return [];
     sources.set(href,sources.size+1);
-    return ['<li>'+evidenceLink(source)+'</li>'];
+    const excerpt=reply?.length&&source.excerpt?'<blockquote>'+e(source.excerpt)+'</blockquote>':'';
+    return ['<li>'+evidenceLink(source)+excerpt+'</li>'];
   }):[];
-  const answer=facts?.length?facts.map(fact=>{
-    const origin=evidence.find(item=>item.id===fact.evidence_id);
-    const number=origin&&sources.get(safeHref(origin.url));
-    const reference=number&&list.length>1?'<sup class="claim-reference" aria-label="Source '+number+'">'+number+'</sup>':'';
-    return '<div class="claim"><p>'+e(fact.text)+reference+'</p>'+
-      (!collapseSources&&origin?evidenceLink(origin):'')+
-      (fact.date?'<time datetime="'+e(fact.date)+'">'+e(fact.date)+'</time>':'')+'</div>';
+  const blocks=reply?.length?reply.map(item=>({...item,date:undefined})):facts?.map(fact=>({
+    text:/^(?:i|we)\s|^(?:я|мы)\s/iu.test(fact.text)&&evidence.some(item=>item.id===fact.evidence_id)
+      ?'“'+fact.text+'”':fact.text,evidence_ids:[fact.evidence_id],kind:'fact' as const,date:fact.date,
+  }));
+  const answer=blocks?.length?blocks.map(block=>{
+    const origins=evidence.filter(item=>block.evidence_ids.includes(item.id));
+    const numbers=[...new Set(origins.map(origin=>sources.get(safeHref(origin.url))).filter(Boolean))];
+    const reference=list.length>1?numbers.map(number=>'<sup class="claim-reference" aria-label="Source '+number+'">'+number+'</sup>').join(''):'';
+    return '<div class="claim"><p>'+e(block.text)+reference+'</p>'+
+      (!collapseSources?origins.map(origin=>evidenceLink(origin)).join(' '):'')+
+      (block.date?'<time datetime="'+e(block.date)+'">'+e(block.date)+'</time>':'')+'</div>';
   }).join(''):'<p>'+e(brief.answer.detail)+'</p>';
   return answer+(list.length?'<details class="chat-sources"><summary>'+list.length+(list.length===1?' source':' sources')+'</summary><ol>'+list.join('')+'</ol></details>':'');
 }
@@ -54,12 +59,15 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
     '<p'+(pending?' aria-live="polite"':'')+'>'+e(turn.stage || (pending?'Preparing your answer…':'This turn could not be completed.'))+'</p>';
   const ask=brief?.answer.conversation?
     '<div class="talk"><strong>Conversation starter</strong><p>'+e(brief.answer.conversation)+'</p></div>':'';
+  const retry=turn.reason==='provider_unavailable'&&brief?.answer.outcome==='partial'?
+    '<button type="button" class="button quiet" data-action="retry-chat" data-id="'+e(turn.id)+'">'+
+    (/\p{Script=Cyrillic}/u.test(turn.question)?'Повторить':'Retry')+'</button>':'';
   return '<article class="chat-turn" data-turn="'+e(turn.id)+'" data-chat-state="'+e(turn.state)+'" data-chat-runtime="'+e(turn.runtime ?? '')+'">'+
     '<div class="bubble-user"><span class="sr-only">You: </span>'+e(turn.question)+'</div>'+
     '<section class="bubble-assistant'+(pending?' pending':'')+'" aria-label="BeforeHi">'+
       (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
-      (brief?options(brief,turn.id):'')+
+      (brief?options(brief,turn.id):'')+retry+
       (view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
         '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
 }

@@ -8,20 +8,28 @@ import type { ChatSource } from './chat-tools.ts';
 import { normalized,sameSubject,splitLookup } from './identity.ts';
 import { lumaUrl } from './luma.ts';
 import { briefView,grantActive } from './personal.ts';
-import type { Answer } from './personal.ts';
+import type { Answer,Evidence } from './personal.ts';
 import { codexTurn } from './runtime/codex-turn.ts';
 import { responsesTurn } from './runtime/chat-protocol.ts';
 import { structuredLog } from './logs.ts';
+import { followupIntent,followupIntents,selectFollowups } from './chat-followups.ts';
+import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
 
 type Kind='role'|'organization'|'attendance'|'update'|'other';
-type VerifiedFact={source:ChatSource;quote:string;kind:Kind};
+type VerifiedFact={source:ChatSource;quote:string;kind:Kind;evidence?:Evidence};
 type CandidateAnswer={name:string;organization:string;source:ChatSource};
+type ReplyDraft=Omit<ChatReply,'evidence_ids'> & {sources:string[]};
 export type ChatResearch={
   title:string;person:string;organization:string;facts:VerifiedFact[];candidates:CandidateAnswer[];
   conversation:string;clarification:string;reason:string;runtime:'codex'|'responses'|'local';
   tools:string[];requestedRuntime:'codex'|'responses';fallback?:string;
   contact?:Answer['contact'];
   recommendations?:Answer['recommendations'];
+  reply?:ReplyDraft[];
+  followups?:Followup[];
+  covered?:FollowupIntent[];
+  intent?:FollowupIntent;
+  establishesSubject?:boolean;
 };
 
 const clean=(value:unknown,max:number)=>typeof value==='string'?value.replace(/\s+/g,' ').trim().slice(0,max):'';
@@ -78,11 +86,16 @@ export function needsIdentityHint(message:string,anchor:{name:string;company:str
 function questionSubject(message:string) {
   const opening=message.split(/\s+[—–]\s+|[.!?](?=\s|$)/u,1)[0];
   const possessive=/^what (?:is|was) (.{3,90}?)[’']s (?:current |latest )?(?:work|role|position)(?: at (.{2,90}))?$/iu.exec(opening);
-  const first=possessive?[possessive[1],possessive[2]].filter(Boolean).join(' at '):
-    opening.replace(/^(?:who is|tell me about|look up|find|кто такой|кто такая|чем сейчас занимается|чем занимается|расскажи о)\s+/iu,'');
+  const advice=/^what (?:should|could|can) (?:i|we) ask (.{3,90}?)\?*$/iu.exec(opening);
+  const workplace=/^where (?:does|did) (.{3,90}?) work(?: now)?$/iu.exec(opening);
+  const withoutIntro=opening.replace(/^(?:who is|tell me about|look up|find|кто такой|кто такая|чем сейчас занимается|чем занимается|где сейчас работает|расскажи о)\s+/iu,'');
+  if(!advice&&!workplace&&!possessive&&opening===withoutIntro&&followupIntent(message))return {name:'',company:''};
+  const first=advice?.[1] ?? workplace?.[1] ?? (possessive?[possessive[1],possessive[2]].filter(Boolean).join(' at '):
+    withoutIntro);
   const parsed=splitLookup(first);
   const words=parsed.name.split(/\s+/).filter(Boolean);
-  if (words.length>=2&&words.length<=5&&!questionWord.test(parsed.name)&&/^[\p{L}\p{M}.'’ -]+$/u.test(parsed.name))
+  if (words.length>=2&&words.length<=5&&!questionWord.test(parsed.name)&&
+    !/^(?:the|my|their|this|that|our|его|её|их|этот|этого|эту)\s/iu.test(parsed.name)&&/^[\p{L}\p{M}.'’ -]+$/u.test(parsed.name))
     return parsed;
   return {name:'',company:''};
 }
@@ -92,6 +105,53 @@ function permittedText(message:string) {
   return publicIds.replace(/\b(?:sk-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9_-]{12,}|(?:token|secret|password|api[_ ]?key)\s*[:=]\s*\S+)/gi,'[removed]')
     .replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi,'[email]')
     .replace(/(?:\+\d[\d ().-]{8,}\d)/g,'[phone]').slice(0,800);
+}
+
+async function conversationContext(db:Pool,job:WorkItem) {
+  if(!job.input.thread_id||job.input.topic_overview)return {questions:[],covered:[],recent:[]};
+  const {rows}=await db.query<{question:string;id:string;covered:FollowupIntent[]|null;starter:boolean;outcome:string;private_source:boolean}>(`
+    SELECT t.question,b.id,b.answer->'covered' AS covered,(NULLIF(b.answer->>'conversation','') IS NOT NULL) AS starter,
+      b.answer->>'outcome' AS outcome,b.connection_id IS NOT NULL AS private_source FROM turns t JOIN threads h ON h.id=t.thread_id
+    JOIN briefs b ON b.id=t.brief_id AND b.owner=h.owner LEFT JOIN connections c ON c.id=b.connection_id
+    WHERE h.owner=$1 AND h.id=$2 AND (b.connection_id IS NULL OR (c.owner=h.owner AND ${grantActive}))
+    ORDER BY t.created_at DESC,t.id DESC`,[job.owner,job.input.thread_id]);
+  const covered=rows.flatMap(row=>row.outcome!=='supported'?[]:row.covered ?? [
+    ...(row.starter?['conversation' as const]:[]),followupIntent(row.question),
+  ].filter((item):item is FollowupIntent=>Boolean(item)));
+  const recent=(await Promise.all(rows.slice(0,6).reverse().map(async row=>({
+    question:row.question,privateSource:row.private_source,brief:await briefView(db,job.owner,row.id),
+  })))).filter(({brief})=>brief.answer.outcome!=='unavailable'&&!brief.answer.missing.includes('evidence'));
+  return {questions:rows.map(row=>row.question),covered:[...new Set(covered)],recent};
+}
+
+async function overviewContext(db:Pool,job:WorkItem) {
+  if(!job.input.thread_id||job.input.topic_overview)return;
+  const row=(await db.query<{id:string}>(`
+    SELECT j.result->>'brief_id' AS id FROM topic_threads x JOIN work_jobs j ON j.id=x.overview_job_id AND j.owner=x.owner
+    WHERE x.owner=$1 AND x.thread_id=$2 AND j.state IN ('done','partial') AND j.result ? 'brief_id'`,
+  [job.owner,job.input.thread_id])).rows[0];
+  return row?briefView(db,job.owner,row.id):undefined;
+}
+
+function replyDrafts(value:unknown,facts:VerifiedFact[]) {
+  if(!Array.isArray(value))return [];
+  return value.slice(0,3).flatMap((item):ReplyDraft[]=>{
+    const text=clean(item?.text,460);
+    if(!text||!['fact','advice'].includes(item?.kind)||/[<>]|https?:\/\//iu.test(text)||
+      /^(?:i|we) (?:am|are|build|work|lead|create)|^(?:я|мы) (?:работа|дела|созда)/iu.test(text))return [];
+    const references=Array.isArray(item.sources)?item.sources.slice(0,4):[];
+    const used=facts.filter(fact=>references.includes(fact.source.id));
+    if(!used.length||references.some((id:unknown)=>!used.some(fact=>fact.source.id===id)))return [];
+    const sourceText=used.map(fact=>fact.quote).join(' ');
+    if(item.kind==='fact'&&(text.match(/\b\d{2,}(?:[.,:]\d+)?\b/g)??[]).some(number=>!sourceText.includes(number)))return [];
+    return [{text,kind:item.kind,sources:[...new Set(used.map(fact=>fact.source.id))]}];
+  });
+}
+
+function draftFollowups(value:unknown) {
+  if(!Array.isArray(value))return [];
+  return value.slice(0,3).flatMap((item):Followup[]=>typeof item?.text==='string'&&followupIntents.includes(item.intent)
+    ?[{text:item.text,intent:item.intent}]:[]);
 }
 
 function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:string;company:string},
@@ -108,7 +168,7 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
   const evidence=Array.isArray(row.facts)?row.facts.slice(0,6):[];
   const facts:VerifiedFact[]=evidence.flatMap(x=>{
     const source=sources.get(clean(x?.source,8));
-    if(!source||source.lead||!source.text||source.channel==='profile')return [];
+    if(!source||source.lead||!source.text||source.channel==='profile'||scope.current&&source.channel==='local')return [];
     const quote=clean(x?.quote,390);
     const kind:Kind=source.channel==='x'&&scope.attendance?'attendance':kinds.includes(x?.kind)?x.kind:'other';
     if(!readableExcerpt(quote)||!exactQuote(source.text,quote))return [];
@@ -117,6 +177,7 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
     if(scope.attendance&&source.channel==='web'&&kind!=='attendance')return [];
     if(scope.current&&/\b(?:previously|formerly|was previously|from \d{4} to \d{4})\b|ранее|бывший/iu.test(quote))return [];
     if(scope.current&&kind==='role'&&!roleWords.test(quote))return [];
+    if(anchor.name&&!scope.hasEvent&&kind==='other'&&source.channel!=='x'&&!sourceMatchesName(source,anchor.name,anchor.name))return [];
     if (kind==='role' && (source.channel==='x'||person && !sourceMatchesName(source,person,anchor.name)))return [];
     if (kind==='role' && anchor.name && !ru(anchor.name) && person && !ru(person) &&
       normalized(anchor.name)!==normalized(person) && !hasName(source,anchor.name))return [];
@@ -127,7 +188,9 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
   const details=[...new Map(facts.map(f=>[normalized(f.quote),f])).values()].slice(0,4);
   const suggested=clean(row.conversation,225);
   return {person,organization,title:clean(row.title,130),facts:details,candidates:distinct,
-    conversation:suggested.endsWith('?')?suggested:'',clarification:clean(row.clarification,240)};
+    conversation:suggested.endsWith('?')?suggested:'',clarification:clean(row.clarification,240),
+    reply:replyDrafts(row.reply,details),followups:draftFollowups(row.followups),
+    covered:followupIntents.filter(intent=>Array.isArray(row.covered)&&row.covered.includes(intent))};
 }
 
 async function progress(db:Pool,job:WorkItem,stage:string) {
@@ -150,6 +213,59 @@ function defaultQuestion(goal:string,message:string,company:string) {
       'Is there a project where it would be useful to discuss “'+goal+'”?');
 }
 
+function reportedFact(fact:VerifiedFact,person:string,russian:boolean) {
+  if(!/^(?:(?:alongside that|also),?\s+)?(?:i|we)\b|^(?:я|мы)\s/iu.test(fact.quote))return fact.quote;
+  const verbs:Record<string,string>={build:'builds',create:'creates',design:'designs',develop:'develops',work:'works',
+    lead:'leads',focus:'focuses',research:'researches',invest:'invests',am:'is',help:'helps'};
+  const voice=/^(?:(?:alongside that|also),?\s+)?I (\w+)(.*)$/iu.exec(fact.quote);
+  const thirdPerson=voice&&verbs[voice[1].toLowerCase()];
+  if(person&&thirdPerson&&!russian)return person+' '+thirdPerson+voice[2].replace(/\bmy\b/gi,'their');
+  return (russian?(person?person+' описывает свою работу так: ':'Источник сообщает: '):
+    (person?person+' describes their work this way: ':'The source says: '))+'“'+fact.quote+'”';
+}
+
+function localAdvice(intent:FollowupIntent,message:string,evidence:VerifiedFact[],person:string,goal:string,talk?:string):ReplyDraft[] {
+  const russian=ru(message);
+  const context=evidence.map(fact=>fact.quote).join(' ');
+  const interfaceWork=/front.?end|interaction|usability|interface|ux\b|фронтенд|интерфейс|удобств/iu.test(context);
+  const motion=/motion graphics|animation|анимаци|моушн/iu.test(context);
+  if(intent==='intro')return [{kind:'advice',sources:[evidence[0].source.id],text:russian?
+    'Начни с короткого представления: «Привет! '+(goal?'Я сейчас занимаюсь этим: '+goal+'. ':'')+'Мне интересно узнать больше о вашей работе. Можно задать пару вопросов?»':
+    'Try a short introduction: “Hi! '+(goal?'I’m currently focused on '+goal+'. ':'')+'I’d love to hear more about your work. Could I ask you a couple of questions?”'}];
+  if(intent==='fit')return [{kind:'advice',sources:[evidence[0].source.id],text:russian?
+    'Сначала спроси, какая задача сейчас занимает больше всего времени. Если она пересекается с твоим опытом, предложи один конкретный пример того, чем можешь помочь.':
+    'Ask what’s taking up most of their time right now. If it overlaps with your experience, offer one concrete example of how you could help.'}];
+  if(talk)return [{kind:'advice',sources:[evidence[0].source.id],text:russian?
+    'После «'+talk+'» спроси, какой пример лучше всего показывает идею доклада и с чего начать, чтобы проверить её на практике.':
+    'After “'+talk+'”, ask which example best illustrates the idea and what they would try first to test it in practice.'}];
+  const starters=interfaceWork?(russian?[
+    'Что в интерфейсе вы меняли после того, как увидели, как им пользуются?',
+    motion?'Когда анимация помогает объяснить функцию продукта?':'Как вы решаете, какие детали интерфейса стоит дорабатывать в первую очередь?',
+  ]:[
+    'What’s one interaction you refined after watching someone use it?',
+    motion?'When does animation help explain a product feature?':'How do you decide which interface details to improve first?',
+  ]):(russian?['Какую задачу в вашей работе сейчас интереснее всего решать?',
+    'Что вы бы сделали по-другому, если бы начинали этот проект заново?']:
+    ['What’s the most interesting problem you’re working on right now?','What would you do differently if you started this work again?']);
+  return [{kind:'advice',sources:evidence.map(fact=>fact.source.id).slice(0,4),text:
+    (russian?(person?'Спроси о работе этого человека:':'Можно начать с двух вопросов:'):
+      (person?'Try asking '+person+':':'Try these two questions:'))+'\n\n'+starters.map(question=>'“'+question+'”').join('\n')}];
+}
+
+function localFollowups(person:string,programme:Answer['recommendations'],message:string,aboutTalk:boolean):Followup[] {
+  const russian=ru(message);
+  const lead=programme?.meetings[0]?.title;
+  if(programme&&(lead||programme.talks.length))return [
+    ...(lead?[{intent:'logistics' as const,text:russian?'Где на мероприятии можно встретить '+lead+'?':'Where could I meet '+lead+' at the event?'}]:[]),
+    ...(programme.talks.length?[{intent:'talks' as const,text:russian?'Какие выступления стоит посетить?':'Which talks should I prioritize?'}]:[]),
+    ...(lead?[{intent:'conversation' as const,text:russian?'О чём поговорить с '+lead+'?':'What should I ask '+lead+'?'}]:[]),
+  ];
+  if(aboutTalk)return [{intent:'conversation',text:russian?'Что спросить у спикера после выступления?':'What could I ask the speaker after the talk?'}];
+  return person?[{intent:'projects',text:russian?'Какие работы этого человека можно посмотреть?':'Which of '+person+'’s projects can I look at?'},
+    {intent:'intro',text:russian?'Как коротко представиться при встрече?':'How should I introduce myself?'},
+    {intent:'conversation',text:russian?'О чём его спросить?':'What should I ask '+person+'?'}]:[];
+}
+
 export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<ChatResearch> {
   const {message,context,runtime}=job.input.chat!;
   const preference=await readPreferences(db,job.owner);
@@ -160,19 +276,44 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const key=ownerAllowed?process.env.OPENAI_API_KEY:undefined;
   const priced=process.env.BEFOREHI_PDL_MICRO_USD;
   const pdlMicroUsd=priced!==undefined && /^\d{1,6}$/.test(priced) && Number(priced)<=100_000 ? Number(priced):undefined;
-  const goal=explicitGoal.test(message)?'':clean(preference.goal||preference.about,120);
+  const goal=explicitGoal.test(message)?'':clean(permittedText(preference.goal||preference.about),120);
+  const intent=followupIntent(message);
+  const advice=intent==='conversation'||intent==='intro'||intent==='fit';
+  const contextHistory=await conversationContext(db,job);
   const budget=new ResearchBudget(db,job.id+'-chat-'+job.attempts,Date.now()+34_000,'development',11);
   const tools=new ChatTools(budget,{openai:key,exa:ownerAllowed?process.env.EXA_API_KEY:undefined,
     getx:ownerAllowed?process.env.GETXAPI_API_KEY:undefined,pdl:ownerAllowed?process.env.PDL_API_KEY:undefined,pdlMicroUsd},fetcher,
     [message,goal].filter(Boolean).join(' '));
   const messageAnchor=questionSubject(message);
-  const anchor={name:messageAnchor.name||job.input.name,company:messageAnchor.company||job.input.organization};
+  const local=context.brief_id?await briefView(db,job.owner,context.brief_id):await overviewContext(db,job);
+  const latest=contextHistory.recent.at(-1);
+  const usesPronoun=/\b(?:they|them|their|he|him|his|she|her)\b|(?:^|\s)(?:он|она|они|его|её|их|него|ней|нему|ними)(?=[\s,.!?]|$)/iu.test(message);
+  const priorPerson=!messageAnchor.name&&usesPronoun&&(advice||intent==='projects'||intent==='current_work')&&
+    latest&&!latest.privateSource&&latest.brief.subject&&latest.brief.answer.outcome==='supported'?latest.brief:undefined;
+  const reference=priorPerson ?? local;
+  const scopedPerson=splitLookup(reference?.subject ?? '');
+  const subjectChanged=Boolean(messageAnchor.name&&reference&&
+    !sameSubject(scopedPerson.name,scopedPerson.company,messageAnchor.name,messageAnchor.company));
+  const anchor={name:messageAnchor.name||scopedPerson.name||job.input.name,
+    company:messageAnchor.company||(subjectChanged?'':scopedPerson.company||job.input.organization)};
   const seed=tools.seed(message);
-  const local=(context.brief_id?await briefView(db,job.owner,context.brief_id):null);
-  const talk=local?.answer.topic_context?.kind==='talk'?local:undefined;
-  if (local?.answer.outcome==='supported') {
-    for(const source of local.answer.evidence) if(source.excerpt)
-      tools.mark({url:source.url,title:local.subject||local.title,text:source.excerpt,channel:'local',date:source.observed_at},true);
+  const reused:VerifiedFact[]=[];
+  const topicBrief=subjectChanged?undefined:reference;
+  const talk=topicBrief?.answer.topic_context?.kind==='talk'?topicBrief:undefined;
+  const verifiedBriefs=topicBrief?[topicBrief]:[];
+  for(const {brief,privateSource} of contextHistory.recent) {
+    const previous=splitLookup(brief.subject);
+    if(brief.id!==topicBrief?.id&&!privateSource&&
+      anchor.name&&sameSubject(previous.name,previous.company,anchor.name,anchor.company))verifiedBriefs.push(brief);
+  }
+  for(const brief of verifiedBriefs.filter(item=>item.answer.outcome==='supported')) {
+    for(const evidence of brief.answer.evidence.slice(0,6)) {
+      if(!evidence.excerpt||!readableExcerpt(evidence.excerpt))continue;
+      const source=tools.mark({url:evidence.url,title:brief.subject||brief.title,text:evidence.excerpt,channel:'local'},true);
+      const kind=brief.answer.facts?.find(fact=>fact.evidence_id===evidence.id)?.kind;
+      if(source&&!reused.some(fact=>fact.source.id===source.id))
+        reused.push({source,quote:evidence.excerpt,kind:kinds.find(item=>item===kind) ?? 'other',evidence});
+    }
   }
   const known=anchor.name?(await candidatesFor(db,job.owner,anchor.name,'person')).filter(item=>
     item.entry&&sameSubject(item.label,item.qualifier,anchor.name,anchor.company)).slice(0,3):[];
@@ -201,7 +342,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const wantsX=Boolean(handle||explicitX.test(message));
   const attendance=attendanceIntent.test(message);
   const factsScope={hasEvent:!!programme||eventIntent.test(message),attendance,topic:attendance?quotedTopic(message):'',
-    current:/\b(?:current|currently|latest)\b|сейчас|текущ/iu.test(message)};
+    current:!advice&&(intent==='current_work'||/\b(?:current|currently|latest)\b|сейчас|текущ/iu.test(message))};
   const protectedLocal=new Set([...tools.sources.values()].filter(s=>job.connection_id&&s.channel==='local').map(s=>s.id));
   let stageCount=0;
   const invoke=async (name:string,args:unknown)=>{
@@ -211,7 +352,8 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
       name.startsWith('read_')?'Checking sources':'Searching public sources');
     return tools.invoke(name,args);
   };
-  if(programme) await invoke('read_programme',{source:programme.id});
+  const reuseForAdvice=Boolean(advice&&reused.length&&!subjectChanged&&!wantsX&&!seed.some(source=>source.lead&&source!==programme));
+  if(programme&&!reuseForAdvice) await invoke('read_programme',{source:programme.id});
   if(wantsX&&tools.catalog().some(item=>item.name==='search_x')) {
     const post=seed.find(source=>/^https:\/\/(?:www\.)?(?:x|twitter)\.com\/[^/]+\/status\//i.test(source.url));
     const handleTopic=quotedTopic(message);
@@ -223,21 +365,30 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     .filter(s=>!protectedLocal.has(s.id)).slice(0,16);
   const prompt=(preferred:ChatSource[]=[])=>JSON.stringify({question:permittedText(message),
     publicAnchor:job.connection_id?undefined:anchor.name||undefined,
+    intent,goal:goal||undefined,
+    topic:topicBrief&&!job.connection_id?{title:topicBrief.title,subject:topicBrief.subject,kind:topicBrief.answer.topic_context?.kind}:undefined,
+    recent:job.connection_id?[]:contextHistory.recent.filter(turn=>!turn.privateSource).map(({question,brief})=>({
+      question:permittedText(question).slice(0,260),answer:permittedText(brief.answer.detail).slice(0,420),
+    })),
+    covered:contextHistory.covered,
+    askedIntents:[...new Set(contextHistory.questions.map(followupIntent).filter(Boolean))],
     talk:talk&&!job.connection_id?{title:talk.title,programme:talk.answer.topic_context?.source}:undefined,
     availableSources:seen(preferred),userAskedForX:wantsX,programmeHint:!!programme,
     note:'Source IDs are stable for this turn. Return facts using these IDs or IDs from tools.'});
-  const openModel=canUsePublic && (!job.connection_id || messageAnchor.name || seed.length || !/^prepare (?:me )?for (?:this|my) meeting$/i.test(message.trim()));
+  const openModel=canUsePublic && !(job.connection_id&&reuseForAdvice) &&
+    (!job.connection_id || messageAnchor.name || seed.length || !/^prepare (?:me )?for (?:this|my) meeting$/i.test(message.trim()));
   let reply:unknown;
   let mode:ChatResearch['runtime']='local';
   let fallback:string|undefined;
   if(openModel && key) {
     await progress(db,job,'Researching your question');
     if(!programme&&!wantsX&&/\bopenai web search\b/i.test(message)) await invoke('search_web',{query:publicQuery(message.replace(/\b(?:use|with|via)?\s*openai web search\b/gi,' '))});
-    if(!programme&&!wantsX&&messageAnchor.name&&noEvidence()) await invoke('search_exa',{
-      query:[factsScope.current?publicNameQuery(messageAnchor.name):messageAnchor.name,messageAnchor.company].filter(Boolean).join(' '),
+    if(!programme&&!wantsX&&!job.connection_id&&anchor.name&&(factsScope.current||messageAnchor.name&&noEvidence())) await invoke('search_exa',{
+      query:[factsScope.current?publicNameQuery(anchor.name):anchor.name,anchor.company,factsScope.current?'current role recent work':undefined].filter(Boolean).join(' '),
     });
+    const toolCatalog=reuseForAdvice?[]:tools.catalog();
     if(requested==='codex'&&runtimeStatus().codex&&process.env.BEFOREHI_CODEX_SOCKET) {
-      const outcome=await codexTurn(process.env.BEFOREHI_CODEX_SOCKET,budget,key,prompt(),tools.catalog(),invoke,fetcher);
+      const outcome=await codexTurn(process.env.BEFOREHI_CODEX_SOCKET,budget,key,prompt(),toolCatalog,invoke,fetcher);
       if(process.env.BEFOREHI_LOG==='structured')
         structuredLog(outcome.answer?'info':'warn','agent.codex',{outcome:outcome.diagnostic ?? 'runner_unavailable',count:outcome.modelCalls});
       mode=outcome.started||outcome.answer?'codex':'local';
@@ -246,14 +397,14 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
       if(!reply&&Date.now()+6000<budget.deadline) {
         // Reuse all gathered sources. A started CLI run gets a synthesis opportunity without more paid search calls.
         mode='responses';
-        reply=await responsesTurn(budget,key,prompt(),outcome.started?[]:tools.catalog(),invoke,fetcher);
+        reply=await responsesTurn(budget,key,prompt(),outcome.started?[]:toolCatalog,invoke,fetcher);
       }
     } else {
       if(requested==='codex')fallback='codex_unavailable';
       mode='responses';
-      reply=await responsesTurn(budget,key,prompt(),tools.catalog(),invoke,fetcher);
+      reply=await responsesTurn(budget,key,prompt(),toolCatalog,invoke,fetcher);
     }
-    if(noEvidence()&&Date.now()+1800<budget.deadline) {
+    if(!reuseForAdvice&&noEvidence()&&Date.now()+1800<budget.deadline) {
       const q=anchor.name&&!job.connection_id?[anchor.name,anchor.company].filter(Boolean).join(' '):publicQuery(message);
       if(q&&!tools.used.has('search_exa')) await invoke('search_exa',{query:q});
     }
@@ -274,12 +425,16 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   }
   const localFacts=[...tools.sources.values()].filter(s=>!s.lead&&s.text&&s.channel!=='profile') as ChatSource[];
   const programmeList=Boolean(programme&&!anchor.name);
-  const candidates=found.candidates.length>1?found.candidates:knownChoices;
+  const candidates=reuseForAdvice?[]:found.candidates.length>1?found.candidates:knownChoices;
   const choices=!programmeList&&candidates.length>1?candidates:[];
   const needsHint=needsIdentityHint(message,anchor);
   if (!found.facts.length&&!choices.length&&!needsHint) {
+    if(reuseForAdvice||intent==='overview'&&!factsScope.current&&!wantsX)found.facts.push(...reused.slice(0,4));
     const genericEvent=!talk&&(!!programme||eventIntent.test(message))&&!anchor.name;
     for(const source of localFacts) {
+      if(found.facts.length>=4)break;
+      if(found.facts.some(fact=>fact.source.id===source.id))continue;
+      if(factsScope.current&&source.channel==='local')continue;
       if(source.channel==='x'&&(source.postKind!=='original'||(!wantsX&&!genericEvent)))continue;
       if((genericEvent||attendance)&&source.channel==='x'&&!publicAttendance(source,source.text,factsScope.topic))continue;
       if(genericEvent&&source.channel!=='x'&&source.channel!=='luma')continue;
@@ -289,6 +444,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
       const quoteName=hasName(source,anchor.name)?anchor.name:publicNameQuery(anchor.name);
       const quote=publicSentences(source,source.channel==='x'||genericEvent?'':quoteName,factsScope.current&&Boolean(anchor.name));
       if(!quote)continue;
+      if(intent==='projects'&&!/\b(?:project|portfolio|case study|launched|released|built)\b|проект|портфолио|выпустил/iu.test(quote))continue;
       if(source.channel==='x'&&(genericEvent||attendance)&&!publicAttendance(source,quote,factsScope.topic))continue;
       found.facts.push({source,quote,kind:genericEvent||attendance?'attendance':source.channel==='x'?'update':'other'});
       if(found.facts.length===3)break;
@@ -307,9 +463,37 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     (supportedHandle?{label:'Open X profile',url:'https://x.com/'+handle}:undefined):undefined;
   const programmeStarter=programmeList&&explicitGoal.test(message)&&partnership.test(message)?
     (ru(message)?'Какое сотрудничество с нашей командой вам было бы интересно?':'What kind of collaboration with our team would interest you?'):'';
-  return {title:choices.length||needsHint?'Choose a person':(talk?.title||found.title||anchor.name||programme?.title||'Research brief'),
-    person:needsHint?'':found.person,organization:needsHint?'':found.organization,facts:usable?found.facts:[],candidates:choices,contact,
-    conversation:usable?(defaultQuestion(goal,message,found.organization)||found.conversation||programmeStarter):'',clarification:found.clarification,reason,runtime:mode,
-    recommendations:usable&&programmeList&&programme?tools.recommendations.get(programme.url):undefined,
+  const recommendations=usable&&programmeList&&programme?tools.recommendations.get(programme.url) ?? topicBrief?.answer.recommendations:undefined;
+  const conversation=usable&&!advice?(found.conversation||defaultQuestion(goal,message,found.organization)||programmeStarter):'';
+  const answered=usable?[
+    ...(intent?[intent]:[]),...(conversation?['conversation' as const]:[]),
+    ...(found.reply.length?found.covered:[]),
+    ...(recommendations?.meetings.length?['people' as const]:[]),...(recommendations?.talks.length?['talks' as const]:[]),
+  ]:[];
+  const covered=[...new Set([...contextHistory.covered,...answered])];
+  for(const fact of found.facts) {
+    const existing=reused.find(item=>item.source.id===fact.source.id&&exactQuote(item.quote,fact.quote));
+    if(existing)fact.evidence=existing.evidence;
+  }
+  const response=usable?(advice
+    ? found.reply.filter(item=>item.kind==='advice')
+    : found.reply.filter(item=>item.kind==='fact')):[];
+  if(usable&&!response.length)response.push(...(advice&&intent
+    ?localAdvice(intent,message,found.facts,found.person,goal,talk?.title)
+    :found.facts.map(fact=>({kind:'fact' as const,text:reportedFact(fact,found.person,ru(message)),sources:[fact.source.id]}))));
+  const earlier=!usable&&!choices.length&&!needsHint&&factsScope.current?reused[0]:undefined;
+  if(earlier)response.push(
+    {kind:'clarification',text:ru(message)?'Актуальную информацию подтвердить не удалось.':'I couldn’t confirm the current information.',sources:[]},
+    {kind:'fact',text:(ru(message)?'Из ранее найденного источника: ':'From the previously verified source: ')+
+      reportedFact(earlier,anchor.name,ru(message)),sources:[earlier.source.id]},
+  );
+  const sameLanguage=found.followups.filter(item=>ru(item.text)===ru(message));
+  const followups=usable?selectFollowups(sameLanguage.length?sameLanguage:localFollowups(found.person,recommendations,message,!!talk),
+    [...contextHistory.questions,message],covered):[];
+  return {title:choices.length||needsHint?'Choose a person':(talk?.title||found.person||found.title||anchor.name||programme?.title||'Research brief'),
+    person:needsHint?'':found.person,organization:needsHint?'':found.organization,
+    facts:usable?found.facts:earlier?[earlier]:[],candidates:choices,contact,
+    conversation,clarification:found.clarification,reason,runtime:mode,recommendations,reply:response,followups,covered,intent,
+    establishesSubject:usable&&!advice&&!subjectChanged&&!priorPerson&&(!programme||programmeList),
     requestedRuntime:requested,tools:[...tools.used],fallback};
 }

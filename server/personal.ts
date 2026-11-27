@@ -4,6 +4,7 @@ import { lockPrincipal, receipt } from './accounts.ts';
 import type { Principal } from './accounts.ts';
 import { transaction } from './db.ts';
 import { idField, problem } from './input.ts';
+import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
 
 type Queryable = Pool | PoolClient;
 export type Evidence = { id: string; claim_id: string; url: string; label: string; observed_at: string; excerpt?: string };
@@ -14,6 +15,10 @@ export type Answer = {
   candidates?: { id: string; name: string; role: string; organization: string; attendance?: string; url?:string }[];
   facts?: {text:string;evidence_id:string;kind:string;date?:string}[];
   conversation?:string;
+  reply?:ChatReply[];
+  followups?:Followup[];
+  covered?:FollowupIntent[];
+  intent?:FollowupIntent;
   contact?: { url: string; label: string };
   recommendations?: { meetings:ProgrammeItem[]; talks:ProgrammeItem[] };
   topic_context?: {kind:'person'|'talk'; source?:string};
@@ -48,6 +53,25 @@ export async function briefView(db: Queryable, owner: string, id: string): Promi
     ...redactedAnswer(id), outcome: 'partial', hud: 'Evidence changed',
     detail: 'Some evidence can no longer be verified. Ask again to refresh this brief.', missing: ['evidence'],
   } };
+}
+
+export async function threadBrief(db:Queryable,owner:string,thread:string,preferred?:string) {
+  const bound=preferred?await briefView(db,owner,preferred):undefined;
+  if(bound&&(bound.answer.outcome!=='partial'||bound.answer.topic_context?.kind==='talk'))return bound;
+  const {rows:[{id}={}]}=await db.query<{id:string}>(`
+    SELECT candidate.id FROM (
+      SELECT b.id,0 AS priority,b.created_at FROM threads h JOIN briefs b ON b.id=h.brief_id AND b.owner=h.owner
+        WHERE h.id=$2 AND h.owner=$1 AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.thread_id=h.id AND t.brief_id=b.id)
+      UNION ALL
+      SELECT b.id,1,t.created_at FROM threads h JOIN turns t ON t.thread_id=h.id JOIN briefs b ON b.id=t.brief_id AND b.owner=h.owner
+        WHERE h.id=$2 AND h.owner=$1 AND b.answer->>'outcome'='supported'
+          AND COALESCE(b.answer->>'intent','') NOT IN ('conversation','intro','fit')
+          AND ($3='' OR lower(b.subject)=$3 OR lower(split_part(b.subject,' | ',1))=$3)
+      UNION ALL
+      SELECT b.id,2,b.created_at FROM threads h JOIN briefs b ON b.id=h.brief_id AND b.owner=h.owner WHERE h.id=$2 AND h.owner=$1
+    ) candidate ORDER BY candidate.priority,candidate.created_at,candidate.id LIMIT 1`,[owner,thread,bound?.subject.toLowerCase() ?? '']);
+  const selected=id?await briefView(db,owner,id):undefined;
+  return selected?.answer.outcome==='supported'?selected:bound ?? selected;
 }
 
 type Cursor = { at: string; id: string; pinned?: boolean; revision?: string };

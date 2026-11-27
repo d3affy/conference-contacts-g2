@@ -438,6 +438,14 @@ test('event and linked meeting open one topic with one background brief across c
   const fromBrief=await open(glasses,{kind:'brief',brief_id:talk.json().brief.id,thread_id:talk.json().thread_id});
   assert.equal(fromBrief.statusCode,200,fromBrief.body);
   assert.equal(fromBrief.json().thread_id,talk.json().thread_id);
+  const speakerQuestion=await request('POST','/chat/turns',glasses,{thread_id:talk.json().thread_id,
+    message:'Что спросить у спикера после выступления?',client_request_id:'topic-ru-speaker-advice'});
+  assert.equal(speakerQuestion.statusCode,202,speakerQuestion.body);
+  await runBeforehiOne(db,{...config,fetcher:async()=>{throw Error('A published talk already has context');}});
+  const speakerAnswer=(await request('GET','/jobs/'+speakerQuestion.json().job_id,telegramToken)).json().result.brief;
+  assert.equal(speakerAnswer.answer.reply[0].kind,'advice');
+  assert.match(speakerAnswer.answer.detail,/После «Incident response panel» спроси/u);
+  assert.deepEqual(speakerAnswer.answer.followups,[]);
 });
 
 test('new evidence stays visible through the UTC date boundary',enabled,async()=>{
@@ -452,6 +460,111 @@ test('new evidence stays visible through the UTC date boundary',enabled,async()=
     const result=await getFacts(client,randomUUID(),subject,['organization_description'],'2026-11-26');
     assert.equal(result.current[0]?.value,'Builds inspection robots');
   });
+});
+
+test('a portfolio follow-up reuses first-person evidence and History keeps the person brief',enabled,async()=>{
+  const {transaction}=await import('../server/db.ts');
+  const {ingestObservation}=await import('../server/evidence.ts');
+  const {putBrief}=await import('../server/briefs.ts');
+  const user=7995780;
+  const token=await telegram(user);
+  const owner=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[user])).rows[0].id;
+  const thread=randomUUID(), profile=randomUUID(), failed=randomUUID();
+  const quote='I build frontend products with a focus on interaction and usability.';
+  await transaction(db,async client=>{
+    const observation=await ingestObservation({owner},{
+      url:'https://portfolio.example.com/alex',issuer:'Portfolio',excerpt:quote,observedAt:new Date().toISOString(),
+    },[{subject:'Alex Example',predicate:'public_statement',value:quote}],client);
+    await putBrief(client,owner,null,'Alex Example','Alex Example',{
+      answer_id:profile,outcome:'supported',hud:quote,detail:quote,missing:[],evidence:observation.evidence,
+      conversation:'What got you interested in frontend work?',
+    });
+    await putBrief(client,owner,null,'','Research brief',{
+      answer_id:failed,outcome:'partial',hud:'Unverified',detail:'Unverified',missing:['no_verified_public_source'],evidence:[],
+    });
+    await client.query('INSERT INTO threads(id,owner,subject,brief_id) VALUES($1,$2,$3,$4)',[thread,owner,'',failed]);
+    await client.query(`INSERT INTO turns(id,thread_id,brief_id,question,channel,created_at)
+      VALUES($1,$2,$3,'Who is Alex Example?','telegram',now()-interval '1 minute'),
+      ($4,$2,$5,'What should I ask them?','telegram',now())`,[randomUUID(),thread,profile,randomUUID(),failed]);
+  });
+  const reopen=await request('POST','/chat/topics/open',token,{
+    ref:{kind:'brief',thread_id:thread,brief_id:failed},prepare:false,
+  });
+  assert.equal(reopen.statusCode,200,reopen.body);
+  assert.equal(reopen.json().topic.title,'Alex Example');
+  assert.equal(reopen.json().brief.id,profile);
+  const follow=await request('POST','/chat/turns',token,{
+    thread_id:thread,message:'О чём его спросить?',client_request_id:'portfolio-followup',
+  });
+  assert.equal(follow.statusCode,202,follow.body);
+  await runBeforehiOne(db,{...config,fetcher:async()=>{throw Error('Advice should reuse the portfolio');}});
+  const result=(await request('GET','/jobs/'+follow.json().job_id,token)).json().result.brief;
+  assert.equal(result.answer.outcome,'supported');
+  assert.match(result.answer.detail,/спроси|фронтенд|интерфейс/iu);
+  assert.ok(result.answer.reply.some(item=>item.kind==='advice'));
+  assert.ok(result.answer.evidence.some(item=>item.excerpt===quote));
+  assert.ok(result.answer.followups.length>0);
+  assert.ok((result.answer.followups ?? []).every(item=>item.intent!=='conversation'));
+  const reopened=(await request('POST','/chat/topics/open',token,{
+    ref:{kind:'brief',thread_id:thread,brief_id:result.id},prepare:false,
+  })).json();
+  assert.equal(reopened.brief.id,profile);
+
+  const ask=async (message,key,fetcher)=>{
+    const started=await request('POST','/chat/turns',token,{thread_id:thread,message,client_request_id:key});
+    assert.equal(started.statusCode,202,started.body);
+    await runBeforehiOne(db,{...config,fetcher});
+    return (await request('GET','/jobs/'+started.json().job_id,token)).json().result.brief;
+  };
+  const original=await ask('Who is Alex Example?','portfolio-overview',async()=>{throw Error('Use the known profile');});
+  assert.match(original.answer.detail,/^Alex Example builds frontend/);
+  assert.deepEqual(original.answer.evidence.map(item=>item.id),result.answer.evidence.map(item=>item.id));
+  for(const [message,key] of [['Where does Alex Example work now?','portfolio-current'],['Who is Teo Other?','portfolio-other']]) {
+    const unknown=await ask(message,key,async()=>{throw Error('Source is offline');});
+    assert.equal(unknown.answer.outcome,'partial');
+    assert.deepEqual(unknown.answer.followups,[]);
+    if(key==='portfolio-current') {
+      assert.match(unknown.answer.detail,/couldn’t confirm the current information/);
+      assert.deepEqual(unknown.answer.evidence.map(item=>item.id),result.answer.evidence.map(item=>item.id));
+    } else assert.deepEqual(unknown.answer.evidence,[]);
+    const sameTopic=await request('POST','/chat/topics/open',token,{ref:{kind:'brief',thread_id:thread,brief_id:unknown.id},prepare:false});
+    assert.equal(sameTopic.json().brief.id,profile);
+  }
+
+  const oldPaid=process.env.BEFOREHI_PAID, oldKey=process.env.OPENAI_API_KEY;
+  process.env.BEFOREHI_PAID='1';
+  process.env.OPENAI_API_KEY='synthetic';
+  try {
+    await db.query("INSERT INTO chat_preferences(owner,runtime) VALUES($1,'responses')",[owner]);
+    let calls=0;
+    const contextual=await ask('What could I ask Alex Example?','portfolio-model-followup',async (url,options)=>{
+      calls++;
+      assert.equal(url,'https://api.openai.com/v1/responses');
+      const request=JSON.parse(options.body);
+      const input=JSON.parse(request.input[0].content);
+      assert.equal(input.topic.title,'Alex Example');
+      assert.ok(input.recent.some(turn=>turn.question==='Who is Alex Example?'));
+      assert.ok(input.covered.includes('conversation'));
+      assert.equal(request.tools,undefined);
+      const source=input.availableSources.find(item=>item.text===quote).id;
+      const draft={
+        title:'Alex Example',person:'Alex Example',organization:'',conversation:'',clarification:'',candidates:[],
+        facts:[{kind:'other',source,quote}],
+        reply:[{kind:'advice',text:'Ask which interaction took the most usability testing to get right.',sources:[source]},
+          {kind:'advice',text:'This surprise answer has an unknown source.',sources:['S99']}],
+        followups:[{intent:'conversation',text:'How could I break the ice with Alex?'},{intent:'projects',text:'Can I see an example from Alex’s portfolio?'}],
+      };
+      return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},
+        output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(draft)}]}]});
+    });
+    assert.equal(calls,1);
+    assert.equal(contextual.answer.detail,'Ask which interaction took the most usability testing to get right.');
+    assert.deepEqual(contextual.answer.followups,[{intent:'projects',text:'Can I see an example from Alex’s portfolio?'}]);
+    assert.deepEqual(contextual.answer.reply[0].evidence_ids,[result.answer.evidence[0].id]);
+  } finally {
+    if(oldPaid===undefined)delete process.env.BEFOREHI_PAID;else process.env.BEFOREHI_PAID=oldPaid;
+    if(oldKey===undefined)delete process.env.OPENAI_API_KEY;else process.env.OPENAI_API_KEY=oldKey;
+  }
 });
 
 test('topic identity reuses an exact directory match and keeps unconfirmed homonyms separate',enabled,async()=>{

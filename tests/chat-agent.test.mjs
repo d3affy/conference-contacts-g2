@@ -4,8 +4,34 @@ import { ChatTools,publicQuery } from '../server/chat-tools.ts';
 import { responsesTurn,hostedWeb } from '../server/runtime/chat-protocol.ts';
 import { scopedCodexTools } from '../server/runtime/codex-turn.ts';
 import { needsIdentityHint,publicAttendance,publicNameQuery,readableExcerpt,sourceMatchesName } from '../server/chat-research.ts';
+import { briefFacts } from '../src/chat-ui.ts';
+import { selectFollowups } from '../server/chat-followups.ts';
 
 const uncappedFixture={call:async (_service,_price,_tariff,invoke)=>invoke(AbortSignal.timeout(2000))};
+
+test('chat shows a direct answer while retaining the first-person source in its citation',()=>{
+  const quote='I build frontend products with a focus on interaction and usability.';
+  const html=briefFacts({title:'Alex Example',answer:{
+    detail:quote,evidence:[{id:'source',label:'Portfolio',url:'https://example.com/portfolio',excerpt:quote}],
+    facts:[{text:quote,evidence_id:'source'}],
+    reply:[{kind:'fact',text:'Alex Example builds frontend products with a focus on interaction and usability.',evidence_ids:['source']}],
+  }},true);
+  assert.match(html,/<p>Alex Example builds frontend products/);
+  assert.doesNotMatch(html,/<p>I build/);
+  assert.match(html,/https:\/\/example\.com\/portfolio/);
+});
+
+test('suggestions exclude bilingual paraphrases, already asked intents and duplicate proposals',()=>{
+  const suggestions=selectFollowups([
+    {text:'How could I break the ice with them?',intent:'details'},
+    {text:'Как коротко представиться при встрече?',intent:'intro'},
+    {text:'Which of Alex’s projects can I look at?',intent:'projects'},
+    {text:'Can I see their portfolio?',intent:'details'},
+    {text:'Where could I meet Alex at the event?',intent:'logistics'},
+    {text:'Read <a>this question</a>?',intent:'details'},
+  ],['How should I introduce myself?'],['conversation']);
+  assert.deepEqual(suggestions.map(item=>item.intent),['projects','logistics']);
+});
 
 test('an original public event announcement must match the event and speak for its author',()=>{
   const confirmed={channel:'x',postKind:'original',text:"I'll be speaking at #ExampleConf2027 this summer."};

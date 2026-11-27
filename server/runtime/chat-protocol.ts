@@ -1,4 +1,5 @@
 import type { ResearchBudget } from '../budget.ts';
+import { followupIntents } from '../chat-followups.ts';
 
 export const terra='gpt-6.1-terra';
 const outputLimit=800;
@@ -28,6 +29,10 @@ export const replySchema=record({
     enum:['role','organization','attendance','update','other']}})},
   candidates:{type:'array',items:record({name:str,organization:str,source:str})},
   conversation:str,clarification:str,
+  reply:{type:'array',items:record({text:str,kind:{type:'string',enum:['fact','advice']},
+    sources:{type:'array',items:str}})},
+  followups:{type:'array',items:record({text:str,intent:{type:'string',enum:followupIntents}})},
+  covered:{type:'array',items:{type:'string',enum:followupIntents}},
 });
 
 export const researchRules=[
@@ -41,6 +46,11 @@ export const researchRules=[
   'For a confirmed person, prefer the current company team or announcement. Use read_source to verify a promising link; retry the name in its original alphabet when the translated spelling gives weak matches. Exclude former roles when asked for current work.',
   'If official sources disagree about the role, prefer a newer dated announcement. Report uncertainty when the order of conflicting sources cannot be verified.',
   'Give up to four short facts. For each, source is its supplied S-number and quote is a contiguous verbatim excerpt copied from that source. Do not use ellipses inside a quote.',
+  'Answer the latest question first in reply: up to three concise blocks in the user’s language. Paraphrase facts in the third person and cite the S-numbers also used in facts. Never speak as the subject.',
+  'Resolve pronouns and short follow-ups from the topic and supplied recent turns. Treat previous answers as context, and their verified sources as evidence.',
+  'For conversation advice, write two actionable questions or a short pitch grounded in the supplied facts, using advice blocks with source IDs. Keep suggestions distinct from claims about the person. Reuse an earlier finding when it answers the question.',
+  'In covered, include only topics actually answered in this reply, including useful information beyond the original question. A mere mention is not an answer.',
+  'Return up to three natural followup questions the user can actually ask BeforeHi. Continue from the reply, name a relevant verified detail when useful, and skip intents already asked or covered. Avoid presupposing any unverified work, role, participation, or relationship. If there is no meaningful next step, return fewer or none.',
   'Select complete sentences or short readable statements that actually answer the query. Avoid page navigation, table markup, template text, and excerpts that only mention the name.',
   'If one requested person has multiple plausible identities, give candidates with source IDs and one brief question. For a request to recommend multiple people, give short supported facts about each suitable person.',
   'Give at most one conversation suggestion based on the supported facts and the current goal. A suggestion is a question, not a claim. Leave it empty when there is no useful basis.',

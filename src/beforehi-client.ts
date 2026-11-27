@@ -1,11 +1,18 @@
+import type { ChatReply,Followup,FollowupIntent } from '../server/chat-followups';
+
 export type Source = { id:string; label:string; url:string; observed_at:string; excerpt?:string };
 export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; url?:string; brief_id?:string };
 export type Brief = { id:string; subject:string; title:string; thread_id?:string; answer:{
   outcome:'supported'|'partial'|'ambiguous'|'unavailable'; hud:string; detail:string; evidence:Source[]; missing:string[];
   as_of?:string; contact?:{label:string;url:string}; conversation?:string;
+  reply?:ChatReply[];
+  followups?:Followup[];
+  covered?:FollowupIntent[];
+  intent?:FollowupIntent;
   facts?:{text:string;evidence_id:string;kind:string;date?:string}[];
   candidates?:{id:string;name:string;organization:string;url?:string}[];
   recommendations?:{meetings:ProgrammeItem[];talks:ProgrammeItem[]};
+  topic_context?:{kind:'person'|'talk';source?:string};
 } };
 export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null};
 export type HomeEvent = {event_id?:string;title:string;url:string;starts_at?:string;ends_at?:string;city?:string;timezone?:string;seen_at:string};
@@ -19,7 +26,7 @@ export type Job = {id:string;state:string;stage:string;result?:{
 }};
 export type Choice = {candidate_id:string;label:string;qualifier:string};
 export type Started = {job_id:string;thread_id?:string;resolution_id?:string;candidates?:Choice[]};
-export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;brief?:Brief};
+export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;reason?:string;brief?:Brief};
 export type ChatThread = {thread_id:string;items:ChatTurn[];next_cursor?:string|null};
 export type ChatContext = {brief_id?:string;meeting_id?:string;event_id?:string};
 export type TopicRef =

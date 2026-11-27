@@ -11,7 +11,7 @@ import { normalized,sameSubject,splitLookup } from './identity.ts';
 import { field,fields,idField,problem } from './input.ts';
 import { lumaUrl } from './luma.ts';
 import type { Brief } from './personal.ts';
-import { briefView,grantActive } from './personal.ts';
+import { briefView,grantActive,threadBrief } from './personal.ts';
 import type { EventInfo } from './types.ts';
 
 type EventRef={kind:'event';event_id?:string;url?:string};
@@ -84,25 +84,25 @@ async function personKey(c:PoolClient,owner:string,name:string,company:string) {
 }
 
 async function briefTopic(c:PoolClient,owner:string,ref:BriefRef):Promise<Descriptor> {
-  const brief=await briefView(c,owner,ref.brief_id);
-  const origin=ref.thread_id ?? brief.thread_id ?? undefined;
+  const selected=await briefView(c,owner,ref.brief_id);
+  const origin=ref.thread_id ?? selected.thread_id ?? undefined;
   if(origin&&!(await c.query(`SELECT 1 FROM threads t WHERE t.owner=$1 AND t.id=$2 AND (t.brief_id=$3
     OR EXISTS(SELECT 1 FROM turns u WHERE u.thread_id=t.id AND u.brief_id=$3)
-    OR EXISTS(SELECT 1 FROM topic_threads x WHERE x.owner=t.owner AND x.thread_id=t.id AND x.context->>'brief_id'=$3::text))`,[owner,origin,brief.id])).rowCount)
+    OR EXISTS(SELECT 1 FROM topic_threads x WHERE x.owner=t.owner AND x.thread_id=t.id AND x.context->>'brief_id'=$3::text))`,[owner,origin,selected.id])).rowCount)
     throw problem(404,'Conversation not found for this brief.');
 
   const existing=(await c.query<Binding>(`SELECT x.* FROM topic_threads x
     LEFT JOIN work_jobs j ON j.id=x.overview_job_id AND j.owner=x.owner
     WHERE x.owner=$1 AND (x.thread_id=$2 OR j.result->>'brief_id'=$3 OR x.context->>'brief_id'=$3)
     ORDER BY (x.thread_id=$2) DESC NULLS LAST,x.created_at LIMIT 1`,
-  [owner,origin ?? null,brief.id])).rows[0];
+  [owner,origin ?? null,selected.id])).rows[0];
+  const thread=existing?.thread_id ?? origin;
+  const brief=(thread?await threadBrief(c,owner,thread,existing?.context.brief_id):undefined) ?? selected;
   if(existing) {
     const source=await scopeTopic(c,owner,existing.context);
     if(source)return {...source,brief,thread:existing.thread_id};
-    const anchor=existing.context.brief_id&&existing.context.brief_id!==brief.id
-      ? await briefView(c,owner,existing.context.brief_id) : brief;
-    return {key:existing.topic_key,topic:{kind:existing.topic_kind,title:anchor.title,source:anchor.answer.topic_context?.source},
-      context:existing.context,brief:anchor,thread:existing.thread_id};
+    return {key:existing.topic_key,topic:{kind:brief.answer.topic_context?.kind ?? existing.topic_kind,title:brief.title,source:brief.answer.topic_context?.source},
+      context:{brief_id:brief.id},brief,thread:existing.thread_id};
   }
 
   const job=(await c.query<{kind:string;input:{chat?:ChatInput};result:{event_id?:string}|null}>(`SELECT kind,input,result
@@ -114,7 +114,8 @@ async function briefTopic(c:PoolClient,owner:string,ref:BriefRef):Promise<Descri
   }
   const {name,company}=splitLookup(brief.subject);
   let key=brief.id;
-  const kind=brief.answer.topic_context?.kind ?? (name&&(brief.subject.includes('|')||brief.answer.facts?.some(fact=>fact.kind==='role'))?'person':'brief');
+  const kind=brief.answer.topic_context?.kind ?? (name&&(brief.subject.includes('|')||brief.answer.facts?.some(fact=>fact.kind==='role')||
+    (brief.answer.outcome==='supported'&&normalized(brief.title)===normalized(name)))?'person':'brief');
   if(kind==='person'&&company&&brief.answer.outcome==='supported') {
     key=await personKey(c,owner,name,company) ?? key;
     if(key===brief.id) {
@@ -185,7 +186,8 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
       ref.kind==='recommendation'?await recommendationTopic(c,p.account,ref):await briefTopic(c,p.account,ref);
     const {topic,key,context}=source;
     const binding=(await c.query<Binding>(`SELECT * FROM topic_threads WHERE owner=$1 AND topic_kind=$2 AND topic_key=$3`,
-      [p.account,topic.kind,key])).rows[0];
+      [p.account,topic.kind,key])).rows[0] ?? (source.thread?(await c.query<Binding>(
+        'SELECT * FROM topic_threads WHERE owner=$1 AND thread_id=$2',[p.account,source.thread])).rows[0]:undefined);
     const thread=binding?.thread_id ?? source.thread ?? randomUUID();
     if(!binding) {
       await c.query('INSERT INTO threads(id,owner,subject,brief_id) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING',

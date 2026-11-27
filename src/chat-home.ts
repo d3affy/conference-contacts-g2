@@ -1,4 +1,6 @@
 import type { ChatContext, History, HomeEvent, Meeting } from './beforehi-client';
+import { selectFollowups } from '../server/chat-followups.ts';
+import type { Followup } from '../server/chat-followups.ts';
 
 type Draft = { text:string; context?:ChatContext };
 export type HomeCard = {
@@ -53,16 +55,22 @@ export function chatHome(meetings:Meeting[],events:HomeEvent[],history:History[]
       startsAt,timeZone:event.timezone,eventUrl:event.url,draft:eventDraft(event.title,event.url,event.event_id)});
   }
   upcoming.sort((a,b)=>dateOrder(a.startsAt,b.startsAt));
-  const [name,company]=history.filter(item=>Date.parse(item.created_at)>=now-recentWindow&&
-    item.brief.answer.outcome!=='unavailable'&&item.brief.answer.outcome!=='ambiguous'&&historyItemKind(item)==='person')
+  const recentPerson=history.filter(item=>Date.parse(item.created_at)>=now-recentWindow&&
+    item.brief.answer.outcome==='supported'&&historyItemKind(item)==='person')
     .sort((a,b)=>dateOrder(b.created_at,a.created_at))
-    .map(item=>item.brief.subject.split('|').map(part=>part.trim()))
-    .find(([name])=>name) ?? [];
+    .find(item=>item.brief.subject.split('|')[0].trim());
+  const name=recentPerson?.brief.subject.split('|')[0].trim();
+  const subjectHistory=recentPerson?history.filter(item=>normalized(item.brief.subject)===normalized(recentPerson.brief.subject)):[];
+  const russian=Boolean(recentPerson&&/\p{Script=Cyrillic}/u.test(recentPerson.question));
+  const personPrompts:Followup[]=name?[{intent:'projects',text:russian?'Какие работы '+name+' можно посмотреть?':'Which of '+name+'’s projects can I look at?'},
+    {intent:'intro',text:russian?'Как коротко представиться при встрече?':'How should I introduce myself to '+name+'?'}]:[];
+  const [next]=selectFollowups(recentPerson?.brief.answer.followups ?? personPrompts,subjectHistory.map(item=>item.question),
+    subjectHistory.flatMap(item=>item.brief.answer.covered ?? (item.brief.answer.conversation?['conversation' as const]:[])));
   const event=upcoming.find(item=>item.kind==='event'||lumaSlug(item.eventUrl));
   const meeting=upcoming.find(item=>item.kind==='calendar');
   const suggestions:Suggestion[]=[
-    {id:'person',label:name?'What should I know about '+name+'?':'Look up someone I’m meeting',
-      draft:{text:name?'What should I know about '+[name,company].filter(Boolean).join(' from ')+'?':'What should I know about '}},
+    {id:'person',label:next?.text ?? 'Look up someone I’m meeting',
+      draft:next&&recentPerson?{text:next.text,context:{brief_id:recentPerson.brief.id}}:{text:'What should I know about '}},
     {id:'event',label:event?'Who should I meet at '+event.title+'?':'Find people to meet at an event',
       draft:event?.kind==='event'?event.draft
         :event?eventDraft(event.title,event.eventUrl):{text:'Who should I meet at '}},

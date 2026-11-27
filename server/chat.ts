@@ -6,7 +6,7 @@ import type { Principal } from './accounts.ts';
 import { transaction } from './db.ts';
 import { field,fields,idField,problem } from './input.ts';
 import { splitLookup } from './identity.ts';
-import { briefView,grantActive } from './personal.ts';
+import { briefView,grantActive,threadBrief } from './personal.ts';
 
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
@@ -68,10 +68,9 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
       if(inFlight>=3) throw problem(429,'Finish an active conversation before starting another.');
       let name='',organization='',connection:string|null=null;
       let context={...requestedContext};
-      let priorBrief:string|undefined;
       if (thread) {
-        const row=(await c.query<{brief_id:string|null;context:ChatContext|null}>(`
-          SELECT t.brief_id,x.context FROM threads t LEFT JOIN topic_threads x ON x.thread_id=t.id AND x.owner=t.owner
+        const row=(await c.query<{context:ChatContext|null}>(`
+          SELECT x.context FROM threads t LEFT JOIN topic_threads x ON x.thread_id=t.id AND x.owner=t.owner
           WHERE t.id=$1 AND t.owner=$2`,[thread,p.account])).rows[0];
         if (!row) throw problem(404,'Conversation not found.');
         const active=await c.query(`SELECT 1 FROM work_jobs WHERE owner=$1 AND kind='brief' AND input ? 'chat'
@@ -79,18 +78,20 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
           AND input->>'thread_id'=$2 AND state IN ('queued','running') LIMIT 1`,[p.account,thread]);
         if (active.rowCount) throw problem(409,'This conversation already has a turn in progress.');
         if(row.context)context={...row.context};
-        priorBrief=row.brief_id ?? undefined;
       }
-      let briefId=context.brief_id ?? (context.meeting_id||context.event_id||context.event_url ? undefined : priorBrief);
-      if (briefId) {
-        const brief=await briefView(c,p.account,briefId);
+      const usesEvent=context.meeting_id||context.event_id||context.event_url;
+      const brief=usesEvent?undefined:thread?await threadBrief(c,p.account,thread,context.brief_id):
+        context.brief_id?await briefView(c,p.account,context.brief_id):undefined;
+      let briefId:string|undefined;
+      if (brief) {
         if (brief.answer.outcome==='unavailable' && context.brief_id) throw problem(404,'Brief not found.');
         if (brief.answer.outcome!=='unavailable') {
+          briefId=brief.id;
           const source=(await c.query<{connection_id:string|null}>('SELECT connection_id FROM briefs WHERE id=$1 AND owner=$2',[briefId,p.account])).rows[0];
           connection=source.connection_id;
           ({name,company:organization}=splitLookup(brief.subject));
-          context.brief_id ??= briefId;
-        } else briefId=undefined;
+          context.brief_id=briefId;
+        }
       }
       if (context.meeting_id) {
         const m=(await c.query<{subject:string|null;organization:string|null;connection_id:string}>(`SELECT m.subject,m.organization,m.connection_id

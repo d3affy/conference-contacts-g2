@@ -10,6 +10,8 @@ import settingsActiveIcon from '@phosphor-icons/core/assets/fill/gear-six-fill.s
 import prepIcon from '@phosphor-icons/core/assets/regular/calendar-check.svg?raw';
 import calendarIcon from '@phosphor-icons/core/assets/regular/calendar-blank.svg?raw';
 import lumaIcon from '@phosphor-icons/core/assets/regular/calendar-dot.svg?raw';
+import googleCalendarLogo from './assets/brand/google-calendar.svg?raw';
+import lumaLogo from './assets/brand/luma.svg?raw';
 import fileIcon from '@phosphor-icons/core/assets/regular/file-text.svg?raw';
 import closeIcon from '@phosphor-icons/core/assets/regular/x.svg?raw';
 import rightIcon from '@phosphor-icons/core/assets/regular/caret-right.svg?raw';
@@ -32,6 +34,8 @@ import { applyTheme,escapeHtml as e,keyboardLayout,parseThemeMode,safeHref } fro
 import type { TelegramAppearance,Theme,ThemeMode } from './mini-ui';
 import { briefFacts,recommendationList,renderChatTurn } from './chat-ui';
 import { chatHome,historyItemKind } from './chat-home';
+import { selectFollowups } from '../server/chat-followups';
+import type { Followup } from '../server/chat-followups';
 import type { HomeCard } from './chat-home';
 import { createPhoneVoice } from './phone-voice';
 import { dictationCancelProgress,dictationZone } from './dictation-gesture';
@@ -230,9 +234,10 @@ function updateDictationGesture(event:PointerEvent) {
   }
   return hold;
 }
-const action = (label:string,actionName:string,id='',kind='secondary') =>
+const action = (label:string,actionName:string,id='',kind='secondary',leadingIcon?:string) =>
   '<button type="button" class="button '+kind+'" data-action="' + actionName + '" data-id="' + e(id) +
-  '"' + (busy ? ' disabled' : '') + '>' + e(label) + '</button>';
+  '"' + (busy ? ' disabled' : '') + '>' +
+  (leadingIcon?icon(leadingIcon)+'<span>'+e(label)+'</span>':e(label)) + '</button>';
 const date = (time:string) => new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(time));
 const input = (name:string,placeholder:string,value='',max=400) =>
   '<input name="' + name + '" placeholder="' + e(placeholder) + '" maxlength="' + max + '" value="' + e(value) + '" autocomplete="off" required>';
@@ -318,10 +323,22 @@ function homeSourceHint(hasUpcoming:boolean) {
   const title=hasUpcoming?'Add your meetings':'No upcoming events';
   const description=hasUpcoming?'See calendar meetings alongside your Luma events.':
     hasCalendar?'Add a public Luma event to get a brief before you go.':'Add a Luma event or pull in meetings from Google Calendar.';
-  return '<section class="home-source-hint" aria-labelledby="home-source-title"><div class="home-source-copy">'+
+  return '<div class="home-source-slot"><div><section class="home-source-hint" aria-labelledby="home-source-title"><div class="home-source-copy">'+
     icon(calendarIcon)+'<div><h2 id="home-source-title">'+title+'</h2><p>'+description+'</p></div></div>'+
-    '<div class="home-source-actions">'+(!hasCalendar?action('Connect calendar','calendar','','quiet'):'')+
-    (!hasUpcoming?action('Add Luma event','source-add','','secondary'):'')+'</div></section>';
+    '<div class="home-source-actions">'+(!hasCalendar?action('Connect calendar','calendar','','secondary',googleCalendarLogo):'')+
+    (!hasUpcoming?action('Add Luma event','source-add','','secondary',lumaLogo):'')+'</div></section></div></div>';
+}
+
+function renderFollowups(fallback:Followup[]=[],brief?:Brief) {
+  const last=turns.at(-1);
+  if(last&&last.brief?.answer.outcome!=='supported')return '';
+  const covered=turns.flatMap(turn=>turn.brief?.answer.covered ?? (turn.brief?.answer.conversation?['conversation' as const]:[]));
+  if(brief?.answer.conversation)covered.push('conversation');
+  const suggestions=last?.brief?.answer.followups ?? brief?.answer.followups ?? fallback;
+  const [firstPrompt,...extraPrompts]=selectFollowups(suggestions,turns.map(turn=>turn.question),covered).map(({text})=>
+    '<button type="button" data-action="topic-suggestion" data-id="'+e(text)+'">'+icon(chatIcon)+'<span>'+e(text)+'</span></button>');
+  return firstPrompt?'<div class="chat-suggestions" aria-label="Suggested questions">'+firstPrompt+
+    (extraPrompts.length?'<div class="chat-suggestions-extra"><div>'+extraPrompts.join('')+'</div></div>':'')+'</div>':'';
 }
 
 function home() {
@@ -332,7 +349,7 @@ function home() {
     '<div class="chat-welcome">'+pageHeading('Who are you meeting?','Ask about a person, an upcoming meeting, or a public event.')+'</div>';
   const prompts=emptyChat?'<div class="chat-suggestions" aria-label="Suggested questions">'+suggestions.map(item=>
     '<button type="button" data-action="home-suggestion" data-id="'+item.id+'"'+(busy?' disabled':'')+'>'+
-    icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':'';
+    icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':renderFollowups();
   return (emptyChat?'':'<div class="chat-head">'+pageHeading('Chat')+action('New chat','new-chat','','quiet')+'</div>')+
     (emptyChat?'<div class="chat-start">'+welcome+'</div>':'<div class="chat-feed">'+
       (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn)).join('')+'</div>')+
@@ -637,17 +654,17 @@ function topicView() {
   const switcher='<div class="topic-switcher" role="group" aria-label="Topic view">'+
     '<button type="button" data-action="topic-mode" data-id="brief" aria-pressed="'+isBrief+'" aria-controls="topic-body">'+icon(briefIcon)+'Brief</button>'+
     '<button type="button" data-action="topic-mode" data-id="ask" aria-pressed="'+!isBrief+'" aria-controls="topic-body">'+icon(chatIcon)+'Ask</button></div>';
-  const lastAnswer=turns.at(-1)?.brief;
-  const firstPerson=lastAnswer?.answer.recommendations?.meetings[0]?.title ??
-    topicRecommendations().meetings.find(person=>lastAnswer?.answer.detail.includes(person.title))?.title;
-  const suggestions=value.topic.kind==='event'?[firstPerson?'What should I ask '+firstPerson+'?':'Who should I meet here?',
-    'What should I know about this event?','What should I ask people here?']:
-    value.topic.kind==='meeting'?['What should I know before this meeting?','What should I ask?','Give me a concise briefing.']:
-    value.topic.kind==='talk'?['What is this talk about?','What should I ask the speaker?','What should I know before attending?']:
-    ['What should I ask them?','What are they working on?','How can I help them?'];
-  const [firstPrompt,...extraPrompts]=suggestions.map(text=>'<button type="button" data-action="topic-suggestion" data-id="'+e(text)+'">'+icon(chatIcon)+'<span>'+e(text)+'</span></button>');
-  const prompts='<div class="chat-suggestions" aria-label="Suggested questions">'+firstPrompt+
-    '<div class="chat-suggestions-extra"><div>'+extraPrompts.join('')+'</div></div></div>';
+  const firstPerson=topicRecommendations().meetings[0]?.title;
+  const starterPrompts:Followup[]=value.topic.kind==='event'?
+    [...(firstPerson?[{intent:'logistics' as const,text:'Where could I meet '+firstPerson+' at the event?'}]:[
+      {intent:'people' as const,text:'Who should I meet here?'}]),
+    {intent:'talks',text:'Which talks should I prioritize?'}]:
+    value.topic.kind==='meeting'?[{intent:'overview',text:'What should I know before this meeting?'},
+      {intent:'intro',text:'How should I introduce myself?'}]:
+    value.topic.kind==='talk'?[{intent:'conversation',text:'What should I ask the speaker?'},{intent:'overview',text:'What is this talk about?'}]:
+    value.topic.kind==='person'?[{intent:'projects',text:'Which of their projects can I look at?'},
+      {intent:'conversation',text:'What could I ask them?'},{intent:'intro',text:'How should I introduce myself?'}]:[];
+  const prompts=renderFollowups(starterPrompts,brief);
   return '<div class="topic-screen"><div class="topic-pinned"><div class="topic-top">'+action('‹ Back','topic-back','','quiet')+moreActions+'</div>'+
     pageHeading(summary.title,meta)+switcher+'</div>'+
     '<div class="topic-content" id="topic-body" role="region" tabindex="0" aria-label="'+(isBrief?'Topic brief':'Topic chat')+
@@ -1031,7 +1048,7 @@ async function pollChat(thread:string) {
   const update=(job:Job)=>{
     if(!active())return;
     const changed=turn.stage!==job.stage||turn.state!==job.state;
-    Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback});
+    Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback,reason:job.result?.reason});
     if(plugin&&job.id===phoneQuestionId&&!pendingTurn(turn)) {
       phoneQuestionId=undefined;
       if(turn.brief&&turn.brief.answer.outcome!=='unavailable')plugin.presentBrief(turn.brief,thread);
@@ -1396,6 +1413,11 @@ root.addEventListener('click',event=>{
     return;
   }
   if(kind==='topic-suggestion') {putChatDraft(id);return;}
+  if(kind==='retry-chat') {
+    const turn=turns.find(item=>item.id===id);
+    if(turn)void sendChat(turn.question);
+    return;
+  }
   if(kind==='topic-retry'&&topicRef) {void loadTopic(topicRef,true);return;}
   if(kind==='new-chat'&&!sending) {resetChat();render();void loadHomeContext().then(render);return;}
   if(kind==='home-suggestion') {
@@ -1497,6 +1519,7 @@ let restingViewportHeight=window.innerHeight;
 let viewportWidth=window.innerWidth;
 let keyboardOpen=false;
 let viewportFrame=0;
+let welcomeMotion:Animation|undefined;
 function updateViewport() {
   viewportFrame=0;
   const layoutHeight=window.innerHeight;
@@ -1505,14 +1528,23 @@ function updateViewport() {
     &&['text','search','email','tel','url','password','number'].includes(field.type);
   if(viewportWidth!==window.innerWidth) {
     viewportWidth=window.innerWidth;
-  restingViewportHeight=layoutHeight;
+    restingViewportHeight=layoutHeight;
   }
   const {open,height,bottom}=keyboardLayout(mobileViewport?restingViewportHeight:layoutHeight,layoutHeight,viewport,
     keyboardOpen||editing&&!field.disabled&&!field.readOnly);
+  const welcome=open!==keyboardOpen&&!reducedMotion.matches?screen.querySelector<HTMLElement>('.chat-welcome'):null;
+  const welcomeTop=welcome?.getBoundingClientRect().top;
   const html=document.documentElement;
   html.style.setProperty('--viewport-bottom',bottom+'px');
   if(open)html.style.setProperty('--keyboard-viewport-height',height+'px');
   html.toggleAttribute('data-keyboard-open',open);
+  if(welcome&&welcomeTop!==undefined) {
+    // Keep the title at its current position while the keyboard changes the shell height.
+    welcomeMotion?.cancel();
+    const offset=welcomeTop-welcome.getBoundingClientRect().top;
+    if(Math.abs(offset)>1)welcomeMotion=welcome.animate?.(
+      [{transform:`translateY(${offset}px)`},{transform:'none'}],{...navigationMotion,duration:240});
+  }
   if(open&&!keyboardOpen) {
     const feed=keyboardChatFeed();
     if(feed)feed.scrollTop=feed.scrollHeight;

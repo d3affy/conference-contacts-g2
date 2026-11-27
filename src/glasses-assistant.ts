@@ -179,7 +179,7 @@ export class GlassesAssistant {
           const topic=card.brief.answer.outcome==='unavailable'?undefined:await this.workflow.openTopic({
             kind:'brief',brief_id:card.brief.id,thread_id:card.thread_id ?? undefined,
           },{prepare:false});
-          await this.openBrief(card.brief,topic?.thread_id ?? card.thread_id,true);
+          await this.openBrief(topic?.brief ?? card.brief,topic?.thread_id ?? card.thread_id,true);
         }
         else if(id.startsWith('meeting:')) {
           const meeting_id=id.slice(8);
@@ -189,8 +189,9 @@ export class GlassesAssistant {
         else if(id.startsWith('chat:')) {
           const thread=await this.workflow.loadThread(id.slice(5));
           const latest=[...thread.items].reverse().find(turn=>turn.brief);
-          if(latest?.brief) await this.openBrief(latest.brief,thread.thread_id);
-          else throw Error('Still preparing. Open Telegram to see progress.');
+          if(!latest?.brief)throw Error('Still preparing. Open Telegram to see progress.');
+          const opened=await this.workflow.openTopic({kind:'brief',thread_id:thread.thread_id,brief_id:latest.brief.id},{prepare:false});
+          await this.openBrief(opened.brief ?? latest.brief,opened.thread_id);
         } else if(id.startsWith('choice:')) {
           const selected=this.work.brief?.answer.candidates?.find(entry=>entry.id===id.slice(7));
           if(selected)await this.ask([selected.name,selected.organization].filter(Boolean).join(' at '),undefined,this.thread);
