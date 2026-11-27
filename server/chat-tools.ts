@@ -10,6 +10,7 @@ import { localIntent } from './models.ts';
 import { rankPeople } from './ranking.ts';
 import { programmeTalks } from './luma-programs.ts';
 import type { Answer } from './personal.ts';
+import type { EventInfo } from './types.ts';
 
 const sourceId={type:'string',description:'An S-number returned by an approved tool in this turn.'};
 const query={type:'string',description:'Public professional search terms. For X use an exact person or event name, without query operators.'};
@@ -19,6 +20,7 @@ function tool(name:string,description:string,properties:Record<string,unknown>={
 export const researchTools=[
   tool('search_web','Search live public sources using OpenAI Web Search. Returns public source IDs. Useful for a cold person, company, or a new event.',{query}),
   tool('search_exa','Search public professional and organizer pages with Exa. Prefer an exact name plus one public qualifier.',{query}),
+  tool('search_programmes','Search Luma for a specifically named event, optionally with the city or date.',{query}),
   tool('read_source','Read an observed public source. Use this to verify leads with actual text before citing them.',{source:sourceId}),
   tool('read_programme','Read a public Luma programme. Return named public speakers or featured guests with their source basis.',{source:sourceId}),
   tool('search_x','Search public X posts for the exact event or person, optionally narrowing to a known public handle. Original first-person posts can support attendance.',{query,handle:{type:'string'}},['query']),
@@ -71,9 +73,11 @@ function acceptedLeadUrl(value:string) {
 export class ChatTools {
   readonly sources=new Map<string,ChatSource>();
   readonly recommendations=new Map<string,NonNullable<Answer['recommendations']>>();
+  readonly programmes=new Map<string,EventInfo>();
   readonly used=new Set<string>();
   readonly unavailable=new Set<string>();
   private readonly cache=new Map<string,Promise<Result>>();
+  private nextSource=1;
   private readonly budget:ResearchBudget;
   private readonly keys:Keys;
   private readonly fetcher:typeof fetch;
@@ -98,7 +102,7 @@ export class ChatTools {
       return old;
     }
     if(this.sources.size>=32) return;
-    const source:ChatSource={...item,url,id:'S'+(1+this.sources.size)};
+    const source:ChatSource={...item,url,id:'S'+this.nextSource++};
     this.sources.set(source.id,source);
     return source;
   }
@@ -144,7 +148,7 @@ export class ChatTools {
       });
       return result(items.length?'ok':'empty',items);
     }
-    if(name==='search_exa') return q?this.exa(q):result('policy_blocked');
+    if(name==='search_exa'||name==='search_programmes') return q?this.exa(q,undefined,name==='search_programmes'):result('policy_blocked');
     if(name==='search_x') {
       if(!q&&!handle)return result('policy_blocked');
       const scope=new EvidenceGateway({purpose:'public_professional',subject:q,publicQuery:q||undefined,
@@ -175,12 +179,12 @@ export class ChatTools {
     return fetched.items.length||!source.text?fetched:result('ok',[source]);
   }
 
-  private async exa(q:string,requested?:ChatSource) {
+  private async exa(q:string,requested?:ChatSource,programmes=false) {
     if(!this.keys.exa)return result('unavailable');
     const read=!!requested;
     const response=await this.budget.call('exa',read?30_000:60_000,'exa-chat-public',async signal=>{
       const wire=read?{urls:[requested.url],text:{maxCharacters:2800},highlights:true}:
-        {query:q,numResults:5,contents:{text:{maxCharacters:1800},highlights:true}};
+        {query:q,numResults:5,includeDomains:programmes?['luma.com','lu.ma']:undefined,contents:{text:{maxCharacters:1800},highlights:true}};
       const res=await this.fetcher('https://api.exa.ai/'+(read?'contents':'search'),{method:'POST',redirect:'error',signal,
         headers:{'content-type':'application/json','x-api-key':this.keys.exa!},body:JSON.stringify(wire)});
       return JSON.parse(await boundedBody(res,240_000)) as {results?:Record<string,unknown>[];costDollars?:{total?:number}};
@@ -203,6 +207,7 @@ export class ChatTools {
     if(!url)return result('policy_blocked');
     const page=await fetchLuma(url,this.fetcher);
     const {event,people}=page;
+    this.programmes.set(url,event);
     source.title=event.name;
     const rank=await rankPeople(people,localIntent(this.programmeGoal,''),'',async()=>{throw Error('Local programme ranking.');});
     const places=new Map(rank.map((entry,index)=>[entry.id,index]));
@@ -224,6 +229,11 @@ export class ChatTools {
       const text=`${talk.subtitle} · ${talk.title}`;
       const source=this.mark({url,title:event.name,text,channel:'luma',date:event.start},true);
       if(source)rows.push(source);
+    }
+    if(!rows.length&&page.description.length) {
+      const description=tidy(page.description.map(line=>line.text).join(' '),480);
+      const summary=description&&this.mark({url,title:event.name,text:description,channel:'luma',date:event.start},true);
+      if(summary)rows.push(summary);
     }
     return result(rows.length?'ok':'empty',rows);
   }

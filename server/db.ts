@@ -42,6 +42,20 @@ export async function migrate(db: Pool) {
     const talkMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (4) ON CONFLICT DO NOTHING RETURNING version');
     if (talkMigration.rowCount) await c.query(`ALTER TABLE topic_threads DROP CONSTRAINT topic_threads_topic_kind_check,
       ADD CONSTRAINT topic_threads_topic_kind_check CHECK (topic_kind IN ('event','meeting','person','brief','talk'))`);
+    const upcomingMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (5) ON CONFLICT DO NOTHING RETURNING version');
+    if (upcomingMigration.rowCount) await c.query(`
+      ALTER TABLE bookmarks ADD COLUMN event_id text REFERENCES events, ADD COLUMN upcoming boolean NOT NULL DEFAULT false;
+      WITH legacy AS (
+        SELECT DISTINCT ON (b.owner,e.id) b.id AS bookmark_id,e.id AS event_id
+        FROM bookmarks b JOIN work_jobs j ON j.owner=b.owner AND j.result->>'brief_id'=b.brief_id::text
+        JOIN events e ON e.id=COALESCE(j.result->>'event_id',j.input->'chat'->'context'->>'event_id')
+        WHERE e.info->>'url' ~ '^https://(luma[.]com|lu[.]ma)/' AND j.state IN ('done','partial')
+          AND (j.kind='event' OR j.input ? 'topic_overview')
+        ORDER BY b.owner,e.id,b.pinned DESC,b.saved_at DESC,b.id
+      )
+      UPDATE bookmarks b SET event_id=legacy.event_id FROM legacy WHERE b.id=legacy.bookmark_id;
+      CREATE UNIQUE INDEX bookmarks_owner_event ON bookmarks(owner,event_id) WHERE event_id IS NOT NULL;
+    `);
   });
 }
 

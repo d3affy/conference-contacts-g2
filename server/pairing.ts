@@ -139,6 +139,13 @@ export async function chooseTransfer(db: Pool, principal: Principal, id: string,
     await c.query(`DELETE FROM topic_threads old USING topic_threads canonical
       WHERE old.owner=$1 AND canonical.owner=$2 AND old.topic_kind=canonical.topic_kind AND old.topic_key=canonical.topic_key`,
     [current.id,pair.proposed_account_id]);
+    await c.query(`UPDATE bookmarks canonical SET pinned=canonical.pinned OR old.pinned,
+      upcoming=canonical.upcoming OR old.upcoming,version=canonical.version+1
+      FROM bookmarks old WHERE old.owner=$1 AND canonical.owner=$2 AND old.event_id=canonical.event_id`,
+    [current.id,pair.proposed_account_id]);
+    await c.query(`DELETE FROM bookmarks old USING bookmarks canonical
+      WHERE old.owner=$1 AND canonical.owner=$2 AND old.event_id=canonical.event_id`,
+    [current.id,pair.proposed_account_id]);
     for (const table of ['connections','meetings','briefs','threads','topic_threads','bookmarks','work_jobs'] as const) {
       await c.query('UPDATE ' + table + ' SET owner=$2 WHERE owner=$1', [current.id, pair.proposed_account_id]);
     }

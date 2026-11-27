@@ -1,5 +1,5 @@
 import { BeforehiError } from './beforehi-client.ts';
-import type { Bookmark, Brief, ChatContext, ChatThread, Job, OpenTopic, Page, Started, TopicRef } from './beforehi-client.ts';
+import type { BookmarkPage, Brief, ChatContext, ChatThread, Job, OpenTopic, Started, TopicRef } from './beforehi-client.ts';
 
 type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
 type Question = { message: string; threadId?: string; context?: ChatContext };
@@ -123,7 +123,7 @@ export function createBeforehiWorkflow(request: Request) {
       const params = new URLSearchParams();
       if (limit !== undefined) params.set('limit', String(limit));
       if (cursor) params.set('cursor', cursor);
-      return request<Page<Bookmark>>('/bookmarks' + (params.size ? '?' + params : ''));
+      return request<BookmarkPage>('/bookmarks' + (params.size ? '?' + params : ''));
     },
     saveCard: (briefId: string) => withReceipt(saves, briefId, key => request<SaveReceipt>('/bookmarks', 'POST', {
       brief_id: briefId, client_action_id: key,

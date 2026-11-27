@@ -7,7 +7,7 @@ import type { Principal } from './accounts.ts';
 import { telegramSession } from './auth-telegram.ts';
 import { allowUsage, digest, transaction } from './db.ts';
 import { chooseTransfer, confirmPairing, pairingStatus, startPairing, unlinkInstallation } from './pairing.ts';
-import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listHistory, pageLimit, pinBookmark, removeHistory, saveBookmark } from './personal.ts';
+import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listHistory, pageLimit, updateBookmark, removeHistory, saveBookmark } from './personal.ts';
 import { field, fields, idField, problem } from './input.ts';
 import { receiveUpdate } from './telegram-bot.ts';
 import { disconnect, finishCalendar, listConnections, listMeetings, startCalendar } from './calendar.ts';
@@ -155,9 +155,10 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       return reply.code(201).send(await saveBookmark(db, principal(req), idField(body.brief_id), field(body.client_action_id, 100, 'request key')));
     });
     api.patch<Id>('/bookmarks/:id', {bodyLimit: 1024}, async (req, reply) => {
-      const { pinned } = fields(req.body);
-      if (typeof pinned !== 'boolean') throw problem(400, 'Invalid saved card change.');
-      const result = await pinBookmark(db, principal(req), idField(req.params.id), pinned, bookmarkVersion(req.headers['if-match']));
+      const { pinned,upcoming } = fields(req.body);
+      if ((pinned===undefined&&upcoming===undefined)||(pinned!==undefined&&typeof pinned!=='boolean')||
+        (upcoming!==undefined&&typeof upcoming!=='boolean'))throw problem(400,'Invalid saved card change.');
+      const result = await updateBookmark(db, principal(req), idField(req.params.id), {pinned,upcoming}, bookmarkVersion(req.headers['if-match']));
       return reply.header('ETag', '"' + result.version + '"').send(result);
     });
     api.delete<Id>('/bookmarks/:id', async (req, reply) => {

@@ -112,7 +112,7 @@ test('Deepgram automatically chooses between Russian and English voice recording
   assert.deepEqual(target.searchParams.getAll('detect_language'),['ru','en']);
 });
 
-test('the chat home lists only the account’s imported and linked Luma events', enabled, async () => {
+test('the chat home lists explicit imports and excludes lookup-only and revoked events', enabled, async () => {
   const user = 7995401;
   const owner = (await request('POST','/auth/telegram',undefined,{initData:signedInit(user)})).json().token;
   const other = (await request('POST','/auth/telegram',undefined,{initData:signedInit(user+1)})).json().token;
@@ -135,8 +135,67 @@ test('the chat home lists only the account’s imported and linked Luma events',
 
   const response=await request('GET','/home-events',owner);
   assert.equal(response.statusCode,200);
-  assert.deepEqual(new Set(response.json().items.map(e=>e.title)),new Set([imported.name,searched.name]));
+  assert.deepEqual(response.json().items.map(e=>e.title),[imported.name]);
   assert.deepEqual((await request('GET','/home-events',other)).json().items,[]);
+});
+
+test('chat can save a verified event separately from adding it to Upcoming', enabled, async t => {
+  const previous={paid:process.env.BEFOREHI_PAID,exa:process.env.EXA_API_KEY};
+  process.env.BEFOREHI_PAID='1';
+  process.env.EXA_API_KEY='event-test-exa';
+  t.after(()=>{
+    for(const [key,value] of Object.entries({BEFOREHI_PAID:previous.paid,EXA_API_KEY:previous.exa}))
+      if(value===undefined)delete process.env[key];
+      else process.env[key]=value;
+  });
+  const owner=await telegram(7995431),other=await telegram(7995432);
+  const url='https://luma.com/upcoming-event-test', title='BeforeHi Robotics Demo Day';
+  const start=new Date(Date.now()+3*86_400_000).toISOString();
+  const data={event:{api_id:'evt-upcoming-event-test',name:title,start_at:start,timezone:'Europe/Berlin',
+    geo_address_info:{city:'Berlin'}},hosts:[{api_id:'robotics-host',name:'Mira Lee',bio_short:'Engineering lead at Runbook, building tooling for distributed robotics teams.'}]};
+  const fetcher=async input=>{
+    const target=new URL(input);
+    if(target.hostname==='api.exa.ai')return Response.json({results:[{title,url}],costDollars:{total:0}});
+    if(target.hostname==='api.openai.com')return Response.json({output:[]});
+    assert.equal(target.href,url);
+    return new Response('<script id="__NEXT_DATA__" type="application/json">'+
+      JSON.stringify({props:{pageProps:{initialData:{data}}}})+'</script>');
+  };
+  async function ask(message,key) {
+    const started=await request('POST','/chat/turns',owner,{message,client_request_id:key});
+    assert.equal(started.statusCode,202,started.body);
+    await runBeforehiOne(db,{...config,fetcher});
+    const job=(await request('GET','/jobs/'+started.json().job_id,owner)).json();
+    assert.equal(job.result.brief.answer.event?.name,title,JSON.stringify(job));
+    return job.result;
+  }
+  const first=await ask('I’m going to '+title+'. Who should I meet?','event-find-by-name');
+  const second=await ask('Who should I meet here? '+url,'event-find-by-url');
+  assert.equal(first.brief.answer.event.start,start);
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
+  const [saved,again]=await Promise.all([first,second].map((result,index)=>
+    request('POST','/bookmarks',owner,{brief_id:result.brief.id,client_action_id:'event-save-'+index})));
+  assert.equal(saved.statusCode,201,saved.body);
+  assert.equal(again.json().bookmark_id,saved.json().bookmark_id);
+  const endpoint='/bookmarks/'+saved.json().bookmark_id;
+  const [item]=(await request('GET','/bookmarks',owner)).json().items;
+  assert.equal(item.event.name,title);
+  assert.equal(item.upcoming,false);
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
+  assert.equal((await request('PATCH',endpoint,other,{upcoming:true},{'if-match':'"1"'})).statusCode,404);
+  const added=await request('PATCH',endpoint,owner,{upcoming:true},{'if-match':'"1"'});
+  assert.equal(added.statusCode,200,added.body);
+  assert.equal(added.json().upcoming,true);
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items.map(event=>event.title),[title]);
+  assert.deepEqual((await request('GET','/home-events',other)).json().items,[]);
+  const opened=await request('POST','/chat/topics/open',owner,{ref:{kind:'brief',brief_id:first.brief.id,thread_id:first.thread_id}});
+  assert.equal(opened.statusCode,200,opened.body);
+  assert.equal(opened.json().topic.kind,'event');
+  assert.equal(opened.json().thread_id,first.thread_id);
+  const removed=await request('PATCH',endpoint,owner,{upcoming:false},{'if-match':added.headers.etag});
+  assert.equal(removed.statusCode,200,removed.body);
+  assert.deepEqual((await request('GET','/home-events',owner)).json().items,[]);
+  assert.equal((await request('GET','/bookmarks',owner)).json().items.length,1);
 });
 
 test('a Luma connection can be identified by its public event link in Sources', enabled, async () => {

@@ -176,7 +176,7 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const answer: Answer = {answer_id:briefId,outcome:status,hud:items.slice(0,3).map(p=>p.name).join(' · ') || 'No verified matches',detail,
       evidence:[...new Map(allEvidence.map(e=>[e.id,e])).values()],as_of:allEvidence[0]?.observed_at,
       missing:items.length ? [] : [geo ? 'verified_deal_geography' : 'public_programme_match'],
-      recommendations:{meetings:items.map(person=>({title:person.name,
+      event:page?event:undefined,recommendations:{meetings:items.map(person=>({title:person.name,
         subtitle:[person.role,person.organization].filter(Boolean).join(' · '),
         detail:ranks.get(person.id)?.reason,brief_id:person.brief_id})),talks}};
     await putBrief(c,job.owner,job.connection_id,event.name,event.name,answer);
@@ -259,12 +259,15 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       research.reason==='identity_hint_needed'?clarifications.identity:
       research.reason==='provider_unavailable'?clarifications.provider:clarifications.unknown;
     const title=ambiguous?(russian?'Уточни человека':'Choose a person'):research.title;
+    const event=ambiguous?undefined:research.event;
+    if(event)await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
+      ON CONFLICT(id) DO UPDATE SET info=EXCLUDED.info`,[event.id,event]);
     await recordProgrammeEvidence(c,job,title,research.recommendations,evidence);
     const answer:Answer={answer_id:id,outcome:ambiguous?'ambiguous':supported?'supported':'partial',
       hud:(reply[0]?.text ?? facts[0]?.text ?? detail).replace(/\s+/g,' ').slice(0,100),
       detail,evidence,missing:ambiguous?['identity']:supported?[]:[research.reason],
       reply:facts.length?reply:[{kind:'clarification',text:detail,evidence_ids:[]}],
-      followups:research.followups ?? [],covered:research.covered, intent:research.intent,
+      followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,
         recommendations:research.recommendations}:{}),

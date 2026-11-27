@@ -1,4 +1,5 @@
 import type { ChatReply,Followup,FollowupIntent } from '../server/chat-followups';
+import type { EventInfo } from '../server/types';
 
 export type Source = { id:string; label:string; url:string; observed_at:string; excerpt?:string };
 export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; url?:string; brief_id?:string };
@@ -12,12 +13,15 @@ export type Brief = { id:string; subject:string; title:string; thread_id?:string
   facts?:{text:string;evidence_id:string;kind:string;date?:string}[];
   candidates?:{id:string;name:string;organization:string;url?:string}[];
   recommendations?:{meetings:ProgrammeItem[];talks:ProgrammeItem[]};
+  event?:EventInfo;
   topic_context?:{kind:'person'|'talk';source?:string};
 } };
 export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null};
 export type HomeEvent = {event_id?:string;title:string;url:string;starts_at?:string;ends_at?:string;city?:string;timezone?:string;seen_at:string};
 export type Connection = {id:string;provider:string;coverage:string;luma_url?:string|null};
-export type Bookmark = {id:string;brief_id:string;pinned:boolean;version:number;brief:Brief};
+export type BookmarkState = {id:string;brief_id:string;pinned:boolean;upcoming:boolean;version:number};
+export type Bookmark = BookmarkState & {brief:Brief;event?:EventInfo};
+export type BookmarkPage = Page<Bookmark> & {events?:Array<BookmarkState & {event_id:string}>};
 export type History = {id:string;thread_id:string;question:string;created_at:string;channel:string;brief:Brief};
 export type EventPerson = {brief_id:string;name:string;role:string;organization:string;attendance:string};
 export type Job = {id:string;state:string;stage:string;result?:{

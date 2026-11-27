@@ -42,3 +42,13 @@ export function matchesEventEdition(event: EventInfo, intent: Pick<Intent, 'city
     return event.start.slice(0, 10) === intent.date;
   }
 }
+
+export function eventInQuestion(message: string) {
+  const mention=/(?:\b(?:going to|heading to|planning to attend|want to attend|i(?: am|'m|’m) attending|who should (?:i|we) meet at|find (?:people|speakers|.{0,30}investors) at)\s+|(?:иду|еду|собираюсь|планирую пойти|хочу пойти|с кем познакомиться)\s+на\s+)([^\n?!]+?)(?=[?!]|\.\s|$)/iu.exec(message);
+  if(!mention)return;
+  const title=mention[1].replace(/https?:\/\/\S+/gi,'').replace(/^[«"“]|[»"”.]+$/gu,'')
+    .replace(/\s+(?:on\s+)?\d{4}-\d{2}-\d{2}\s*$/u,'').trim();
+  if(title.length<3||title.length>140||/^(?:an? |the )?(?:event|conference|meeting|this|that|tomorrow)$|^(?:мероприятие|конференцию|встречу)$/iu.test(title))return;
+  return {title,date:message.match(/\b\d{4}-\d{2}-\d{2}\b/u)?.[0] ?? '',city:'',
+    upcoming:/going to|heading to|attend|иду|еду|собираюсь|пойти/iu.test(mention[0])};
+}

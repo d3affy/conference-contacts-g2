@@ -8,6 +8,7 @@ import historyActiveIcon from '@phosphor-icons/core/assets/fill/clock-counter-cl
 import settingsIcon from '@phosphor-icons/core/assets/regular/gear-six.svg?raw';
 import settingsActiveIcon from '@phosphor-icons/core/assets/fill/gear-six-fill.svg?raw';
 import prepIcon from '@phosphor-icons/core/assets/regular/calendar-check.svg?raw';
+import checkIcon from '@phosphor-icons/core/assets/regular/check.svg?raw';
 import calendarIcon from '@phosphor-icons/core/assets/regular/calendar-blank.svg?raw';
 import lumaIcon from '@phosphor-icons/core/assets/regular/calendar-dot.svg?raw';
 import googleCalendarLogo from './assets/brand/google-calendar.svg?raw';
@@ -26,7 +27,7 @@ import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
 import caretDownIcon from '@phosphor-icons/core/assets/regular/caret-down.svg?raw';
 import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
 import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
-import type { Bookmark,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProgrammeItem,Started,OpenTopic,TopicRef } from './beforehi-client';
+import type { Bookmark,BookmarkState,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProgrammeItem,Started,OpenTopic,TopicRef } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
@@ -102,6 +103,7 @@ let busy = '';
 let meetings:Meeting[] = [];
 let connections:Connection[] = [];
 let bookmarks:Bookmark[] = [];
+let eventBookmarks=new Map<string,BookmarkState>();
 let bookCursor:string|null = null;
 let history:History[] = [];
 let historyCursor:string|null = null;
@@ -289,6 +291,35 @@ function homeDate(stamp:Date,options:Intl.DateTimeFormatOptions,timeZone?:string
   catch {return stamp.toLocaleString('en',options);}
 }
 
+function eventMeta(event:NonNullable<Brief['answer']['event']>) {
+  const stamp=Date.parse(event.start);
+  const when=Number.isFinite(stamp)?homeDate(new Date(stamp),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},event.timezone):'';
+  return [when,event.city,'Luma'].filter(Boolean).join(' · ');
+}
+
+function upcomingAction(item:BookmarkState,event?:Brief['answer']['event']) {
+  if(!item.upcoming&&(!event||!(Date.parse(event.start)>=Date.now())))return '';
+  return action(item.upcoming?'Remove from Upcoming':'Add to Upcoming','event-upcoming',item.id,'quiet');
+}
+
+function eventCard(brief:Brief) {
+  const event=brief.answer.event!;
+  const item=eventBookmarks.get(event.id);
+  const canAdd=Date.parse(event.start)>=Date.now();
+  const disabled=busy?' disabled':'';
+  const saved=item?'<span class="event-card-menu"><button type="button" class="button secondary" data-action="list-actions" '+
+    'aria-expanded="false" aria-controls="list-actions-menu"'+disabled+'>'+icon(checkIcon)+'<span>Saved</span>'+icon(caretDownIcon)+
+    '</button><template>'+action('Remove from Saved','remove-card',item.id,'quiet danger')+'</template></span>':
+    action('Save','save',brief.id,'secondary',savedIcon);
+  const upcoming=item?.upcoming?'<span class="event-card-menu"><button type="button" class="button secondary" data-action="list-actions" '+
+    'aria-expanded="false" aria-controls="list-actions-menu"'+disabled+'>'+icon(prepIcon)+'<span>In Upcoming</span>'+icon(caretDownIcon)+
+    '</button><template>'+upcomingAction(item,event)+'</template></span>':item&&canAdd?
+    action('Add to Upcoming','event-upcoming',item.id,'primary',calendarIcon):'';
+  return '<div class="event-card"><button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+
+    '"'+disabled+'><span><strong>'+e(event.name)+'</strong><small>'+e(eventMeta(event))+'</small></span><span aria-hidden="true">›</span></button>'+
+    '<div class="event-card-actions'+(upcoming?' split':'')+'">'+saved+upcoming+'</div></div>';
+}
+
 function updateScrollFade(area:HTMLElement) {
   const remaining=Math.max(0,area.scrollHeight-area.clientHeight-area.scrollTop);
   area.classList.toggle('has-more',remaining>1);
@@ -310,8 +341,10 @@ function eventRow(card:HomeCard) {
   const details=[card.source,card.detail,homeDate(stamp,{hour:'numeric',minute:'2-digit'},card.timeZone)].filter(Boolean).join(' · ');
   const badge='<span class="home-date"><b>'+e(homeDate(stamp,{day:'numeric'},card.timeZone))+'</b>'+
     e(homeDate(stamp,{month:'short'},card.timeZone))+'</span>';
+  const bookmark=card.draft.context?.event_id&&eventBookmarks.get(card.draft.context.event_id);
   const menu=action('Use in chat','home-event',card.id,'quiet')+
     (card.eventUrl?link('Open event page',card.eventUrl):'')+
+    (bookmark&&bookmark.upcoming?upcomingAction(bookmark):'')+
     action('Copy event name','copy-event-name',card.id,'quiet');
   return listEntry(card.title,details,'home-event',card.id,badge,menu);
 }
@@ -352,7 +385,7 @@ function home() {
     icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':renderFollowups();
   return (emptyChat?'':'<div class="chat-head">'+pageHeading('Chat')+action('New chat','new-chat','','quiet')+'</div>')+
     (emptyChat?'<div class="chat-start">'+welcome+'</div>':'<div class="chat-feed">'+
-      (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn)).join('')+'</div>')+
+      (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn,{eventCard})).join('')+'</div>')+
     renderComposer(prompts,'Ask BeforeHi');
 }
 
@@ -467,7 +500,7 @@ function sourceEvents() {
     imports.set(url,connection);
     if(!events.has(url))events.set(url,{title:url.replace(/^https:\/\//,''),url,seen_at:''});
   }
-  if(!events.size)return empty('Luma events you add or look up will appear here.')+
+  if(!events.size)return empty('Luma events you import or add to Upcoming will appear here.')+
     action('Add Luma event','source-add','','secondary wide');
   return [...events.values()].map(event=>{
     const when=event.starts_at?homeDate(new Date(event.starts_at),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},event.timezone):'';
@@ -567,17 +600,18 @@ function settings() {
 }
 
 function bookRow(item:Bookmark) {
-  const subtitle=item.pinned?'Pinned':(item.brief.answer.outcome==='supported'?'Saved brief':'Partial brief');
+  const subtitle=item.event?eventMeta(item.event):item.pinned?'Pinned':(item.brief.answer.outcome==='supported'?'Saved brief':'Partial brief');
   const question=history.find(row=>row.brief.id===item.brief_id)?.question ??
     homeHistory.find(row=>row.brief.id===item.brief_id)?.question;
-  const kind=historyItemKind({brief:item.brief,question});
-  const menu=action(item.pinned?'Unpin':'Pin','pin',item.id,'quiet')+
+  const kind=item.event?'event':historyItemKind({brief:item.brief,question});
+  const menu=upcomingAction(item,item.event)+action(item.pinned?'Unpin':'Pin','pin',item.id,'quiet')+
     action('Remove from Saved','remove-card',item.id,'quiet danger');
-  return listEntry(item.brief.title,subtitle,'card',item.id,icon(contextIcons[kind]),menu);
+  return listEntry(item.event?.name ?? item.brief.title,subtitle,'card',item.id,icon(contextIcons[kind]),menu);
 }
 
 function historyRow(item:History) {
-  const saved=bookmarks.some(bookmark=>bookmark.brief_id===item.brief.id);
+  const saved=bookmarks.some(bookmark=>bookmark.brief_id===item.brief.id)||
+    Boolean(item.brief.answer.event&&eventBookmarks.has(item.brief.answer.event.id));
   const canSave=!saved&&(item.brief.answer.outcome==='supported'||item.brief.answer.outcome==='partial');
   const menu=action('Open brief','open-brief',item.brief.id,'quiet')+
     (canSave?action('Save brief','save',item.brief.id,'quiet'):'')+
@@ -642,11 +676,13 @@ function topicView() {
   const when=summary.starts_at?homeDate(new Date(summary.starts_at),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},summary.timezone):'';
   const meta=[when,summary.city,summary.source].filter(Boolean).join(' · ');
   const selectedId=topicRef?.kind==='brief'?topicRef.brief_id:undefined;
-  const saved=bookmarks.find(item=>item.brief_id===selectedId) ?? (brief&&bookmarks.find(item=>item.brief_id===brief.id));
+  const event=brief?.answer.event;
+  const saved=(event&&eventBookmarks.get(event.id)) ??
+    bookmarks.find(item=>item.brief_id===selectedId || item.brief_id===brief?.id);
   const details=answer&&(answer.facts?.length||answer.evidence.length||answer.conversation||answer.detail!==answer.hud)?
     action('Details & sources','topic-details','','quiet'):'';
   const source=summary.url?link(summary.source==='Luma'?'Open on Luma':'Open event page',summary.url):'';
-  const save=brief&&answer?.outcome!=='unavailable'?(saved?action(saved.pinned?'Unpin':'Pin','pin',saved.id,'quiet')+
+  const save=brief&&answer?.outcome!=='unavailable'?(saved?upcomingAction(saved,event)+action(saved.pinned?'Unpin':'Pin','pin',saved.id,'quiet')+
     action('Remove from Saved','remove-card',saved.id,'quiet danger'):action('Save brief','save',brief.id,'quiet')):'';
   const menu=details+source+save;
   const moreActions=menu?'<span><button class="list-entry-action" type="button" data-action="list-actions" aria-label="Brief actions" aria-expanded="false" aria-controls="list-actions-menu"'+
@@ -857,6 +893,8 @@ async function loadCards(more=false,apply=()=>true) {
   const page=await workflow.loadCards({cursor:more ? bookCursor ?? undefined : undefined});
   if(!apply())return;
   bookmarks=more?[...bookmarks,...page.items]:page.items;
+  if(!more)eventBookmarks=new Map((page.events ?? []).map(item=>[item.event_id,item]));
+  for(const item of page.items)if(item.event)eventBookmarks.set(item.event.id,item);
   bookCursor=page.next_cursor ?? null;
   tabLoadedAt.cards=Date.now();
 }
@@ -1019,8 +1057,10 @@ function openTopic(ref:TopicRef,origin:Tab,local:Omit<OpenTopic,'thread_id'>,ext
 
 function showBrief(brief:Brief,thread:string|undefined,origin:Tab=tab,extras?:TopicExtras,mirror=true,mode:TopicMode='brief') {
   const kind=extras?.demo?'event':historyItemKind({brief});
+  const event=brief.answer.event;
   return openTopic({kind:'brief',brief_id:brief.id,thread_id:thread ?? undefined},origin,
-    {brief,topic:{kind:kind==='question'?'brief':kind,title:brief.title}},extras,mirror,mode);
+    {brief,topic:event?{kind:'event',title:event.name,starts_at:event.start||undefined,city:event.city,source:'Luma',url:event.url,timezone:event.timezone}:
+      {kind:kind==='question'?'brief':kind,title:brief.title}},extras,mirror,mode);
 }
 
 function loseSession() {
@@ -1032,6 +1072,7 @@ function loseSession() {
   workflow.resetSession();
   ++homeContextRevision;
   homeEvents=[];homeHistory=[];homeScrollTop=0;
+  eventBookmarks.clear();
   sessionStorage.removeItem(sessionKey);
   token='';
   signed=false;
@@ -1481,13 +1522,23 @@ root.addEventListener('click',event=>{
     }
     else if (kind==='save') {
       await workflow.saveCard(id);await loadCards();notice='Card saved.';
-    } else if (kind==='pin') {
-      const item=bookmarks.find(row=>row.id===id);
+    } else if (kind==='pin'||kind==='event-upcoming') {
+      const item=bookmarks.find(row=>row.id===id) ?? [...eventBookmarks.values()].find(row=>row.id===id);
       if(item) {
-        await request('/bookmarks/'+item.id,'PATCH',{pinned:!item.pinned},{'if-match':'"'+item.version+'"'});
-        await loadCards();notice=item.pinned?'Card unpinned.':'Card pinned.';
+        const change=kind==='pin'?{pinned:!item.pinned}:{upcoming:!item.upcoming};
+        try {await request('/bookmarks/'+item.id,'PATCH',change,{'if-match':'"'+item.version+'"'});}
+        catch(err) {
+          if(err instanceof BeforehiError&&(err.status===412||err.status===404))await Promise.all([loadCards(),loadHomeContext()]);
+          throw err;
+        }
+        await Promise.all([loadCards(),kind==='event-upcoming'?loadHomeContext():undefined]);
+        notice=kind==='pin'?(item.pinned?'Card unpinned.':'Card pinned.'):
+          (item.upcoming?'Removed from Upcoming.':'Added to Upcoming.');
       }
-    } else if (kind==='remove-card') { await request('/bookmarks/'+id,'DELETE');await loadCards();notice='Card removed.'; }
+    } else if (kind==='remove-card') {
+      await request('/bookmarks/'+id,'DELETE');
+      await Promise.all([loadCards(),loadHomeContext()]);notice='Card removed.';
+    }
     else if (kind==='clear-history' && window.confirm('Delete all question history? Saved cards will stay.')) {
       await request('/history','DELETE');resetChat();homeHistory=[];
       await Promise.all([loadHistory(),loadHomeContext()]);notice='History deleted.';
@@ -1580,7 +1631,7 @@ async function followGlasses(route:GlassesRoute) {
       const session=await request<{linked:boolean}>('/session');
       if(revision!==tabRevision)return;
       if(session.linked!==pluginLinked) {
-        resetChat();topicDrafts.clear();history=[];historyCursor=null;bookmarks=[];bookCursor=null;
+        resetChat();topicDrafts.clear();history=[];historyCursor=null;bookmarks=[];bookCursor=null;eventBookmarks.clear();
         homeEvents=[];homeHistory=[];tabLoadedAt={};tab='home';pluginPairing=undefined;
         await Promise.all([refresh(),loadCards(),loadHomeContext()]);
         if(revision!==tabRevision)return;

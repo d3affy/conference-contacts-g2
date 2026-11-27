@@ -12,18 +12,6 @@ export async function listHomeEvents(db: Pool, owner: string) {
       WHERE j.owner=$1 AND j.kind='event' AND j.state IN ('done','partial') AND j.input ? 'eventUrl'
         AND (j.connection_id IS NULL OR ${grantActive})
       ORDER BY j.created_at DESC LIMIT 20
-    ), lookups AS (
-      (SELECT s.event_id, COALESCE(s.completed_at,s.created_at) AS seen_at
-       FROM searches s JOIN account_installations a ON a.installation_id=s.owner
-       WHERE a.account_id=$1 AND s.status='done' AND s.event_id IS NOT NULL
-       ORDER BY seen_at DESC LIMIT 20)
-      UNION ALL
-      (SELECT j.input->'chat'->'context'->>'event_id' AS event_id, j.created_at AS seen_at
-       FROM work_jobs j LEFT JOIN connections c ON c.id=j.connection_id AND c.owner=j.owner
-       WHERE j.owner=$1 AND j.kind='brief' AND j.state IN ('done','partial')
-         AND j.input->'chat'->'context'->>'event_id' IS NOT NULL
-         AND (j.connection_id IS NULL OR ${grantActive})
-       ORDER BY seen_at DESC LIMIT 20)
     )
     SELECT COALESCE(known.id,legacy.id) AS event_id,COALESCE(known.info,legacy.info) AS info,b.title,i.url,i.seen_at
     FROM imports i
@@ -34,7 +22,10 @@ export async function listHomeEvents(db: Pool, owner: string) {
     ) legacy ON true
     LEFT JOIN briefs b ON b.id::text=i.brief_id AND b.owner=$1
     UNION ALL
-    SELECT e.id,e.info,NULL,e.info->>'url',l.seen_at FROM lookups l JOIN events e ON e.id=l.event_id
+    SELECT e.id,e.info,NULL,e.info->>'url',b.saved_at FROM bookmarks b
+    JOIN events e ON e.id=b.event_id JOIN briefs r ON r.id=b.brief_id AND r.owner=b.owner
+    LEFT JOIN connections c ON c.id=r.connection_id
+    WHERE b.owner=$1 AND b.upcoming AND (r.connection_id IS NULL OR (c.owner=$1 AND ${grantActive}))
     ORDER BY seen_at DESC`,[owner]);
 
   const items = new Map();
@@ -47,5 +38,5 @@ export async function listHomeEvents(db: Pool, owner: string) {
       starts_at:row.info?.start,ends_at:row.info?.end,seen_at:row.seen_at,
     });
   }
-  return {items:[...items.values()].slice(0,16)};
+  return {items:[...items.values()]};
 }

@@ -91,6 +91,13 @@ async function briefTopic(c:PoolClient,owner:string,ref:BriefRef):Promise<Descri
     OR EXISTS(SELECT 1 FROM topic_threads x WHERE x.owner=t.owner AND x.thread_id=t.id AND x.context->>'brief_id'=$3::text))`,[owner,origin,selected.id])).rowCount)
     throw problem(404,'Conversation not found for this brief.');
 
+  if(selected.answer.event) {
+    const source=await eventTopic(c,{kind:'event',event_id:selected.answer.event.id});
+    const conflicting=origin&&(await c.query(`SELECT 1 FROM topic_threads
+      WHERE owner=$1 AND thread_id=$2 AND (topic_kind<>'event' OR topic_key<>$3)`,[owner,origin,source.key])).rowCount;
+    return {...source,brief:selected,thread:conflicting?undefined:origin};
+  }
+
   const existing=(await c.query<Binding>(`SELECT x.* FROM topic_threads x
     LEFT JOIN work_jobs j ON j.id=x.overview_job_id AND j.owner=x.owner
     WHERE x.owner=$1 AND (x.thread_id=$2 OR j.result->>'brief_id'=$3 OR x.context->>'brief_id'=$3)
@@ -182,12 +189,20 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
   const request=fields(value),ref=topicRef(request.ref);
   return transaction(db,async c=>{
     await lockPrincipal(c,p);
-    const source=ref.kind==='event'?await eventTopic(c,ref):ref.kind==='meeting'?await meetingTopic(c,p.account,ref.meeting_id):
+    let source=ref.kind==='event'?await eventTopic(c,ref):ref.kind==='meeting'?await meetingTopic(c,p.account,ref.meeting_id):
       ref.kind==='recommendation'?await recommendationTopic(c,p.account,ref):await briefTopic(c,p.account,ref);
     const {topic,key,context}=source;
     const binding=(await c.query<Binding>(`SELECT * FROM topic_threads WHERE owner=$1 AND topic_kind=$2 AND topic_key=$3`,
       [p.account,topic.kind,key])).rows[0] ?? (source.thread?(await c.query<Binding>(
         'SELECT * FROM topic_threads WHERE owner=$1 AND thread_id=$2',[p.account,source.thread])).rows[0]:undefined);
+    if(!binding&&ref.kind!=='brief'&&context.event_id) {
+      const saved=(await c.query<{brief_id:string}>('SELECT brief_id FROM bookmarks WHERE owner=$1 AND event_id=$2',
+        [p.account,context.event_id])).rows[0];
+      if(saved) {
+        const descriptor=await briefTopic(c,p.account,{kind:'brief',brief_id:saved.brief_id});
+        if(descriptor.brief?.answer.outcome!=='unavailable'&&descriptor.topic.kind==='event'&&descriptor.key===key)source=descriptor;
+      }
+    }
     const thread=binding?.thread_id ?? source.thread ?? randomUUID();
     if(!binding) {
       await c.query('INSERT INTO threads(id,owner,subject,brief_id) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING',

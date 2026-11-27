@@ -5,6 +5,8 @@ import type { Principal } from './accounts.ts';
 import { transaction } from './db.ts';
 import { idField, problem } from './input.ts';
 import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
+import { lumaUrl } from './luma.ts';
+import type { EventInfo } from './types.ts';
 
 type Queryable = Pool | PoolClient;
 export type Evidence = { id: string; claim_id: string; url: string; label: string; observed_at: string; excerpt?: string };
@@ -21,6 +23,7 @@ export type Answer = {
   intent?:FollowupIntent;
   contact?: { url: string; label: string };
   recommendations?: { meetings:ProgrammeItem[]; talks:ProgrammeItem[] };
+  event?:EventInfo;
   topic_context?: {kind:'person'|'talk'; source?:string};
 };
 export type Brief = { id: string; subject: string; title: string; answer: Answer; created_at: Date; thread_id?:string };
@@ -98,13 +101,20 @@ export async function saveBookmark(db: Pool, p: Principal, brief: string, key: s
   return transaction(db, async c => {
     await lockPrincipal(c, p);
     return receipt(c, p.account, 'save', key, { brief_id: brief }, async () => {
-      const accessible = await c.query(`SELECT 1 FROM briefs b LEFT JOIN connections c ON c.id=b.connection_id
+      const accessible = await c.query<{event_id:string|null}>(`SELECT COALESCE(b.answer->'event'->>'id',(
+          SELECT e.id FROM work_jobs j JOIN events e ON e.id=COALESCE(j.result->>'event_id',j.input->'chat'->'context'->>'event_id')
+          WHERE j.owner=b.owner AND j.result->>'brief_id'=b.id::text AND j.state IN ('done','partial')
+            AND (j.kind='event' OR j.input ? 'topic_overview') AND e.info->>'url' ~ '^https://(luma[.]com|lu[.]ma)/'
+          ORDER BY j.created_at DESC LIMIT 1
+        )) AS event_id FROM briefs b LEFT JOIN connections c ON c.id=b.connection_id
         WHERE b.owner=$1 AND b.id=$2 AND (b.connection_id IS NULL OR (c.owner=$1 AND ${grantActive}))`, [p.account, brief]);
       if (!accessible.rowCount) throw problem(404, 'Brief not found.');
-      const inserted = await c.query(`INSERT INTO bookmarks(id,owner,brief_id) VALUES($1,$2,$3)
-        ON CONFLICT(owner,brief_id) DO NOTHING RETURNING id,saved_at`, [randomUUID(), p.account, brief]);
+      const {event_id:event}=accessible.rows[0];
+      const inserted = await c.query(`INSERT INTO bookmarks(id,owner,brief_id,event_id) VALUES($1,$2,$3,$4)
+        ON CONFLICT DO NOTHING RETURNING id,saved_at`, [randomUUID(), p.account, brief,event]);
       if (inserted.rowCount) await c.query('UPDATE accounts SET bookmark_revision=bookmark_revision+1 WHERE id=$1', [p.account]);
-      const row = inserted.rows[0] ?? (await c.query('SELECT id,saved_at FROM bookmarks WHERE owner=$1 AND brief_id=$2', [p.account, brief])).rows[0];
+      const row = inserted.rows[0] ?? (await c.query(`SELECT id,saved_at FROM bookmarks WHERE owner=$1 AND (brief_id=$2 OR event_id=$3)
+        ORDER BY (brief_id=$2) DESC LIMIT 1`, [p.account, brief,event])).rows[0];
       return { bookmark_id: row.id as string, saved_at: (row.saved_at as Date).toISOString() };
     });
   });
@@ -117,14 +127,20 @@ export async function listBookmarks(db: Pool, owner: string, limit: number, valu
     const revision = (await c.query<{bookmark_revision: string}>('SELECT bookmark_revision FROM accounts WHERE id=$1', [owner])).rows[0].bookmark_revision;
     if (cursor && cursor.revision !== revision) throw problem(409, 'Saved cards changed. Reload the first page.');
     if (cursor && typeof cursor.pinned !== 'boolean') throw problem(400, 'Invalid page cursor.');
-    const r = await c.query(`SELECT id,brief_id,pinned,version,saved_at,saved_at::text AS precise_at FROM bookmarks
-      WHERE owner=$1 AND ($2::timestamptz IS NULL OR (pinned,saved_at,id)<($3::boolean,$2::timestamptz,$4::uuid))
-      ORDER BY pinned DESC,saved_at DESC,id DESC LIMIT $5`, [owner, cursor?.at, cursor?.pinned, cursor?.id, limit + 1]);
+    const r = await c.query(`SELECT b.id,b.brief_id,b.pinned,b.upcoming,b.version,b.saved_at,b.saved_at::text AS precise_at,e.info AS event
+      FROM bookmarks b LEFT JOIN events e ON e.id=b.event_id
+      WHERE b.owner=$1 AND ($2::timestamptz IS NULL OR (b.pinned,b.saved_at,b.id)<($3::boolean,$2::timestamptz,$4::uuid))
+      ORDER BY b.pinned DESC,b.saved_at DESC,b.id DESC LIMIT $5`, [owner, cursor?.at, cursor?.pinned, cursor?.id, limit + 1]);
     const rows = r.rows.slice(0, limit);
     const items = [];
-    for (const { precise_at, ...row } of rows) items.push({ ...row, brief: await briefView(c, owner, row.brief_id) });
+    for (const { precise_at, event, ...row } of rows) {
+      const brief=await briefView(c,owner,row.brief_id);
+      items.push({...row,brief,event:brief.answer.outcome==='unavailable'||brief.answer.missing.includes('evidence')?undefined:event ?? undefined});
+    }
+    const events=cursor?undefined:(await c.query(`SELECT id,brief_id,event_id,upcoming,pinned,version
+      FROM bookmarks WHERE owner=$1 AND event_id IS NOT NULL`,[owner])).rows;
     const last = rows.at(-1);
-    return { items, next_cursor: r.rows.length > limit ? encodeCursor({ id: last.id, at: last.precise_at, pinned: last.pinned, revision }) : null };
+    return { items,events,next_cursor: r.rows.length > limit ? encodeCursor({ id: last.id, at: last.precise_at, pinned: last.pinned, revision }) : null };
   });
 }
 
@@ -135,16 +151,24 @@ export function bookmarkVersion(value: unknown) {
   return Number(match[1]);
 }
 
-export async function pinBookmark(db: Pool, p: Principal, id: string, pinned: boolean, version: number) {
+export async function updateBookmark(db: Pool, p: Principal, id: string, change:{pinned?:boolean;upcoming?:boolean}, version: number) {
   return transaction(db, async c => {
     await lockPrincipal(c, p);
-    const found = await c.query<{id: string; version: number; pinned: boolean}>(
-      'SELECT id,version,pinned FROM bookmarks WHERE owner=$1 AND id=$2 FOR UPDATE', [p.account, id]);
+    const found = await c.query<{id:string;version:number;pinned:boolean;upcoming:boolean;event:EventInfo|null;visible:boolean}>(
+      `SELECT b.id,b.version,b.pinned,b.upcoming,e.info AS event,(r.connection_id IS NULL OR (c.owner=$1 AND ${grantActive})) AS visible
+      FROM bookmarks b JOIN briefs r ON r.id=b.brief_id AND r.owner=b.owner
+      LEFT JOIN events e ON e.id=b.event_id LEFT JOIN connections c ON c.id=r.connection_id
+      WHERE b.owner=$1 AND b.id=$2 FOR UPDATE OF b`, [p.account, id]);
     const bookmark = found.rows[0];
     if (!bookmark) throw problem(404, 'Saved card not found.');
     if (bookmark.version !== version) throw problem(412, 'Saved card changed. Refresh and try again.');
-    if (bookmark.pinned === pinned) return bookmark;
-    const updated = await c.query('UPDATE bookmarks SET pinned=$3,version=version+1 WHERE owner=$1 AND id=$2 RETURNING id,pinned,version', [p.account, id, pinned]);
+    const pinned=change.pinned ?? bookmark.pinned;
+    const upcoming=change.upcoming ?? bookmark.upcoming;
+    if (bookmark.pinned===pinned && bookmark.upcoming===upcoming)return {id,pinned,upcoming,version};
+    if (upcoming&&!bookmark.upcoming&&(!bookmark.visible||!lumaUrl(bookmark.event?.url ?? '')||
+      !(Date.parse(bookmark.event?.start ?? '')>=Date.now())))throw problem(409,'Only a verified future event can be added to Upcoming.');
+    const updated = await c.query(`UPDATE bookmarks SET pinned=$3,upcoming=$4,version=version+1
+      WHERE owner=$1 AND id=$2 RETURNING id,pinned,upcoming,version`, [p.account,id,pinned,upcoming]);
     await c.query('UPDATE accounts SET bookmark_revision=bookmark_revision+1 WHERE id=$1', [p.account]);
     return updated.rows[0];
   });

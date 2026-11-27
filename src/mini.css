@@ -542,6 +542,14 @@ small { display: block; color: var(--hint); line-height: 1.25; margin-top: 4px; 
   background: color-mix(in srgb, var(--accent) 8%, var(--panel)); color: var(--ink); border: 1px solid var(--stroke);
   border-radius: 12px; padding: 10px 13px; min-height: 56px; overflow-wrap: anywhere; }
 .inline-card > span:last-child { color: var(--link); font-size: 1.35rem; }
+.event-card { display: grid; gap: 8px; }
+.event-card .inline-card strong { font-family: var(--display-font); }
+.event-card-actions { display: grid; gap: 8px; }
+.event-card-actions.split { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+.event-card-actions .button { display: flex; width: 100%; align-items: center; justify-content: center; gap: 6px;
+  padding-inline: 8px; text-align: center; }
+.event-card-menu { display: flex; min-width: 0; }
+.event-card-actions .inline-icon { flex: none; width: 15px; height: 15px; }
 .chat-options { display: grid; gap: 8px; }
 .chat-option { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 textarea, select { width: 100%; min-width: 0; color: var(--ink); background: var(--panel); padding: 9px 12px;
