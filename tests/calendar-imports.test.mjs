@@ -29,9 +29,9 @@ test('CSV preserves approved professional metadata and drops private registratio
 
 test('only Telegram color tokens and safe source links reach the renderer',()=>{
   assert.deepEqual(themeTokens({bg_color:'#ffffff',button_color:'#504ec8',accent_text_color:'red; background: url(example)'}),
-    [['--tg-theme-bg-color','#ffffff'],['--tg-theme-button-color','#504ec8']]);
+    [['--app-theme-bg-color','#ffffff'],['--app-theme-button-color','#504ec8']]);
   assert.deepEqual(themeTokens({bg_color:'#15191a',button_color:'#d8a238'}),
-    [['--tg-theme-bg-color','#15191a'],['--tg-theme-button-color','#d8a238']]);
+    [['--app-theme-bg-color','#15191a'],['--app-theme-button-color','#d8a238']]);
   assert.equal(safeHref('javascript:alert(1)'),'');
   assert.equal(safeHref('https://user:pw@example.test/'),'');
   assert.equal(escapeHtml('<a x="y">'), '&lt;a x=&quot;y&quot;&gt;');

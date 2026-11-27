@@ -8,23 +8,29 @@ import historyActiveIcon from '@phosphor-icons/core/assets/fill/clock-counter-cl
 import settingsIcon from '@phosphor-icons/core/assets/regular/gear-six.svg?raw';
 import settingsActiveIcon from '@phosphor-icons/core/assets/fill/gear-six-fill.svg?raw';
 import prepIcon from '@phosphor-icons/core/assets/regular/calendar-check.svg?raw';
+import calendarIcon from '@phosphor-icons/core/assets/regular/calendar-blank.svg?raw';
+import lumaIcon from '@phosphor-icons/core/assets/regular/calendar-dot.svg?raw';
+import fileIcon from '@phosphor-icons/core/assets/regular/file-text.svg?raw';
+import closeIcon from '@phosphor-icons/core/assets/regular/x.svg?raw';
+import rightIcon from '@phosphor-icons/core/assets/regular/caret-right.svg?raw';
 import eventIcon from '@phosphor-icons/core/assets/regular/users-three.svg?raw';
-import talkIcon from '@phosphor-icons/core/assets/regular/presentation-chart.svg?raw';
+import briefIcon from '@phosphor-icons/core/assets/regular/book-open.svg?raw';
 import personIcon from '@phosphor-icons/core/assets/regular/user-focus.svg?raw';
 import moreIcon from '@phosphor-icons/core/assets/regular/dots-three.svg?raw';
 import sendIcon from '@phosphor-icons/core/assets/regular/paper-plane-tilt.svg?raw';
 import microphoneIcon from '@phosphor-icons/core/assets/regular/microphone.svg?raw';
 import stopIcon from '@phosphor-icons/core/assets/fill/stop-fill.svg?raw';
 import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
+import caretDownIcon from '@phosphor-icons/core/assets/regular/caret-down.svg?raw';
 import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
 import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
-import type { Bookmark,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,Started,OpenTopic,TopicRef } from './beforehi-client';
+import type { Bookmark,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProgrammeItem,Started,OpenTopic,TopicRef } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
-import { applyTheme,escapeHtml as e,safeHref } from './mini-ui';
-import type { TelegramAppearance,Theme } from './mini-ui';
-import { evidenceLink,recommendationList,renderChatTurn } from './chat-ui';
+import { applyTheme,escapeHtml as e,parseThemeMode,safeHref } from './mini-ui';
+import type { TelegramAppearance,Theme,ThemeMode } from './mini-ui';
+import { briefFacts,recommendationList,renderChatTurn } from './chat-ui';
 import { chatHome,historyItemKind } from './chat-home';
 import type { HomeCard } from './chat-home';
 import { createPhoneVoice } from './phone-voice';
@@ -32,6 +38,7 @@ import { dictationCancelProgress,dictationZone } from './dictation-gesture';
 
 type Telegram = TelegramAppearance & {
   initData:string;themeParams?:Theme;ready():void;expand():void;
+  SettingsButton?:{isVisible:boolean;show():void;hide():void};
   onEvent?(type:string,callback:()=>void):void;openLink?(url:string):void;
 };
 const plugin=connectPluginHost();
@@ -41,6 +48,7 @@ const screen = root.querySelector<HTMLElement>('.mini-screen')!;
 const dock = root.querySelector<HTMLElement>('.tab-dock')!;
 const dockGlow = root.querySelector<HTMLElement>('.dock-glow')!;
 const listMenu = root.querySelector<HTMLElement>('#list-actions-menu')!;
+const bottomSheet = root.querySelector<HTMLDialogElement>('.bottom-sheet')!;
 const feedback = root.querySelector<HTMLElement>('.mini-feedback')!;
 const feedbackStatus = feedback.querySelector<HTMLElement>('.feedback-status')!;
 const feedbackError = feedback.querySelector<HTMLElement>('.feedback-error')!;
@@ -49,6 +57,9 @@ const bot = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? '');
 const botLink = /^[a-z0-9_]{5,32}$/i.test(bot) ? 'https://t.me/' + bot : '';
 const sessionKey = 'beforehi:telegram-session';
 const launchKey = 'beforehi:telegram-launch';
+const themeKey = 'beforehi:appearance';
+let themeMode:ThemeMode='telegram';
+try {themeMode=parseThemeMode(localStorage.getItem(themeKey));} catch {}
 type Tab = 'home'|'history'|'cards'|'settings';
 const tabs = [
   { id: 'home', label: 'Chat', icon: chatIcon, activeIcon: chatActiveIcon },
@@ -105,18 +116,22 @@ let chatDraft='';
 let chatDraftContext:{text:string;context:ChatContext}|undefined;
 let topic:OpenTopic|undefined;
 let topicRef:TopicRef|undefined;
-type TopicPanel='meetings'|'talks';
-type TopicReturn={value:OpenTopic;ref:TopicRef;panel?:TopicPanel;scroll:number;people:EventPerson[];
-  demo:boolean;mirror:boolean;problem:string;loading:boolean};
+type TopicMode='brief'|'ask';
+type RecommendationGroup='meetings'|'talks';
+type TopicExtras={people?:EventPerson[];demo?:boolean;note?:string};
+type TopicReturn={value:OpenTopic;ref:TopicRef;mode:TopicMode;scrolls:Partial<Record<TopicMode,number>>;
+  expanded:Set<RecommendationGroup>;disclosures:Set<string>;extras:TopicExtras;
+  mirror:boolean;problem:string;loading:boolean};
 const topicOrigins:{tab:Tab;thread?:string;turns:ChatTurn[];cursor:string|null;draft:string;
   context:typeof chatDraftContext;scroll:number;topic?:TopicReturn}[]=[];
 const topicDrafts=new Map<string,string>();
 let topicProblem='';
 let topicLoading=false;
-let topicScrollTop=0;
-let topicPeople:EventPerson[]=[];
-let topicDemo=false;
-let topicPanel:TopicPanel|undefined;
+let topicMode:TopicMode='brief';
+let topicScrolls:TopicReturn['scrolls']={};
+let topicExpanded:TopicReturn['expanded']=new Set();
+let topicDisclosures:TopicReturn['disclosures']=new Set();
+let topicExtras:TopicExtras={};
 let topicRevision=0;
 let topicWatch:AbortController|undefined;
 let showTopicOnGlasses=false;
@@ -128,7 +143,7 @@ let scrollChat=false;
 let listMenuTrigger:HTMLButtonElement|undefined;
 let displayedFeedback='';
 let feedbackTimer:number|undefined;
-let renderedPage:{key:string;depth:number;tabIndex:number;panel?:TopicPanel}|undefined;
+let renderedPage:{key:string;depth:number;tabIndex:number;mode?:TopicMode}|undefined;
 let pageMotion:Animation|undefined;
 const reducedMotion=window.matchMedia('(prefers-reduced-motion: reduce)');
 const navigationMotion={duration:200,easing:'cubic-bezier(.2,.7,.2,1)'};
@@ -138,6 +153,7 @@ type HeldDictation={pointerId:number;start:{x:number;y:number};bounds:DOMRect;
 let heldDictation:HeldDictation|undefined;
 let voiceLocked=false;
 let voiceHint='';
+let voicePromptsExpanded=false;
 
 async function request<T>(path:string,method='GET',data?:unknown,extra?:Record<string,string>) {
   if(!plugin)return beforehiRequest<T>(base,token,path,method,data,extra);
@@ -159,6 +175,9 @@ const phoneVoice=createPhoneVoice(async (wav,signal)=>{
     throw err;
   }
 },state=>{
+  if(state.phase==='opening') {
+    voicePromptsExpanded=Boolean(screen.querySelector('.composer textarea:focus, .chat-suggestions:focus-within'));
+  } else if(state.phase==='idle')voicePromptsExpanded=false;
   if(state.phase==='idle'||state.phase==='transcribing') {
     clearHeldDictation();
     voiceLocked=false;
@@ -256,6 +275,7 @@ function setupView() {
 
 const homeContext = () => chatHome(meetings,homeEvents,homeHistory);
 const icon = (svg:string) => '<span class="inline-icon" aria-hidden="true">'+svg+'</span>';
+const selectControl = (select:string) => '<span class="select-control">'+select+icon(caretDownIcon)+'</span>';
 const contextIcons = {person:personIcon,event:eventIcon,meeting:prepIcon,question:chatIcon};
 
 function homeDate(stamp:Date,options:Intl.DateTimeFormatOptions,timeZone?:string) {
@@ -333,6 +353,7 @@ function syncComposer() {
   const timer=controls.querySelector<HTMLElement>('.voice-timer')!;
   const cancel=controls.querySelector<HTMLButtonElement>('.voice-cancel')!;
   const prompts=controls.querySelector<HTMLElement>('.chat-prompt-list');
+  const suggestions=prompts?.querySelector<HTMLElement>('.chat-suggestions');
   const notice=controls.querySelector<HTMLElement>('.voice-notice')!;
   const {phase,seconds,error:voiceError}=phoneVoice.state();
   const active=phase!=='idle';
@@ -353,7 +374,9 @@ function syncComposer() {
     (mode==='send'&&turns.some(pendingTurn));
   field.inert=active;
   field.readOnly=active;
-  if(prompts)prompts.inert=active||field.value.length>0;
+  if(prompts)prompts.inert=field.value.length>0;
+  controls.toggleAttribute('data-voice-prompts-expanded',active&&voicePromptsExpanded);
+  if(suggestions)suggestions.inert=active;
   feedback.inert=!active;
   feedback.style.setProperty('--voice-cancel-progress',String(heldDictation?.cancelProgress??0));
   form.toggleAttribute('data-voice-discard',cancelZone);
@@ -378,13 +401,114 @@ function syncComposer() {
   if(notice.textContent!==message)notice.textContent=message;
 }
 
+function sourceMenu(title:string,actions:string) {
+  return '<button class="list-entry-action" type="button" data-action="list-actions" aria-expanded="false" aria-controls="list-actions-menu"'+
+    ' aria-label="'+e('More actions for '+title)+'"'+(busy?' disabled':'')+'>'+icon(moreIcon)+'</button><template>'+actions+'</template>';
+}
+
+function sourceLabel(title:string,subtitle:string,svg:string) {
+  return icon(svg)+'<span class="row-copy"><strong>'+e(title)+'</strong><small>'+e(subtitle)+'</small></span>';
+}
+
+function sourcesSettings() {
+  const google=currentConnection('google_calendar');
+  const calendar=sourceLabel('Google Calendar',google?'Connected · Read-only':'Read-only',calendarIcon);
+  const googleActions=google?sourceMenu('Google Calendar',action('Reconnect','calendar','','quiet')+
+    action('Disconnect','disconnect',google.id,'quiet danger')):action('Connect','calendar','','quiet');
+  const files=connections.filter(item=>item.provider!=='google_calendar'&&item.provider!=='luma').map(item=>{
+    const name=({ics:'Calendar file',program:'Imported programme',organizer_csv:'Organizer roster'} as Record<string,string>)[item.provider]
+      ?? 'Connected source';
+    return '<div class="source-row">'+sourceLabel(name,item.coverage.replaceAll('_',' '),fileIcon)+
+      sourceMenu(name,action('Remove','disconnect',item.id,'quiet danger'))+'</div>';
+  }).join('');
+  return '<section class="group sources-group" aria-labelledby="sources-heading"><h2 id="sources-heading">Sources</h2>'+
+    '<div class="panel sources-list"><div class="source-row">'+calendar+googleActions+'</div>'+
+    '<button type="button" class="source-row source-select" data-action="source-events" aria-haspopup="dialog"'+(busy?' disabled':'')+'>'+
+    sourceLabel('Luma','Public events',lumaIcon)+icon(rightIcon)+'</button>'+files+'</div>'+
+    '<button type="button" class="button source-add" data-action="source-add" aria-haspopup="dialog"'+(busy?' disabled':'')+'>+ Add source</button></section>';
+}
+
+function sourceEvents() {
+  const events=new Map(homeEvents.map(event=>[event.url,event]));
+  const imports=new Map<string,Connection>();
+  for(const connection of connections) {
+    const url=connection.provider==='luma'&&connection.luma_url&&safeHref(connection.luma_url);
+    if(!url)continue;
+    imports.set(url,connection);
+    if(!events.has(url))events.set(url,{title:url.replace(/^https:\/\//,''),url,seen_at:''});
+  }
+  if(!events.size)return empty('Luma events you add or look up will appear here.')+
+    action('Add Luma event','source-add','','secondary wide');
+  return [...events.values()].map(event=>{
+    const when=event.starts_at?homeDate(new Date(event.starts_at),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},event.timezone):'';
+    const info=[event.city,when].filter(Boolean).join(' · ');
+    const imported=imports.get(event.url);
+    return '<div class="source-event-row">'+row(event.title,info,'source-event',event.url)+
+      (imported?'<button class="button quiet danger" type="button" data-action="disconnect" data-id="'+e(imported.id)+
+        '" aria-label="'+e('Remove import for '+event.title)+'">Remove import</button>':'')+'</div>';
+  }).join('');
+}
+
+function setSourceMode(mode:'luma'|'file') {
+  error='';
+  for(const form of bottomSheet.querySelectorAll<HTMLFormElement>('.form'))form.hidden=form.dataset.form!==mode;
+  for(const button of bottomSheet.querySelectorAll<HTMLButtonElement>('[data-action="source-mode"]'))
+    button.setAttribute('aria-pressed',String(button.dataset.id===mode));
+}
+
+function syncBottomSheet() {
+  if(!bottomSheet.open)return;
+  if(bottomSheet.dataset.topic) {
+    if(!signed||bottomSheet.dataset.topic!==JSON.stringify(topicRef))bottomSheet.close();
+    return;
+  }
+  if(!ready||!signed||setup||tab!=='settings'||topic) {bottomSheet.close();return;}
+  const events=bottomSheet.querySelector<HTMLElement>('.source-events');
+  if(events)events.innerHTML=sourceEvents();
+  for(const control of bottomSheet.querySelectorAll<HTMLButtonElement|HTMLInputElement>('button,input'))control.disabled=Boolean(busy);
+  const status=bottomSheet.querySelector<HTMLElement>('.bottom-sheet-status')!;
+  status.textContent=error||busy;
+  status.classList.toggle('bottom-sheet-error',Boolean(error));
+}
+
+function showBottomSheet(title:string,content:string,topicKey='') {
+  bottomSheet.dataset.topic=topicKey;
+  bottomSheet.innerHTML='<div class="bottom-sheet-content"><div class="bottom-sheet-handle" aria-hidden="true"></div>'+
+    '<div class="bottom-sheet-header"><h2 id="bottom-sheet-title">'+e(title)+'</h2>'+
+    '<button type="button" class="list-entry-action" data-action="sheet-close" aria-label="Close" autofocus>'+icon(closeIcon)+'</button></div>'+
+    content+'</div>';
+  if(!bottomSheet.open)bottomSheet.showModal();
+  else bottomSheet.querySelector<HTMLElement>('[autofocus]')?.focus({preventScroll:true});
+}
+
+function openSourceSheet(view:'add'|'events') {
+  error='';notice='';renderFeedback();
+  const adding=view==='add';
+  showBottomSheet(adding?'Add source':'Luma events',(adding?'<div class="topic-switcher" role="group" aria-label="Source type">'+
+      '<button type="button" data-action="source-mode" data-id="luma" aria-controls="source-luma-form">Luma link</button>'+
+      '<button type="button" data-action="source-mode" data-id="file" aria-controls="source-file-form">Import file</button></div>'+
+      '<div id="source-luma-form">'+form('luma','<label for="source-url">Public event link</label>'+
+        '<input id="source-url" name="url" type="url" autocomplete="off" spellcheck="false" placeholder="https://luma.com/…" maxlength="400" required>',
+        'Add event')+'</div><div id="source-file-form">'+form('file','<label for="source-file">Calendar or programme file</label>'+
+        '<input id="source-file" name="file" type="file" accept=".ics,.csv" required><small>.ics or .csv · Up to 1 MB</small>'+
+        '<label class="check"><input name="confirmed" type="checkbox" required> I can use this file in my personal workspace</label>',
+        'Import file')+'</div>':'<div class="source-events"></div>')+
+    '<p class="bottom-sheet-status" role="status"></p>');
+  if(adding)setSourceMode('luma');
+  syncBottomSheet();
+}
+
 function settings() {
   const historySettings=structure('History','<div class="setting"><div><strong>Delete question history</strong><small>Saved cards stay available.</small></div>' +
     action('Clear','clear-history','','quiet danger') + '</div>');
   const heading=pageHeading('Settings','Manage your profile, sources, and glasses.');
+  const appearance=structure('Appearance','<div class="setting theme-setting"><div><label for="appearance-theme"><strong>Theme</strong></label>'+
+    '<small>Applies on this device.</small></div>'+selectControl('<select id="appearance-theme">'+
+    [['telegram',plugin?'System':'Telegram'],['light','BeforeHi Light'],['dark','BeforeHi Dark']].map(([value,label])=>
+      '<option value="'+value+'"'+(themeMode===value?' selected':'')+'>'+label+'</option>').join('')+'</select>')+'</div>');
   if(plugin) {
     const code=pluginPairing?.code;
-    return heading+structure('Telegram','<div class="setting"><div><strong>'+(pluginLinked?'Telegram linked':'Link Telegram')+
+    return heading+appearance+structure('Telegram','<div class="setting"><div><strong>'+(pluginLinked?'Telegram linked':'Link Telegram')+
       '</strong><small>'+(code?'Enter this code in the Telegram Mini App settings.':
       'Manage your profile and connected sources in Telegram.')+'</small></div>'+
       (!pluginLinked&&!code?action('Show link code','plugin-pair','','quiet'):'')+'</div>'+
@@ -395,27 +519,18 @@ function settings() {
       structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
         action('Open','plugin-events','','quiet')+'</div>')+historySettings;
   }
-  const sourceRows = connections.map(connection=>'<div class="setting"><div><strong>' + e(({google_calendar:'Google Calendar',luma:'Luma public programme',
-    ics:'Calendar file',program:'Imported programme',organizer_csv:'Organizer roster'})[connection.provider] ?? 'Connected source') +
-    '</strong><small>' + e(connection.coverage.replaceAll('_',' ')) + '</small></div>' + action('Remove','disconnect',connection.id,'quiet') + '</div>').join('');
-  return heading +
+  return heading + appearance + sourcesSettings() +
     structure('Profile & research',form('preferences',
       '<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
       '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
-      '<label>Agent runtime<select name="runtime">'+
+      '<label>Agent runtime'+selectControl('<select name="runtime">'+
         [['default','Automatic'],['codex','Codex CLI · Terra 6.1'],['responses','Responses API · Terra 6.1']].map(([value,text])=>
           '<option value="'+value+'"'+((preference?.runtime ?? 'default')===value?' selected':'')+'>'+text+
-          (value==='codex'&&!preference?.available.codex?' (fallback available)':'')+'</option>').join('')+'</select></label>',
+          (value==='codex'&&!preference?.available.codex?' (fallback available)':'')+'</option>').join('')+'</select>')+'</label>',
       'Save preferences'))+
     structure('Glasses','<div class="setting"><div><strong>' + (devices ? 'Glasses linked' : 'Link your glasses') +
     '</strong><small>Open BeforeHi on the glasses for an eight-digit code.</small></div></div>' +
     form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link')) +
-    structure('Sources',sourceRows + '<div class="setting"><div><strong>Google Calendar</strong><small>Read-only</small></div>' +
-    action(currentConnection('google_calendar')?'Reconnect':'Connect','calendar') + '</div>' +
-    form('luma','<label><span class="sr-only">Public Luma link</span>' + input('url','https://luma.com/…','',400) + '</label>','Add public event') +
-    '<div class="setting"><div><strong>Calendar or programme file</strong><small>Only import a file you are allowed to use.</small></div></div>' +
-    form('file','<label><span class="sr-only">Calendar or programme file</span><input name="file" type="file" accept=".ics,.csv" required></label>' +
-      '<label class="check"><input name="confirmed" type="checkbox" required> I can use this file in my personal workspace</label>','Import file')) +
     historySettings;
 }
 
@@ -456,11 +571,31 @@ function list() {
     (historyCursor ? action('Load more','more-history') : '');
 }
 
-function topicRecommendations() {
+function topicRecommendations():Record<RecommendationGroup,ProgrammeItem[]> {
   const recommendations=topic?.brief?.answer.recommendations;
-  return {meetings:recommendations?.meetings ?? topicPeople.map(person=>({title:person.name,
+  return {meetings:recommendations?.meetings ?? (topicExtras.people ?? []).map(person=>({title:person.name,
     subtitle:[person.role,person.organization].filter(Boolean).join(' · '),brief_id:person.brief_id})),
     talks:recommendations?.talks ?? []};
+}
+
+function topicBrief(value:OpenTopic,feedback:string) {
+  const {brief}=value;
+  const answer=brief?.answer;
+  const preview=answer?.hud || (feedback?'':'No brief available yet.');
+  const {meetings,talks}=topicRecommendations();
+  const sections=[{id:'meetings',label:'People to meet',items:meetings},
+    {id:'talks',label:'Talks to catch',items:talks}] as const;
+  const recommendations=sections.filter(section=>section.items.length).map(({id,label,items})=>{
+    const expanded=topicExpanded.has(id);
+    const control=items.length>2?'<button class="button quiet" type="button" data-action="topic-expand" data-id="'+id+
+      '" aria-expanded="'+expanded+'" aria-controls="topic-'+id+'">'+(expanded?'Show less':'See all '+items.length)+' <span aria-hidden="true">›</span></button>':'';
+    return '<section class="topic-recommendations"><div class="topic-section-heading"><h2>'+label+'</h2>'+control+'</div>'+
+      '<div id="topic-'+id+'">'+recommendationList(label,expanded?items:items.slice(0,2),id)+'</div></section>';
+  }).join('');
+  return '<div class="topic-brief">'+(topicExtras.demo?'<p class="notice">Fictional demo programme</p>':'')+
+    (preview?'<p class="topic-excerpt">'+e(preview)+'</p>':'')+
+    (topicExtras.note&&topicExtras.note!==preview?'<p class="topic-recommendation-note">'+e(topicExtras.note)+'</p>':'')+
+    feedback+recommendations+'</div>';
 }
 
 function topicView() {
@@ -468,46 +603,53 @@ function topicView() {
   if(!value) return '';
   const {brief,topic:summary,overview}=value;
   const answer=brief?.answer;
-  const status=topicProblem || (topicLoading?'Opening conversation…':overview&&['queued','running'].includes(overview.state)?'Preparing your brief…':'');
-  const preview=answer?.hud || (status?'':'No brief available yet.');
+  const isBrief=topicMode==='brief';
+  const status=topicProblem || (topicLoading?'Opening topic…':isBrief&&overview&&['queued','running'].includes(overview.state)?'Preparing your brief…':'');
+  const feedback=status&&(isBrief||!value.thread_id)?'<div class="topic-status"><p role="status">'+e(status)+'</p>'+
+    (topicProblem?action('Retry','topic-retry','','quiet'):'')+'</div>':'';
   const when=summary.starts_at?homeDate(new Date(summary.starts_at),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},summary.timezone):'';
   const meta=[when,summary.city,summary.source].filter(Boolean).join(' · ');
   const selectedId=topicRef?.kind==='brief'?topicRef.brief_id:undefined;
   const saved=bookmarks.find(item=>item.brief_id===selectedId) ?? (brief&&bookmarks.find(item=>item.brief_id===brief.id));
-  const menu=brief&&answer?.outcome!=='unavailable'?(saved?action(saved.pinned?'Unpin':'Pin','pin',saved.id,'quiet')+
-    action('Send to my chat','deliver',saved.id,'quiet')+action('Remove from Saved','remove-card',saved.id,'quiet danger'):
-    action('Save brief','save',brief.id,'quiet')):'';
+  const details=answer&&(answer.facts?.length||answer.evidence.length||answer.conversation||answer.detail!==answer.hud)?
+    action('Details & sources','topic-details','','quiet'):'';
+  const source=summary.url?link(summary.source==='Luma'?'Open on Luma':'Open event page',summary.url):'';
+  const save=brief&&answer?.outcome!=='unavailable'?(saved?action(saved.pinned?'Unpin':'Pin','pin',saved.id,'quiet')+
+    action('Remove from Saved','remove-card',saved.id,'quiet danger'):action('Save brief','save',brief.id,'quiet')):'';
+  const menu=details+source+save;
   const moreActions=menu?'<span><button class="list-entry-action" type="button" data-action="list-actions" aria-label="Brief actions" aria-expanded="false" aria-controls="list-actions-menu"'+
     (busy?' disabled':'')+'>'+icon(moreIcon)+'</button><template>'+menu+'</template></span>':'';
-  const {meetings,talks}=topicRecommendations();
-  const tiles=[{id:'meetings',label:'Suggested meetings',items:meetings,icon:eventIcon},
-    {id:'talks',label:'Suggested talks',items:talks,icon:talkIcon}] as const;
-  const recommendations=tiles.filter(tile=>tile.items.length).map(({id,label,items,icon:svg})=>
-    '<button class="topic-tile" type="button" data-action="topic-panel" data-id="'+id+'" aria-expanded="'+(topicPanel===id)+
-    '" aria-controls="topic-body">'+icon(svg)+'<span class="topic-tile-count">'+items.length+'</span><span class="topic-tile-label">'+label+'</span></button>');
-  const selected=tiles.find(tile=>tile.id===topicPanel&&tile.items.length);
-  const suggestions=value.topic.kind==='event'?['Who should I meet here?','What should I know about this event?','What should I ask people here?']:
+  const switcher='<div class="topic-switcher" role="group" aria-label="Topic view">'+
+    '<button type="button" data-action="topic-mode" data-id="brief" aria-pressed="'+isBrief+'" aria-controls="topic-body">'+icon(briefIcon)+'Brief</button>'+
+    '<button type="button" data-action="topic-mode" data-id="ask" aria-pressed="'+!isBrief+'" aria-controls="topic-body">'+icon(chatIcon)+'Ask</button></div>';
+  const lastAnswer=turns.at(-1)?.brief;
+  const firstPerson=lastAnswer?.answer.recommendations?.meetings[0]?.title ??
+    topicRecommendations().meetings.find(person=>lastAnswer?.answer.detail.includes(person.title))?.title;
+  const suggestions=value.topic.kind==='event'?[firstPerson?'What should I ask '+firstPerson+'?':'Who should I meet here?',
+    'What should I know about this event?','What should I ask people here?']:
     value.topic.kind==='meeting'?['What should I know before this meeting?','What should I ask?','Give me a concise briefing.']:
     value.topic.kind==='talk'?['What is this talk about?','What should I ask the speaker?','What should I know before attending?']:
     ['What should I ask them?','What are they working on?','How can I help them?'];
   const [firstPrompt,...extraPrompts]=suggestions.map(text=>'<button type="button" data-action="topic-suggestion" data-id="'+e(text)+'">'+icon(chatIcon)+'<span>'+e(text)+'</span></button>');
   const prompts='<div class="chat-suggestions" aria-label="Suggested questions">'+firstPrompt+
     '<div class="chat-suggestions-extra"><div>'+extraPrompts.join('')+'</div></div></div>';
-  return '<div class="topic-screen"><div class="topic-pinned"><div class="topic-top">'+action('‹ Back','topic-back','','quiet')+moreActions+'</div>'+pageHeading(summary.title,meta)+
-    (topicDemo?'<p class="notice">Fictional demo programme</p>':'')+
-    '<section class="topic-summary">'+(preview?'<p class="topic-excerpt">'+e(preview)+'</p>':'')+
-    (recommendations.length?'<div class="topic-tiles">'+recommendations.join('')+'</div>':'')+
-    (status?'<p class="topic-status" role="status">'+e(status)+'</p>':'')+
-    (topicProblem?action('Retry','topic-retry','','quiet'):'')+'</section></div>'+
-    '<div class="topic-content" id="topic-body" data-topic-ref="'+e(JSON.stringify(topicRef))+'" data-panel="'+(topicPanel ?? '')+'">'+
-    (selected?recommendationList(selected.label,selected.items,selected.id):
-      '<section class="chat-feed" aria-label="Conversation">'+(chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+
-      (!turns.length&&answer?.evidence[0]?'<div class="topic-context-source">'+evidenceLink(answer.evidence[0])+'</div>':'')+
-      turns.map(turn=>renderChatTurn(turn,false)).join('')+'</section>')+'</div>'+renderComposer(prompts,'Ask about this topic',!value.thread_id)+'</div>';
+  return '<div class="topic-screen"><div class="topic-pinned"><div class="topic-top">'+action('‹ Back','topic-back','','quiet')+moreActions+'</div>'+
+    pageHeading(summary.title,meta)+switcher+'</div>'+
+    '<div class="topic-content" id="topic-body" role="region" tabindex="0" aria-label="'+(isBrief?'Topic brief':'Topic chat')+
+    '" data-topic-ref="'+e(JSON.stringify(topicRef))+'" data-mode="'+topicMode+'">'+
+    (isBrief?topicBrief(value,feedback):'<section class="chat-feed" aria-label="Conversation">'+feedback+
+      (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+
+      turns.map(turn=>renderChatTurn(turn,{showBrief:false,collapseSources:true})).join('')+'</section>')+'</div>'+
+    (isBrief?'':renderComposer(prompts,'Ask about this topic',!value.thread_id))+'</div>';
 }
 
 function updateDock() {
   dock.hidden=dockGlow.hidden=!ready||!signed||setup;
+  const nativeSettings=telegram?.initData?telegram.SettingsButton:undefined;
+  if(nativeSettings?.isVisible===dock.hidden) {
+    if(dock.hidden)nativeSettings.hide();
+    else nativeSettings.show();
+  }
   for(const button of tabButtons) {
     if(button.dataset.id===tab)button.setAttribute('aria-current','page');
     else button.removeAttribute('aria-current');
@@ -561,10 +703,10 @@ function animateNavigation(key:string) {
   const previous=renderedPage;
   const depth=topicOrigins.length;
   const tabIndex=ready&&signed&&!setup?tabs.findIndex(item=>item.id===tab):-1;
-  renderedPage={key,depth,tabIndex,panel:topicPanel};
+  renderedPage={key,depth,tabIndex,mode:topic?topicMode:undefined};
   if(!previous||reducedMotion.matches)return;
   if(key===previous.key&&depth===previous.depth) {
-    if(topicPanel!==previous.panel)screen.querySelector('.topic-content')?.animate?.([{opacity:.66},{opacity:1}],navigationMotion);
+    if(topic&&topicMode!==previous.mode)screen.querySelector('.topic-content')?.animate?.([{opacity:.66},{opacity:1}],navigationMotion);
     return;
   }
   pageMotion?.cancel();
@@ -584,16 +726,30 @@ function animateNavigation(key:string) {
   pageMotion=screen.animate?.([start,end],tabDirection?tabMotion:navigationMotion);
 }
 
+function disclosureKey(details:HTMLDetailsElement) {
+  return details.closest<HTMLElement>('[data-turn]')?.dataset.turn ?? '';
+}
+
+function rememberTopicReading() {
+  const content=screen.querySelector<HTMLElement>('.topic-content');
+  if(!content||content.dataset.topicRef!==JSON.stringify(topicRef)||content.dataset.mode!==topicMode)return;
+  if(topicMode==='brief'||content.querySelector('.chat-turn'))topicScrolls[topicMode]=content.scrollTop;
+  for(const details of content.querySelectorAll('details')) {
+    const key=disclosureKey(details);
+    if(details.open)topicDisclosures.add(key);
+    else topicDisclosures.delete(key);
+  }
+}
+
 function render() {
   closeListMenu();
-  const previousTopic=screen.querySelector<HTMLElement>('.topic-content');
-  if(previousTopic&&previousTopic.dataset.topicRef===JSON.stringify(topicRef)&&previousTopic.dataset.panel===(topicPanel ?? ''))
-    topicScrollTop=previousTopic.scrollTop;
+  rememberTopicReading();
   const composer=document.activeElement instanceof HTMLTextAreaElement && document.activeElement.id==='chat-message'?document.activeElement:undefined;
   const selection=composer?[composer.selectionStart,composer.selectionEnd] as const:undefined;
   controlsSize?.disconnect();
   scrollFadeSize?.disconnect();
   updateDock();
+  syncBottomSheet();
   if (!ready || !signed) {
     screen.innerHTML = pageHeading(ready ? (plugin?'Could not open BeforeHi':'Open BeforeHi in Telegram') : 'Opening BeforeHi…','',
       ready ? (plugin?action('Retry','plugin-retry','','quiet'):botLink?link('Open the BeforeHi bot',botLink):'') : '');
@@ -606,7 +762,7 @@ function render() {
     '<div class="setting"><div><strong>' + pairing.snapshot.bookmarks + ' cards · ' + pairing.snapshot.conversations + ' conversations</strong>' +
     '<small>Confirm transfer on both devices.</small></div></div>' + action('Transfer','transfer',pairing.pairing_id) +
     action('Keep separate','keep-separate',pairing.pairing_id));
-  const inChat=!setup&&(tab==='home'||Boolean(topic));
+  const inChat=!setup&&(topic?topicMode==='ask':tab==='home');
   root.classList.toggle('chat-shell',inChat);
   root.classList.toggle('chat-home-shell',inChat&&!topic&&!turns.length);
   root.classList.toggle('topic-shell',Boolean(topic));
@@ -615,7 +771,8 @@ function render() {
   syncComposer();
   const topicContent=screen.querySelector<HTMLElement>('.topic-content');
   if(topicContent) {
-    topicContent.scrollTop=topicScrollTop;
+    for(const details of topicContent.querySelectorAll('details'))details.open=topicDisclosures.has(disclosureKey(details));
+    topicContent.scrollTop=topicScrolls[topicMode] ?? (topicMode==='ask'?topicContent.scrollHeight:0);
     trackScrollFade(topicContent);
   }
   const controls = root.querySelector('.chat-controls');
@@ -637,7 +794,8 @@ function render() {
     const revision=chatRevision;
     requestAnimationFrame(()=>{
       if(revision!==chatRevision)return;
-      if(topicContent)topicContent.scrollTop=topicContent.scrollHeight;
+      if(topicContent?.isConnected)topicContent.scrollTop=topicContent.scrollHeight;
+      else if(topicContent)return;
       else window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
     });
   }
@@ -742,8 +900,9 @@ function leaveTopic(all=false) {
   if(topic)topicDrafts.set(topicDraftKey(),chatDraft);
   stopTopicWork();
   const previous=origin.topic;
-  topic=previous?.value;topicRef=previous?.ref;topicPanel=previous?.panel;topicScrollTop=previous?.scroll ?? 0;
-  topicPeople=previous?.people ?? [];topicDemo=previous?.demo ?? false;showTopicOnGlasses=previous?.mirror ?? false;
+  topic=previous?.value;topicRef=previous?.ref;topicMode=previous?.mode ?? 'brief';topicScrolls=previous?.scrolls ?? {};
+  topicExpanded=previous?.expanded ?? new Set();topicDisclosures=previous?.disclosures ?? new Set();
+  topicExtras=previous?.extras ?? {};showTopicOnGlasses=previous?.mirror ?? false;
   topicProblem=previous?.problem ?? '';topicLoading=previous?.loading ?? false;
   tab=origin.tab;chatId=origin.thread;turns=origin.turns;chatCursor=origin.cursor;
   chatDraft=origin.draft;chatDraftContext=origin.context;
@@ -800,15 +959,16 @@ async function loadTopic(ref:TopicRef,retry=false) {
   }
 }
 
-function openTopic(ref:TopicRef,origin:Tab,local:Omit<OpenTopic,'thread_id'>,extras?:{people:EventPerson[];demo:boolean},mirror=true) {
-  const previous=topic&&topicRef?{value:topic,ref:topicRef,panel:topicPanel,
-    scroll:screen.querySelector<HTMLElement>('.topic-content')?.scrollTop ?? topicScrollTop,people:topicPeople,
-    demo:topicDemo,mirror:showTopicOnGlasses,problem:topicProblem,loading:topicLoading}:undefined;
+function openTopic(ref:TopicRef,origin:Tab,local:Omit<OpenTopic,'thread_id'>,extras:TopicExtras={},mirror=true,mode:TopicMode='brief') {
+  rememberTopicReading();
+  const previous=topic&&topicRef?{value:topic,ref:topicRef,mode:topicMode,
+    scrolls:topicScrolls,expanded:topicExpanded,disclosures:topicDisclosures,extras:topicExtras,
+    mirror:showTopicOnGlasses,problem:topicProblem,loading:topicLoading}:undefined;
   if(previous)topicDrafts.set(topicDraftKey(),chatDraft);
   topicOrigins.push({tab:previous?tab:origin,thread:chatId,turns,cursor:chatCursor,draft:chatDraft,
     context:chatDraftContext,scroll:window.scrollY,topic:previous});
   stopTopicWork();
-  topicRef=ref;topicPanel=undefined;topicScrollTop=0;topicPeople=extras?.people ?? [];topicDemo=extras?.demo ?? false;
+  topicRef=ref;topicMode=mode;topicScrolls={};topicExpanded=new Set();topicDisclosures=new Set();topicExtras=extras;
   showTopicOnGlasses=mirror;
   topic={...local,thread_id:''};tab=origin;chatId=undefined;turns=[];chatCursor=null;
   chatDraft=topicDrafts.get(topicDraftKey()) ?? '';chatDraftContext=undefined;error='';notice='';
@@ -816,10 +976,10 @@ function openTopic(ref:TopicRef,origin:Tab,local:Omit<OpenTopic,'thread_id'>,ext
   return loadTopic(ref);
 }
 
-function showBrief(brief:Brief,thread:string|undefined,origin:Tab=tab,extras?:{people:EventPerson[];demo:boolean},mirror=true) {
+function showBrief(brief:Brief,thread:string|undefined,origin:Tab=tab,extras?:TopicExtras,mirror=true,mode:TopicMode='brief') {
   const kind=extras?.demo?'event':historyItemKind({brief});
   return openTopic({kind:'brief',brief_id:brief.id,thread_id:thread ?? undefined},origin,
-    {brief,topic:{kind:kind==='question'?'brief':kind,title:brief.title}},extras,mirror);
+    {brief,topic:{kind:kind==='question'?'brief':kind,title:brief.title}},extras,mirror,mode);
 }
 
 function loseSession() {
@@ -855,7 +1015,7 @@ async function pollChat(thread:string) {
     if(changed) {
       if(!pendingTurn(turn))delete tabLoadedAt.history;
       const content=screen.querySelector('.topic-content');
-      scrollChat=content?content.scrollHeight-content.scrollTop-content.clientHeight<160:
+      scrollChat=content?topicMode==='ask'&&content.scrollHeight-content.scrollTop-content.clientHeight<160:
         document.documentElement.scrollHeight-window.scrollY-window.innerHeight<160;
       render();
     }
@@ -930,7 +1090,7 @@ async function sendChat(message:string,context?:ChatContext) {
     if(plugin)phoneQuestionId=start.job_id;
     delete tabLoadedAt.history;
     if(!turns.some(item=>item.id===start.job_id))turns.push({id:start.job_id,question:text,state:'queued',stage:'Starting your search'});
-    chatDraft='';chatDraftContext=undefined;topicPanel=undefined;scrollChat=true;
+    chatDraft='';chatDraftContext=undefined;scrollChat=true;
     void pollChat(chatId);
   } catch(err) {
     if(revision!==chatRevision)return;
@@ -957,7 +1117,16 @@ root.addEventListener('input',event=>{
   if(event.target instanceof HTMLTextAreaElement&&event.target.id==='chat-message') {
     chatDraft=event.target.value;
     cancelDictation();
+  } else if(error&&event.target instanceof HTMLInputElement&&bottomSheet.contains(event.target)) {
+    error='';syncBottomSheet();renderFeedback();
   }
+});
+root.addEventListener('change',event=>{
+  const control=event.target;
+  if(!(control instanceof HTMLSelectElement)||control.id!=='appearance-theme')return;
+  themeMode=parseThemeMode(control.value);
+  try {localStorage.setItem(themeKey,themeMode);} catch {}
+  updateTheme();
 });
 root.addEventListener('submit', event => {
   const target=event.target;
@@ -974,13 +1143,10 @@ root.addEventListener('submit', event => {
   }
   void operation('Preparing…',async()=>{
     if (mode==='luma') {
-      const text=String(values.get('url') ?? '');
-      if (!text) return;
-      if (/^https?:\/\//i.test(text)) {
-        const [url,...goal]=text.split(/\s+/);
-        await runStarted(await request<Started>('/imports','POST',{source:'luma_public',url,goal:goal.join(' ')||'Show the programme',client_request_id:crypto.randomUUID()}));
-        await Promise.all([refresh(),loadHomeContext()]);
-      } else throw Error('Enter a public Luma link.');
+      const url=String(values.get('url') ?? '').trim();
+      if(!/^https:\/\/(?:luma\.com|lu\.ma)\/[\w-]+\/?(?:[?#]\S*)?$/i.test(url))throw Error('Enter a public Luma event link.');
+      await runStarted(await request<Started>('/imports','POST',{source:'luma_public',url,goal:'Show the programme',client_request_id:crypto.randomUUID()}));
+      await Promise.all([refresh(),loadHomeContext()]);
     } else if(mode==='preferences') {
       preference=await request<Preferences>('/preferences','PATCH',{about:values.get('about'),goal:values.get('goal'),runtime:values.get('runtime')});
       notice='Preferences saved.';
@@ -994,9 +1160,12 @@ root.addEventListener('submit', event => {
       notice='Glasses linked.';
     } else if (mode==='file' && file instanceof File) {
       if (file.size>1_000_000) throw new Error('Choose a file smaller than 1 MB.');
-      await request('/imports','POST',{source:file.name.toLowerCase().endsWith('.ics')?'ics':'agenda',text:await file.text(),
+      const extension=file.name.toLowerCase().split('.').at(-1);
+      if(extension!=='ics'&&extension!=='csv')throw new Error('Choose an .ics or .csv file.');
+      await request('/imports','POST',{source:extension==='ics'?'ics':'agenda',text:await file.text(),
         confirmed:values.get('confirmed')==='on',client_request_id:crypto.randomUUID()});
       await refresh();
+      bottomSheet.close();
       notice='File imported.';
     }
   });
@@ -1098,6 +1267,8 @@ root.addEventListener('keydown',event=>{
   if(listMenuTrigger) {event.preventDefault();closeListMenu(true);}
   else if(heldDictation||phoneVoice.state().phase!=='idle') {event.preventDefault();cancelDictation();}
 });
+bottomSheet.addEventListener('cancel',event=>{if(busy)event.preventDefault();});
+bottomSheet.addEventListener('click',event=>{if(event.target===bottomSheet&&!busy)bottomSheet.close();});
 
 root.addEventListener('click',event=>{
   const anchor=(event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-external]');
@@ -1111,6 +1282,16 @@ root.addEventListener('click',event=>{
   if (!button) return;
   const {action:kind,id=''}=button.dataset;
   if(kind==='list-actions') {toggleListMenu(button);return;}
+  if(kind==='topic-details'&&topic?.brief&&topicRef) {
+    closeListMenu(true);
+    const {brief}=topic;
+    const starter=brief.answer.conversation;
+    showBottomSheet('Details & sources','<div class="topic-details">'+briefFacts(brief,true)+
+      (starter?'<div class="talk"><strong>Conversation starter</strong><p>'+e(starter)+'</p></div>':'')+'</div>',JSON.stringify(topicRef));
+    const sources=bottomSheet.querySelector<HTMLDetailsElement>('.chat-sources');
+    if(sources)sources.open=true;
+    return;
+  }
   closeListMenu();
   if(kind==='tab') {
     const destination=tabs.find(item=>item.id===id);
@@ -1130,7 +1311,19 @@ root.addEventListener('click',event=>{
   if(kind==='voice-cancel') {cancelDictation();return;}
   if (kind==='finish-setup' || kind==='setup-luma') {
     if(kind==='setup-luma')stopChatWatch();
-    setup=false;localStorage.setItem(launchKey,'done');tab=kind==='setup-luma'?'settings':'home';render();return;
+    setup=false;localStorage.setItem(launchKey,'done');tab=kind==='setup-luma'?'settings':'home';render();
+    if(kind==='setup-luma')openSourceSheet('add');
+    return;
+  }
+  if(kind==='source-add'||kind==='source-events') {openSourceSheet(kind==='source-add'?'add':'events');return;}
+  if(kind==='sheet-close') {bottomSheet.close();return;}
+  if(kind==='source-mode'&&(id==='luma'||id==='file')) {setSourceMode(id);syncBottomSheet();renderFeedback();return;}
+  if(kind==='source-event') {
+    const event=homeEvents.find(item=>item.url===id);
+    const name=event?.title ?? id.replace(/^https:\/\//,'');
+    void openTopic({kind:'event',event_id:event?.event_id,url:id},tab,{topic:{kind:'event',title:name,source:'Luma',url:id,
+      starts_at:event?.starts_at,city:event?.city,timezone:event?.timezone}});
+    return;
   }
   if(plugin) {
     if(kind==='plugin-events') { plugin.openEventSearch();return; }
@@ -1151,9 +1344,19 @@ root.addEventListener('click',event=>{
     }
     return;
   }
-  if(kind==='topic-panel'&&(id==='meetings'||id==='talks')) {
-    topicPanel=topicPanel===id?undefined:id;topicScrollTop=0;render();
-    screen.querySelector<HTMLButtonElement>('[data-action="topic-panel"][data-id="'+id+'"]')?.focus({preventScroll:true});
+  if(kind==='topic-mode'&&(id==='brief'||id==='ask')&&topic&&topicMode!==id) {
+    rememberTopicReading();
+    if(id==='brief')cancelDictation();
+    topicMode=id;
+    render();
+    screen.querySelector<HTMLButtonElement>('[data-action="topic-mode"][data-id="'+id+'"]')?.focus({preventScroll:true});
+    return;
+  }
+  if(kind==='topic-expand'&&(id==='meetings'||id==='talks')) {
+    if(topicExpanded.has(id))topicExpanded.delete(id);
+    else topicExpanded.add(id);
+    render();
+    screen.querySelector<HTMLButtonElement>('[data-action="topic-expand"][data-id="'+id+'"]')?.focus({preventScroll:true});
     return;
   }
   if(kind==='topic-recommendation'&&topic?.brief) {
@@ -1165,7 +1368,7 @@ root.addEventListener('click',event=>{
     const ref:TopicRef=item.brief_id?{kind:'brief',brief_id:item.brief_id}:
       {kind:'recommendation',brief_id:topic.brief.id,group,index};
     const type=group==='talks'?'talk':'person';
-    void openTopic(ref,tab,{topic:{kind:type,title:item.title,source:item.subtitle}});
+    void openTopic(ref,tab,{topic:{kind:type,title:item.title,source:item.subtitle}},{note:item.detail});
     return;
   }
   if(kind==='topic-suggestion') {putChatDraft(id);return;}
@@ -1196,7 +1399,7 @@ root.addEventListener('click',event=>{
       if(brief)void showBrief(brief,brief.thread_id,'cards');
     } else {
       const entry=history.find(item=>kind==='history'?item.id===id:item.brief.id===id);
-      if(entry)void showBrief(entry.brief,entry.thread_id,'history');
+      if(entry)void showBrief(entry.brief,entry.thread_id,'history',undefined,true,kind==='history'?'ask':'brief');
       else void openTopic({kind:'brief',brief_id:id},tab,{topic:{kind:'person',title:'Person brief'}});
     }
     return;
@@ -1239,11 +1442,7 @@ root.addEventListener('click',event=>{
         await loadCards();notice=item.pinned?'Card unpinned.':'Card pinned.';
       }
     } else if (kind==='remove-card') { await request('/bookmarks/'+id,'DELETE');await loadCards();notice='Card removed.'; }
-    else if (kind==='deliver') {
-      const result=await request<{job_id?:string;status:string}>('/bookmarks/'+id+'/deliveries','POST',{delivery_action_id:crypto.randomUUID()});
-      const job=result.job_id ? await workflow.waitForJob(result.job_id) : undefined;
-      notice=(job?.result?.status ?? result.status)==='sent'?'Sent to your bot chat.':'Card stays saved in BeforeHi. Check your bot chat before retrying.';
-    } else if (kind==='clear-history' && window.confirm('Delete all question history? Saved cards will stay.')) {
+    else if (kind==='clear-history' && window.confirm('Delete all question history? Saved cards will stay.')) {
       await request('/history','DELETE');resetChat();homeHistory=[];
       await Promise.all([loadHistory(),loadHomeContext()]);notice='History deleted.';
     } else if ((kind==='transfer'||kind==='keep-separate') && pairing?.snapshot) {
@@ -1259,11 +1458,12 @@ root.addEventListener('click',event=>{
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 function updateTheme() {
   const webApp = telegram?.initData ? telegram : undefined;
-  applyTheme(document.documentElement,telegram?.themeParams,webApp,systemTheme.matches ? 'dark' : 'light');
+  applyTheme(document.documentElement,telegram?.themeParams,webApp,systemTheme.matches ? 'dark' : 'light',themeMode);
 }
 updateTheme();
 systemTheme.addEventListener('change',updateTheme);
 telegram?.onEvent?.('themeChanged',updateTheme);
+telegram?.onEvent?.('settingsButtonClicked',()=>void selectTab('settings'));
 telegram?.ready();
 telegram?.expand();
 

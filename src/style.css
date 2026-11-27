@@ -1,6 +1,10 @@
 body { margin: 0; }
 button, select { font-family: inherit; }
 button:focus-visible { outline: 2px solid #176b59; outline-offset: 3px; }
+.phone-preview-root :is(input, textarea, select):focus { outline: none; }
+@media (forced-colors: active) {
+  .phone-preview-root :is(input, textarea, select):focus-visible { border-color: Highlight; }
+}
 
 .phone-preview-root {
   --ink: #17221f;
@@ -24,8 +28,7 @@ button:focus-visible { outline: 2px solid #176b59; outline-offset: 3px; }
 .brand-mark { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 7px; background: var(--accent); color: #fff; font-size: 16px; }
 .device-label { color: #87948e; font-size: 10px; text-transform: uppercase; letter-spacing: .13em; }
 .phone-content { width: min(100%, 720px); margin: 0 auto; padding: 30px 24px 24px; flex: 1; }
-.event-picker { appearance: none; width: 100%; padding: 12px 38px 12px 13px; border: 1px solid var(--line); border-radius: 11px; background: #fff; color: var(--ink); font-weight: 600; font-size: 15px; outline: none; }
-.event-picker:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #176b5920; }
+.event-picker { appearance: none; width: 100%; padding: 12px 38px 12px 13px; border: 1px solid var(--line); border-radius: 11px; background: #fff; color: var(--ink); font-weight: 600; font-size: 15px; }
 .event-detail { margin: 8px 2px 0; color: var(--muted); font-size: 11px; }
 .mode-tabs { display: flex; gap: 4px; margin: 23px 0 0; padding: 0 2px; border-bottom: 1px solid var(--line); }
 .mode-tab { position: relative; padding: 12px 7px 11px; border: 0; background: transparent; color: var(--muted); font-weight: 600; font-size: 13px; cursor: pointer; }
@@ -124,10 +127,6 @@ button:focus-visible { outline: 2px solid #176b59; outline-offset: 3px; }
   font-size: 16px;
   line-height: 1.45;
 }
-.search-form textarea:focus-visible, .profile-editor textarea:focus-visible, .handoff-panel textarea:focus-visible, .handoff-panel input:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
 .search-form textarea::placeholder { color: var(--muted); }
 .search-form textarea[readonly] { background: #f7faf7; }
 .search-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -210,7 +209,6 @@ button:focus-visible { outline: 2px solid #176b59; outline-offset: 3px; }
   display: block; width: 100%; min-height: 44px; margin-bottom: 6px; padding: 8px 11px; border: 1px solid var(--line);
   border-radius: 10px; background: #fff; color: var(--ink); font: inherit; font-size: 16px;
 }
-.contact-index input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .contact-index-list { display: grid; gap: 6px; max-height: 223px; overflow: auto; padding: 2px; }
 .contact-index-list .event-card { padding: 9px 11px; }
 .contact-index-list .event-card[aria-pressed="true"] { border-color: #79ad98; background: #eff6f1; }

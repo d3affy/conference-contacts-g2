@@ -15,22 +15,68 @@ test('Telegram chrome follows the Mini App surface when the theme changes', () =
   };
 
   applyTheme(root, { bg_color: '#191a22', secondary_bg_color: '#252631' }, telegram);
-  assert.equal(properties.get('--tg-theme-secondary-bg-color'), '#252631');
+  assert.equal(properties.get('--app-theme-secondary-bg-color'), '#252631');
   assert.deepEqual(applied.splice(0), [
     ['header', 'secondary_bg_color'],
     ['background', 'secondary_bg_color'],
   ]);
 
   applyTheme(root, { bg_color: '#ffffff' }, telegram);
-  assert.equal(properties.has('--tg-theme-secondary-bg-color'), false);
+  assert.equal(properties.has('--app-theme-secondary-bg-color'), false);
   assert.deepEqual(applied.splice(0), [
     ['header', 'bg_color'],
     ['background', 'bg_color'],
   ]);
 
   applyTheme(root, { secondary_bg_color: 'invalid' }, telegram);
-  assert.deepEqual(applied, []);
+  assert.deepEqual(applied, [['header','#ffffff'],['background','#ffffff']]);
   assert.doesNotThrow(() => applyTheme(root, { bg_color: '#ffffff' }, {}));
+});
+
+test('BeforeHi palettes ignore Telegram colors and switching back restores the current Telegram theme', () => {
+  const properties = new Map([['--tg-theme-bg-color','#191a22']]);
+  const root = { dataset: {}, style: {
+    setProperty: (name, value) => properties.set(name, value),
+    removeProperty: name => properties.delete(name),
+  } };
+  const chrome = [];
+  const telegram = {
+    colorScheme: 'dark',
+    setHeaderColor: color => chrome.push(['header',color]),
+    setBackgroundColor: color => chrome.push(['background',color]),
+    setBottomBarColor: color => chrome.push(['bottom',color]),
+  };
+  const theme = { bg_color:'#191a22', text_color:'#ffffff', button_color:'#82a0ff', bottom_bar_bg_color:'#191a21' };
+  applyTheme(root,theme,telegram,'dark');
+  chrome.length=0;
+
+  applyTheme(root,theme,telegram,'dark','light');
+  assert.equal(root.dataset.colorScheme,'light');
+  assert.equal(properties.has('--app-theme-button-color'),false);
+  assert.equal(properties.get('--tg-theme-bg-color'),'#191a22');
+  assert.deepEqual(chrome.splice(0),[['header','#ffffff'],['background','#ffffff'],['bottom','#ffffff']]);
+
+  telegram.colorScheme='light';
+  applyTheme(root,{ ...theme, button_color:'#1648a0' },telegram,'light','dark');
+  assert.equal(root.dataset.colorScheme,'dark');
+  assert.equal(properties.has('--app-theme-button-color'),false);
+  assert.deepEqual(chrome.splice(0),[['header','#1c1c1c'],['background','#1c1c1c'],['bottom','#1c1c1c']]);
+
+  applyTheme(root,{ ...theme, button_color:'#1648a0' },telegram,'dark','telegram');
+  assert.equal(root.dataset.colorScheme,'light');
+  assert.equal(properties.get('--app-theme-button-color'),'#1648a0');
+  assert.deepEqual(chrome,[['header','bg_color'],['background','bg_color'],['bottom','bottom_bar_bg_color']]);
+});
+
+test('older Telegram clients use a supported header color when a BeforeHi theme is selected', () => {
+  const root = { dataset: {}, style: { setProperty() {}, removeProperty() {} } };
+  const colors = [];
+  applyTheme(root,{ bg_color:'#191a22' },{
+    isVersionAtLeast: () => false,
+    setHeaderColor: color => colors.push(color),
+  },'dark','light');
+  assert.equal(root.dataset.colorScheme,'light');
+  assert.deepEqual(colors,['bg_color']);
 });
 
 test('the Web App scheme takes precedence over the system without color tokens', () => {

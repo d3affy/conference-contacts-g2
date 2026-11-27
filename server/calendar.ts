@@ -100,7 +100,10 @@ export async function finishCalendar(db: Pool, config: BeforehiConfig, query: { 
 }
 
 export async function listConnections(db: Pool, owner: string) {
-  const { rows } = await db.query(`SELECT c.id,c.provider,c.coverage,c.synced_at FROM connections c
+  const { rows } = await db.query(`SELECT c.id,c.provider,c.coverage,c.synced_at,luma.url AS luma_url FROM connections c
+    LEFT JOIN LATERAL (SELECT j.input->>'eventUrl' AS url FROM work_jobs j
+      WHERE c.provider='luma' AND j.owner=c.owner AND j.connection_id=c.id AND j.kind='event' AND j.input ? 'eventUrl'
+      ORDER BY j.created_at DESC LIMIT 1) luma ON true
     WHERE c.owner=$1 AND ${grantActive} ORDER BY c.created_at DESC,c.id LIMIT 100`, [owner]);
   return { items: rows };
 }

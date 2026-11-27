@@ -4,6 +4,7 @@ import { after, before, test } from 'node:test';
 import pg from 'pg';
 import { buildApi } from '../server/api.ts';
 import { digest, migrate } from '../server/db.ts';
+import { meteredStt } from '../server/deepgram.ts';
 import { runBeforehiOne } from '../server/beforehi-work.ts';
 import { ResearchBudget, reserve, settle } from '../server/budget.ts';
 import { pcm16MonoWav } from '../src/voice.ts';
@@ -91,6 +92,26 @@ test('the phone composer can transcribe WAV with a Telegram session', enabled, a
   assert.equal(result.json().text,'Who is next?');
 });
 
+test('Deepgram automatically chooses between Russian and English voice recordings', enabled, async t => {
+  const settings={BEFOREHI_PAID:'1',DEEPGRAM_API_KEY:'synthetic-token'};
+  for(const [key,value] of Object.entries(settings)) {
+    const previous=process.env[key];
+    t.after(()=>{
+      if(previous===undefined)delete process.env[key];
+      else process.env[key]=previous;
+    });
+    process.env[key]=value;
+  }
+  let target;
+  const transcript='Найди инвесторов в Берлине.';
+  const transcribe=meteredStt(db,async url=>{
+    target=new URL(url);
+    return Response.json({results:{channels:[{alternatives:[{transcript}]}]}});
+  });
+  assert.equal(await transcribe(Buffer.from(pcm16MonoWav(new Uint8Array(3200)))),transcript);
+  assert.deepEqual(target.searchParams.getAll('detect_language'),['ru','en']);
+});
+
 test('the chat home lists only the account’s imported and linked Luma events', enabled, async () => {
   const user = 7995401;
   const owner = (await request('POST','/auth/telegram',undefined,{initData:signedInit(user)})).json().token;
@@ -116,6 +137,21 @@ test('the chat home lists only the account’s imported and linked Luma events',
   assert.equal(response.statusCode,200);
   assert.deepEqual(new Set(response.json().items.map(e=>e.title)),new Set([imported.name,searched.name]));
   assert.deepEqual((await request('GET','/home-events',other)).json().items,[]);
+});
+
+test('a Luma connection can be identified by its public event link in Sources', enabled, async () => {
+  const owner=(await request('POST','/auth/telegram',undefined,{initData:signedInit(7995411)})).json().token;
+  const imported=await request('POST','/imports',owner,{source:'luma_public',url:'https://lu.ma/source-link-test?ref=fixture',
+    client_request_id:'source-link-test'});
+  assert.equal(imported.statusCode,202,imported.body);
+  const id=imported.json().connection_id;
+  try {
+    const listed=await request('GET','/connections',owner);
+    assert.equal(listed.statusCode,200,listed.body);
+    assert.equal(listed.json().items.find(item=>item.id===id)?.luma_url,'https://luma.com/source-link-test');
+  } finally {
+    await request('DELETE','/connections/'+id,owner);
+  }
 });
 
 test('chat queues a complete new-name question, tolerates retries and isolates pending turns', enabled, async () => {

@@ -10,28 +10,46 @@ export function safeHref(value:string) {
 
 export type Theme = Record<string,string|undefined>;
 type ColorScheme = 'light' | 'dark';
+export type ThemeMode = 'telegram' | ColorScheme;
 export type TelegramAppearance = {
   colorScheme?: ColorScheme;
+  isVersionAtLeast?(version: string): boolean;
   setHeaderColor?(color: string): void;
   setBackgroundColor?(color: string): void;
+  setBottomBarColor?(color: string): void;
 };
 const names = ['bg_color','secondary_bg_color','text_color','hint_color','link_color','button_color','button_text_color',
   'header_bg_color','section_bg_color','section_separator_color','accent_text_color','destructive_text_color'] as const;
 const isColor = (value: string | undefined): value is string => /^#[0-9a-f]{6}$/i.test(value ?? '');
+const tokenName = (name: string) => '--app-theme-' + name.replaceAll('_','-');
+export function parseThemeMode(value: string | null): ThemeMode {
+  return value==='light'||value==='dark'?value:'telegram';
+}
+
 export function themeTokens(theme?:Theme) {
   return names.flatMap(name => {
     const value = theme?.[name];
-    return isColor(value) ? [['--tg-theme-' + name.replaceAll('_','-'),value]] : [];
+    return isColor(value) ? [[tokenName(name),value]] : [];
   });
 }
 
-export function applyTheme(root:HTMLElement,theme?:Theme,telegram?:TelegramAppearance,systemScheme:ColorScheme='light') {
-  root.dataset.colorScheme = telegram?.colorScheme ?? systemScheme;
-  for (const name of names) root.style.removeProperty('--tg-theme-' + name.replaceAll('_','-'));
-  for (const [name,value] of themeTokens(theme)) root.style.setProperty(name,value);
+export function applyTheme(root:HTMLElement,theme?:Theme,telegram?:TelegramAppearance,systemScheme:ColorScheme='light',mode:ThemeMode='telegram') {
+  const followTelegram=mode==='telegram';
+  const scheme=followTelegram?(telegram?.colorScheme ?? systemScheme):mode;
+  root.dataset.colorScheme=scheme;
+  for(const name of names)root.style.removeProperty(tokenName(name));
+  if(followTelegram)for(const [name,value] of themeTokens(theme))root.style.setProperty(name,value);
+
   const surface = isColor(theme?.secondary_bg_color) ? 'secondary_bg_color'
-    : isColor(theme?.bg_color) ? 'bg_color' : null;
-  if (!surface) return;
-  telegram?.setHeaderColor?.(surface);
-  telegram?.setBackgroundColor?.(surface);
+    : isColor(theme?.bg_color) ? 'bg_color' : undefined;
+  if(!telegram)return;
+  const brandSurface=scheme==='dark'?'#1c1c1c':'#ffffff';
+  const color=(followTelegram&&surface)||brandSurface;
+  // Telegram added arbitrary header colors in 7.0.
+  const header=telegram.isVersionAtLeast?.('7.0')===false?surface:color;
+  if(header)telegram.setHeaderColor?.(header);
+  telegram.setBackgroundColor?.(color);
+  if(telegram.isVersionAtLeast?.('7.10')!==false) {
+    telegram.setBottomBarColor?.(followTelegram&&isColor(theme?.bottom_bar_bg_color)?'bottom_bar_bg_color':color);
+  }
 }
