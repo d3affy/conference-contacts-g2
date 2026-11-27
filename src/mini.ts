@@ -310,10 +310,23 @@ function eventRow(card:HomeCard) {
   return listEntry(card.title,details,'home-event',card.id,badge,menu);
 }
 
+function homeSourceHint(hasUpcoming:boolean) {
+  if(plugin||!tabLoadedAt.settings)return '';
+  const hasCalendar=Boolean(currentConnection('google_calendar'));
+  if(hasUpcoming&&hasCalendar)return '';
+  const title=hasUpcoming?'Add your meetings':'No upcoming events';
+  const description=hasUpcoming?'See calendar meetings alongside your Luma events.':
+    hasCalendar?'Add a public Luma event to get a brief before you go.':'Add a Luma event or pull in meetings from Google Calendar.';
+  return '<section class="home-source-hint" aria-labelledby="home-source-title"><div class="home-source-copy">'+
+    icon(calendarIcon)+'<div><h2 id="home-source-title">'+title+'</h2><p>'+description+'</p></div></div>'+
+    '<div class="home-source-actions">'+(!hasCalendar?action('Connect calendar','calendar','','quiet'):'')+
+    (!hasUpcoming?action('Add Luma event','source-add','','secondary'):'')+'</div></section>';
+}
+
 function home() {
   const emptyChat=turns.length===0;
   const {cards,suggestions}=homeContext();
-  const welcome=(cards.length?'<section class="home-context" aria-label="Upcoming events" tabindex="0">'+
+  const welcome=homeSourceHint(cards.length>0)+(cards.length?'<section class="home-context" aria-label="Upcoming events" tabindex="0">'+
     listEntries(cards.map(eventRow))+'</section>':'')+
     '<div class="chat-welcome">'+pageHeading('Who are you meeting?','Ask about a person, an upcoming meeting, or a public event.',
       cards.length?'':action('Try the demo programme','demo','','quiet'))+'</div>';
@@ -462,7 +475,7 @@ function syncBottomSheet() {
     if(!signed||bottomSheet.dataset.topic!==JSON.stringify(topicRef))bottomSheet.close();
     return;
   }
-  if(!ready||!signed||setup||tab!=='settings'||topic) {bottomSheet.close();return;}
+  if(!ready||!signed||setup||tab!==bottomSheet.dataset.tab||topic) {bottomSheet.close();return;}
   const events=bottomSheet.querySelector<HTMLElement>('.source-events');
   if(events)events.innerHTML=sourceEvents();
   for(const control of bottomSheet.querySelectorAll<HTMLButtonElement|HTMLInputElement>('button,input'))control.disabled=Boolean(busy);
@@ -473,6 +486,7 @@ function syncBottomSheet() {
 
 function showBottomSheet(title:string,content:string,topicKey='') {
   bottomSheet.dataset.topic=topicKey;
+  bottomSheet.dataset.tab=tab;
   bottomSheet.innerHTML='<div class="bottom-sheet-content"><div class="bottom-sheet-handle" aria-hidden="true"></div>'+
     '<div class="bottom-sheet-header"><h2 id="bottom-sheet-title">'+e(title)+'</h2>'+
     '<button type="button" class="list-entry-action" data-action="sheet-close" aria-label="Close" autofocus>'+icon(closeIcon)+'</button></div>'+
