@@ -9,12 +9,15 @@ import { splitLookup } from './identity.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import { firstChatTitle } from './chat-title.ts';
 import { validTimezone } from './chat-context.ts';
+import { topicAttachments } from './topic-chat.ts';
+import type { TopicAttachment,TopicProposal } from './topic-chat.ts';
+import { readTopicPersonal } from './topic-personal.ts';
 
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
 type Preferences = { about:string; goal:string; runtime:RuntimePreference };
 export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string; event_url?:string };
-export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean; timezone?:string };
+export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean; timezone?:string; attachments?:TopicAttachment[] };
 
 export function runtimeStatus() {
   const socket=process.env.BEFOREHI_CODEX_SOCKET;
@@ -57,6 +60,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
   const message=field(body.message,800,'message');
   const key=field(body.client_request_id,100,'request key');
   const timezone=validTimezone(body.timezone);
+  const attachments=topicAttachments(body.attachments);
   if(body.timezone!==undefined&&!timezone)throw problem(400,'Invalid time zone.');
   const thread=body.thread_id===undefined?undefined:idField(body.thread_id);
   const scope=fields(body.context ?? {});
@@ -68,7 +72,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
   if (Object.values(requestedContext).filter(Boolean).length>1) throw problem(400,'Select one context for this turn.');
   return transaction(db,async c=>{
     await lockPrincipal(c,p);
-    return receipt(c,p.account,'chat',key,{thread,message,context:requestedContext,timezone},async()=>{
+    return receipt(c,p.account,'chat',key,{thread,message,context:requestedContext,timezone,attachments},async()=>{
       const threadId=thread ?? randomUUID();
       const inFlight=(await c.query<{count:number}>(`SELECT count(*)::int AS count FROM work_jobs
         WHERE owner=$1 AND kind='brief' AND input ? 'chat' AND input->>'topic_overview' IS DISTINCT FROM 'true'
@@ -88,6 +92,9 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
           AND input->>'thread_id'=$2 AND state IN ('queued','running') LIMIT 1`,[p.account,thread]);
         if (active.rowCount) throw problem(409,'This conversation already has a turn in progress.');
         if(row.context)context={...row.context};
+      }
+      if(attachments&&(!thread||!await readTopicPersonal(c,p.account,thread))) {
+        throw problem(400,'Open the Brief before attaching a section.');
       }
       const usesEvent=context.meeting_id||context.event_id||context.event_url;
       const brief=usesEvent?undefined:thread?await threadBrief(c,p.account,thread,context.brief_id):
@@ -119,7 +126,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
       }
       const id=randomUUID();
       const preference=(await readPreferences(c,p.account)).runtime as RuntimePreference;
-      const chat:ChatInput={message,context,runtime:preference,timezone,name_chat:!thread&&!connection||undefined};
+      const chat:ChatInput={message,context,runtime:preference,timezone,attachments,name_chat:!thread&&!connection||undefined};
       await c.query("INSERT INTO work_jobs(id,owner,connection_id,kind,input_key,input) VALUES($1,$2,$3,'brief',$4,$5)",
         [id,p.account,connection,'chat:'+key,{chat,name,organization,question:message,thread_id:threadId,channel:p.channel,external:true}]);
       return {thread_id:threadId,job_id:id,thread_title:title};
@@ -152,8 +159,10 @@ export async function chatTurns(db:Pool,owner:string,thread:string,before?:strin
     }
     const marker=before?idField(before):null;
     const jobRows=(await c.query<{id:string;state:string;stage:string;question:string;created_at:Date;brief_id:string|null;
-        runtime?:'codex'|'responses'|'local';reason?:string;fallback?:string; visible:boolean}>(`SELECT j.id,j.state,j.stage,j.created_at,
+        runtime?:'codex'|'responses'|'local';reason?:string;fallback?:string;visible:boolean;
+        attachments:TopicAttachment[]|null;topic_proposal:TopicProposal|null}>(`SELECT j.id,j.state,j.stage,j.created_at,
       j.input->>'question' AS question,j.result->>'brief_id' AS brief_id,j.result->>'runtime' AS runtime,
+      j.input->'chat'->'attachments' AS attachments,j.result->'topic_proposal' AS topic_proposal,
       j.result->>'reason' AS reason,j.result->>'fallback' AS fallback,(j.connection_id IS NULL OR (c.owner=j.owner AND ${grantActive})) AS visible
       FROM work_jobs j LEFT JOIN connections c ON c.id=j.connection_id
       WHERE j.owner=$1 AND j.kind='brief' AND j.input ? 'chat' AND j.input->>'thread_id'=$2
@@ -161,10 +170,13 @@ export async function chatTurns(db:Pool,owner:string,thread:string,before?:strin
       AND ($3::uuid IS NULL OR (j.created_at,j.id)<(SELECT p.created_at,p.id FROM work_jobs p WHERE p.id=$3 AND p.owner=$1 AND p.input->>'thread_id'=$2))
       ORDER BY j.created_at DESC,j.id DESC LIMIT 21`,[owner,thread,marker])).rows;
     const items=[];
-    for(const {brief_id,visible,...row} of jobRows.slice(0,20).reverse()) {
+    for(const {brief_id,visible,attachments,topic_proposal,...row} of jobRows.slice(0,20).reverse()) {
       if (!visible) items.push({...row,question:'Source disconnected'});
-      else items.push({...row,...(brief_id?{brief:await briefView(c,owner,brief_id)}:{})});
+      else items.push({...row,...(brief_id?{brief:await briefView(c,owner,brief_id)}:{}),
+        ...(attachments?{attachments}:{}),...(topic_proposal?{topic_proposal}:{})});
     }
-    return {thread_id:thread,thread_title:title,items,next_cursor:jobRows.length>20?jobRows[19].id:null};
+    const personal=await readTopicPersonal(c,owner,thread);
+    return {thread_id:thread,thread_title:title,items,next_cursor:jobRows.length>20?jobRows[19].id:null,
+      ...(personal?{personal}:{})};
   });
 }

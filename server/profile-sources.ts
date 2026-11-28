@@ -19,7 +19,7 @@ type Provider=typeof providers[number];
 type Project={name:string;description:string;url:string};
 type Source={provider:Provider;url:string;label:string;summary:string;projects:Project[]};
 type SavedSource=Source&{id:string};
-type Step='calendar'|'profile'|'done';
+type Step='calendar'|'profile'|'goal'|'done';
 const githubLogin=/^[a-z0-9][a-z0-9-]{0,38}$/i;
 
 function profileText(value:unknown,length:number) {
@@ -52,10 +52,12 @@ export async function readProfileSetup(db:Pool,owner:string,config:BeforehiConfi
 export async function advanceProfileSetup(db:Pool,p:Principal,value:unknown,config:BeforehiConfig) {
   telegramOnly(p);
   const {step}=fields(value);
-  if(step!=='profile'&&step!=='done')throw problem(400,'Invalid setup step.');
+  if(step!=='profile'&&step!=='goal'&&step!=='done')throw problem(400,'Invalid setup step.');
   await transaction(db,async c=>{
     await lockPrincipal(c,p);
-    await c.query("UPDATE accounts SET onboarding_step=$2 WHERE id=$1 AND onboarding_step<>'done'",[p.account,step]);
+    await c.query(`UPDATE accounts SET onboarding_step=$2 WHERE id=$1 AND
+      array_position(ARRAY['calendar','profile','goal','done'],onboarding_step) <
+      array_position(ARRAY['calendar','profile','goal','done'],$2::text)`,[p.account,step]);
   });
   return readProfileSetup(db,p.account,config);
 }

@@ -7,7 +7,7 @@ import type { ResearchBudget } from './budget.ts';
 import { hostedWeb } from './runtime/chat-protocol.ts';
 import type { ResearchTool } from './runtime/chat-protocol.ts';
 import { localIntent } from './models.ts';
-import { rankPeople } from './ranking.ts';
+import { browsePeople,programmePersonReason,programmePersonSource,rankPeople } from './ranking.ts';
 import { programmeTalks } from './luma-programs.ts';
 import type { Answer } from './personal.ts';
 import type { EventInfo } from './types.ts';
@@ -286,10 +286,13 @@ export class ChatTools {
     const places=new Map(rank.map((entry,index)=>[entry.id,index]));
     const selected=[...people].sort((a,b)=>(places.get(a.id)??Infinity)-(places.get(b.id)??Infinity)).slice(0,8);
     const talks=programmeTalks(page);
+    const defaultCards=new Map(browsePeople(people).map(item=>[item.id,item]));
     const meetings=selected.slice(0,3).map(person=>{
-      const reference=person.sources.find(item=>lumaUrl(item.url)===url);
+      const card=rank.find(item=>item.id===person.id) ?? defaultCards.get(person.id);
+      const reference=programmePersonSource(person,url,card?.reason);
       return {title:person.name,subtitle:[person.role,person.company].filter(Boolean).join(' · '),
-        detail:rank.find(item=>item.id===person.id)?.reason,organization:person.company,url:reference?.url ?? event.url,
+        detail:reference?programmePersonReason(person,reference.quote):undefined,
+        conversation:card?.opener,organization:person.company,url:reference?.url ?? event.url,
         excerpt:reference?.quote};
     });
     if(meetings.length||talks.length)this.recommendations.set(url,{meetings,talks});

@@ -29,6 +29,7 @@ export async function migrate(db: Pool) {
   const beforeHi = await readFile(new URL('./schema-beforehi.sql', import.meta.url), 'utf8');
   const chat = await readFile(new URL('./schema-chat.sql', import.meta.url), 'utf8');
   const topic = await readFile(new URL('./schema-topic.sql', import.meta.url), 'utf8');
+  const topicPersonal = await readFile(new URL('./schema-topic-personal.sql', import.meta.url), 'utf8');
   await transaction(db, async c => {
     await c.query("SELECT pg_advisory_xact_lock(hashtext('g2-schema-v1'))");
     await c.query(schema);
@@ -84,6 +85,14 @@ export async function migrate(db: Pool) {
         UNIQUE (owner,provider,url)
       );
     `);
+    const onboardingGoalMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (9) ON CONFLICT DO NOTHING RETURNING version');
+    if(onboardingGoalMigration.rowCount)await c.query(`
+      ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_onboarding_step_check;
+      ALTER TABLE accounts ADD CONSTRAINT accounts_onboarding_step_check
+        CHECK (onboarding_step IN ('calendar','profile','goal','done'));
+    `);
+    const topicPersonalMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (10) ON CONFLICT DO NOTHING RETURNING version');
+    if(topicPersonalMigration.rowCount) await c.query(topicPersonal);
   });
 }
 

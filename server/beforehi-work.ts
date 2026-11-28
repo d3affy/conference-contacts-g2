@@ -17,15 +17,20 @@ import { normalized } from './identity.ts';
 import { fetchLuma } from './luma.ts';
 import { combineEventListings,sameEventListing } from './event-search.ts';
 import { eventSource,eventSourceLabel } from './event-links.ts';
+import { eventFitReason } from './event-relevance.ts';
 import { programmeTalks } from './luma-programs.ts';
 import { structuredLog } from './logs.ts';
 import { localIntent } from './models.ts';
-import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
+import { browsePeople, normalizeFacets, programmePersonReason, programmePersonSource, rankPeople } from './ranking.ts';
 import type { Candidate,EventInfo,Ranked } from './types.ts';
 import { sendBotMessage } from './telegram-bot.ts';
 import { intentPredicates,researchFacts } from './agent.ts';
 import { researchChat } from './chat-research.ts';
 import type { ChatResearch } from './chat-research.ts';
+import { readPreferences } from './chat.ts';
+import { researchTopicChat } from './topic-chat.ts';
+import type { TopicProposal } from './topic-chat.ts';
+import { applyTopicEdit } from './topic-personal.ts';
 import { paidOwner,ResearchBudget } from './budget.ts';
 import { EvidenceGateway } from './providers.ts';
 import type { XPost } from './providers.ts';
@@ -92,7 +97,7 @@ async function recordProgrammeEvidence(c:PoolClient,job:WorkItem,title:string,
     const url=item.url&&sourceUrl(item.url);
     const excerpt=item.excerpt;
     if(!url||!excerpt||evidence.some(reference=>reference.url===url&&
-      normalized(reference.excerpt ?? '').includes(normalized(item.title))))continue;
+      normalized(reference.excerpt ?? '').includes(normalized(excerpt))))continue;
     const saved=await ingestObservation(scope,{url,issuer:'Programme · '+title,excerpt,observedAt:new Date().toISOString()},
       [{subject:item.title,predicate:'public_program',value:excerpt}],c);
     evidence.push(...saved.evidence);
@@ -105,8 +110,10 @@ function personAnswer(person:Candidate,evidence:Evidence[],rank?:Ranked):Answer 
   const detail = published ? [rank?.reason ?? evidence[0].excerpt,rank?.opener ? 'Ask: ' + rank.opener : undefined].filter(Boolean).join('\n\n')
     : 'The identity or professional role could not be confirmed with a public source.';
   const title = published ? [person.name,role].filter(Boolean).join(' · ') : person.name;
+  const source=rank&&evidence.map(item=>programmePersonSource(person,item.url,rank.reason)).find(Boolean);
   return { answer_id:randomUUID(),outcome:published ? 'supported' : 'partial',hud:title.slice(0,105),detail,
-    as_of:evidence[0]?.observed_at,missing:published ? [] : ['verified_profile'],evidence,contact:published?publicProgrammeContact(person):undefined };
+    as_of:evidence[0]?.observed_at,missing:published ? [] : ['verified_profile'],evidence,contact:published?publicProgrammeContact(person):undefined,
+    why:source?programmePersonReason(person,source.quote):undefined,conversation:published?rank?.opener || undefined:undefined };
 }
 
 export function applyPublicAnnouncements(people:Candidate[],eventName:string,posts:XPost[]):Candidate[] {
@@ -143,17 +150,19 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const result=await gateway.invoke('getxapi_search_posts',{}).catch(()=>undefined);
     if(result?.status==='ok')people=applyPublicAnnouncements(people,event.name,result.items as XPost[]);
   }
-  const goal = job.input.goal ?? '';
+  const profile=await readPreferences(db,job.owner);
+  const suppliedGoal=job.input.goal ?? '';
+  const goal = /^show the (?:public )?programme\.?$/i.test(suppliedGoal)?profile.goal||profile.about||profile.source_about:suppliedGoal;
   const geo = /(?:invest[^.]{0,50}(?:\beurope\b|\beu\b)|инвест[^.]{0,50}европ)/iu.test(goal);
   const intent = localIntent(goal,'');
   const generic = ![intent.requiredRoles,intent.roles,intent.topics,intent.stages,intent.geographies].some(items=>items.length);
-  const selected = generic ? browsePeople(people) : await rankPeople(people,intent,'',deterministic);
+  const selected = generic ? browsePeople(people) : await rankPeople(people,intent,profile.about,deterministic);
   const ranks = new Map(selected.map(rank=>[rank.id,rank]));
   const entries = new Map(people.map(person=>[person.id,person]));
   return transaction(db,async c => {
     if (!await stillValid(c,job)) return;
     const briefId = randomUUID();
-    const items: {id:string;brief_id:string;name:string;role:string;organization:string;attendance:string}[] = [];
+    const items: {id:string;brief_id:string;name:string;role:string;organization:string;attendance:string;why?:string}[] = [];
     const allEvidence: Evidence[] = [];
     for (const id of ranks.keys()) {
       const person = entries.get(id);
@@ -167,7 +176,8 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       }
       const answer = personAnswer(person,refs,ranks.get(id));
       await putBrief(c,job.owner,job.connection_id,person.name + ' | ' + person.company,person.name,answer);
-      items.push({id,brief_id:answer.answer_id,name:person.name,role:person.role,organization:person.company,attendance:person.attendance});
+      items.push({id,brief_id:answer.answer_id,name:person.name,role:person.role,organization:person.company,attendance:person.attendance,
+        why:answer.why});
       allEvidence.push(...refs.slice(0,2));
       if (items.length === 10) break;
     }
@@ -179,9 +189,12 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const answer: Answer = {answer_id:briefId,outcome:status,hud:items.slice(0,3).map(p=>p.name).join(' · ') || 'No verified matches',detail,
       evidence:[...new Map(allEvidence.map(e=>[e.id,e])).values()],as_of:allEvidence[0]?.observed_at,
       missing:items.length ? [] : [geo ? 'verified_deal_geography' : 'public_programme_match'],
-      event:page?event:undefined,recommendations:{meetings:items.map(person=>({title:person.name,
+      event:page?event:undefined,
+      why:page?eventFitReason({event,description:page.description.map(line=>line.text).join(' ')},
+        [goal,profile.about,profile.source_about].filter(Boolean).join(' '),/\p{Script=Cyrillic}/u.test(goal)):undefined,
+      recommendations:{meetings:items.map(person=>({title:person.name,
         subtitle:[person.role,person.organization].filter(Boolean).join(' · '),
-        detail:ranks.get(person.id)?.reason,brief_id:person.brief_id})),talks}};
+        detail:person.why,brief_id:person.brief_id})),talks}};
     await putBrief(c,job.owner,job.connection_id,event.name,event.name,answer);
     if (job.connection_id) await c.query("UPDATE connections SET coverage='program_only',synced_at=now() WHERE id=$1 AND owner=$2",[job.connection_id,job.owner]);
     return complete(c,job,items.length ? 'done' : 'partial','Complete',
@@ -213,7 +226,7 @@ async function discoveredEventCards(c:PoolClient,job:WorkItem,search:NonNullable
   // Two accounts can see the same events in a different order.
   const starts=[...new Set(search.events.map(({event})=>new Date(event.start).toISOString()))].sort();
   for(const start of starts)await c.query("SELECT pg_advisory_xact_lock(hashtext('beforehi-event:' || $1))",[start]);
-  for(const {event:listing,description,recommendations} of search.events) {
+  for(const {event:listing,description,recommendations,why} of search.events) {
     const startsAt=new Date(listing.start);
     const observed={...listing,start:startsAt.toISOString()};
     const aliases=[observed.url,...(observed.source_urls ?? [])];
@@ -235,9 +248,11 @@ async function discoveredEventCards(c:PoolClient,job:WorkItem,search:NonNullable
       observedAt:new Date().toISOString()},[{subject:event.name,predicate:'public_program',value:detail}],c);
     const evidence=source.evidence;
     await recordProgrammeEvidence(c,job,event.name,recommendations,evidence);
-    await putBrief(c,job.owner,job.connection_id,'',event.name,{answer_id:briefId,outcome:'supported',hud:detail.slice(0,140),
-      detail,evidence,missing:[],event,recommendations});
-    cards.push({...event,brief_id:briefId});
+    const overview=detail.match(/^.{16,160}?[.!?](?=\s|$)/u)?.[0] ??
+      (detail.length<=140?detail:detail.slice(0,137).replace(/\s+\S*$/u,'')+'…');
+    await putBrief(c,job.owner,job.connection_id,'',event.name,{answer_id:briefId,outcome:'supported',hud:overview,
+      detail,evidence,missing:[],event,recommendations,why});
+    cards.push({...event,brief_id:briefId,why});
   }
   return cards;
 }
@@ -259,6 +274,44 @@ function eventSearchDetail(search:NonNullable<ChatResearch['eventSearch']>,reaso
 }
 
 async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
+  const discussion=await researchTopicChat(db,job,config.fetcher ?? fetch);
+  if(discussion) {
+    return transaction(db,async c=>{
+      if(!await stillValid(c,job))return;
+      const {thread_id,question,channel}=job.input;
+      if(!(await c.query('SELECT 1 FROM threads WHERE id=$1 AND owner=$2 FOR SHARE',[thread_id,job.owner])).rowCount)
+        return complete(c,job,'failed','Conversation removed',null);
+      const ru=/\p{Script=Cyrillic}/u.test(question);
+      let detail=discussion.text;
+      let proposal:TopicProposal|undefined;
+      let personalUpdated=false;
+      const change=discussion.change;
+      if(change?.immediate) {
+        try {
+          await applyTopicEdit(c,job.owner,thread_id,change.edit,change.version);
+          personalUpdated=true;
+          detail=change.edit.action==='mark'?(change.edit.marked?(ru?'Отметка добавлена.':'Marked.'):(ru?'Отметка снята.':'Mark cleared.')):
+            change.edit.action==='set_conversation'?(ru?'Обновил «С чего начать разговор» в Brief.':'Conversation starter updated in Brief.'):
+              (ru?'Добавил заметку в Brief.':'Note added to Brief.');
+        } catch(error) {
+          if((error as {statusCode?:number}).statusCode!==409)throw error;
+          detail=ru?'Brief изменился. Повтори запрос, чтобы применить изменение.':'The Brief changed. Send the request again to apply your change.';
+        }
+      } else if(change) {
+        proposal={edit:change.edit,version:change.version};
+        detail=change.edit.action==='mark'?(ru?'Добавить отметку в Brief?':'Add a mark in Brief?'):
+          (ru?'Добавить это в заметки в Brief?':'Add this to your Brief notes?');
+      }
+      const id=randomUUID();
+      const answer:Answer={answer_id:id,outcome:'partial',hud:detail.slice(0,100),detail,evidence:[],missing:['topic_discussion'],
+        reply:[{kind:'clarification',text:detail,evidence_ids:[]}]};
+      await putBrief(c,job.owner,job.connection_id,'',discussion.title,answer);
+      await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
+        [randomUUID(),thread_id,id,question,channel]);
+      return complete(c,job,'done','Complete',{brief_id:id,thread_id,runtime:discussion.runtime,topic_proposal:proposal,
+        topic_personal_updated:personalUpdated||undefined});
+    });
+  }
   const research=await researchChat(db,job,config.fetcher ?? fetch);
   const {message}=job.input.chat!;
   const russian=/\p{Script=Cyrillic}/u.test(message);
@@ -337,7 +390,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
         ...research.focus.person,brief_id:research.focus.person.brief_id??id}:undefined}:undefined,
       event_links:research.eventSearch?.links,event_choices:research.eventChoices,
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
-      ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,
+      ...(facts.length?{facts,conversation:research.conversation || undefined,why:research.why,contact:research.contact,
         recommendations:research.recommendations}:{}),
       ...(ambiguous?{candidates:research.candidates.map((match,index)=>({
         id:String(index+1),name:match.name,organization:match.organization,role:'',url:match.source.url,

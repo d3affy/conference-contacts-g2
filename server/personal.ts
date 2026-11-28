@@ -11,13 +11,15 @@ import type { ChatFocus } from './chat-context.ts';
 
 type Queryable = Pool | PoolClient;
 export type Evidence = { id: string; claim_id: string; url: string; label: string; observed_at: string; excerpt?: string };
-export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; url?:string; brief_id?:string; organization?:string; excerpt?:string };
+export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; url?:string; brief_id?:string;
+  organization?:string; excerpt?:string; conversation?:string };
 export type Answer = {
   answer_id: string; outcome: 'supported' | 'partial' | 'ambiguous' | 'unavailable';
   hud: string; detail: string; as_of?: string; missing: string[]; evidence: Evidence[];
   candidates?: { id: string; name: string; role: string; organization: string; attendance?: string; url?:string }[];
   facts?: {text:string;evidence_id:string;kind:string;date?:string}[];
   conversation?:string;
+  why?:string;
   reply?:ChatReply[];
   followups?:Followup[];
   covered?:FollowupIntent[];
@@ -25,7 +27,7 @@ export type Answer = {
   contact?: { url: string; label: string };
   recommendations?: { meetings:ProgrammeItem[]; talks:ProgrammeItem[] };
   event?:EventInfo;
-  events?:Array<EventInfo & {brief_id:string}>;
+  events?:Array<EventInfo & {brief_id:string;why?:string}>;
   event_links?:Array<{url:string;label:string}>;
   event_choices?:EventInfo[];
   focus?:ChatFocus;

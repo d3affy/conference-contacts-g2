@@ -42,6 +42,22 @@ function goalMatch(person: Candidate, intent: Intent): GoalMatch | undefined {
   return result;
 }
 type RankModel=(instruction:string,input:unknown)=>Promise<unknown>;
+export function programmePersonSource(person:Candidate,url:string,selected?:string) {
+  const sources=person.sources.filter(source=>source.url===url&&source.quote.trim());
+  const byDetail=[...sources].sort((a,b)=>b.quote.length-a.quote.length);
+  const richer=byDetail.find(source=>source.quote.length>=Math.max(65,(selected?.length ?? 0)+20));
+  return richer ?? (selected?sources.find(source=>source.quote.startsWith(selected)):undefined) ?? byDetail[0];
+}
+
+export function programmePersonReason(person:Candidate,quote:string) {
+  const clean=quote.replace(/\s+/gu,' ').trim();
+  const block=clean.startsWith(person.name+' — ')?clean.slice(person.name.length+3):clean;
+  const description=block.split(/(?<=[.!?])\s+/u)[0];
+  const remainder=block.slice(description.length).trim();
+  const reason=remainder.length>=25&&block.length<=220?block:description;
+  return reason.length<=220?reason:reason.slice(0,217).replace(/\s+\S*$/u,'')+'…';
+}
+
 function card(person:Candidate,index=0,intent?:Intent):Ranked {
   const source=person.sources[index];
   const reason=source?.quote || person.bio || person.role || 'Listed in the public event program.';

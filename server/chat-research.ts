@@ -11,7 +11,7 @@ import { combineEventListings,eventDiscoveryQueries,eventDiscoveryRequest,eventI
   matchEventDiscovery,matchEventTitle,matchesEventEdition,sameEventListing } from './event-search.ts';
 import type { EventDiscoveryRequest } from './event-search.ts';
 import { eventPageUrl,eventSource } from './event-links.ts';
-import { rankEventSearch } from './event-relevance.ts';
+import { eventFitReason, eventReasonTopics, rankEventSearch } from './event-relevance.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import type { Answer,Evidence } from './personal.ts';
 import { codexTurn } from './runtime/codex-turn.ts';
@@ -35,10 +35,11 @@ export type ChatResearch={
   conversation:string;clarification:string;reason:string;runtime:'codex'|'responses'|'local';
   tools:string[];requestedRuntime:'codex'|'responses';fallback?:string;
   contact?:Answer['contact'];
+  why?:string;
   recommendations?:Answer['recommendations'];
   event?:Answer['event'];
   threadTitle?:string;
-  eventSearch?:{from:string;through:string;events:Array<{event:EventInfo;description:string;recommendations:Answer['recommendations']}>;
+  eventSearch?:{from:string;through:string;events:Array<{event:EventInfo;description:string;recommendations:Answer['recommendations'];why?:string}>;
     links:NonNullable<Answer['event_links']>;coverage?:SearchCoverage[];comment?:string};
   eventChoices?:Answer['event_choices'];
   focus?:{event?:EventInfo;person?:Omit<ChatPerson,'brief_id'>&{brief_id?:string}};
@@ -130,6 +131,7 @@ async function conversationContext(db:Pool,job:WorkItem) {
       b.answer ? 'focus' OR jsonb_typeof(b.answer->'event')='object' AS has_focus FROM turns t JOIN threads h ON h.id=t.thread_id
     JOIN briefs b ON b.id=t.brief_id AND b.owner=h.owner LEFT JOIN connections c ON c.id=b.connection_id
     WHERE h.owner=$1 AND h.id=$2 AND (b.connection_id IS NULL OR (c.owner=h.owner AND ${grantActive}))
+    AND (b.answer->'missing' ? 'topic_discussion') IS DISTINCT FROM true
     ORDER BY t.created_at DESC,t.id DESC`,[job.owner,job.input.thread_id]);
   const covered=rows.flatMap(row=>row.outcome!=='supported'?[]:row.covered ?? [
     ...(row.starter?['conversation' as const]:[]),followupIntent(row.question),
@@ -227,9 +229,12 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
   });
   const details=[...new Map(facts.map(f=>[normalized(f.quote),f])).values()].slice(0,4);
   const suggested=clean(row.conversation,225);
+  const explanation=(row.why&&typeof row.why==='object'?row.why:{}) as {text?:unknown;source?:unknown};
+  const why=clean(explanation.text,220);
   return {person,organization,title:clean(row.title,130),facts:details,candidates:distinct,
     threadTitle:generatedChatTitle(row.chat_title),
     conversation:suggested.endsWith('?')?suggested:'',
+    why:why&&permittedText(why)===why&&!/[<>]/u.test(why)&&details.some(fact=>fact.source.id===explanation.source)?why:undefined,
     clarification:clarifyingQuestion(row.clarification),
     reply:replyDrafts(row.reply,details,question,sources),followups:draftFollowups(row.followups),
     covered:followupIntents.filter(intent=>Array.isArray(row.covered)&&row.covered.includes(intent))};
@@ -349,6 +354,16 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     (historyPeople.length===1?historyPeople[0]:undefined):undefined;
   const contextEvent=currentEvent ?? (historyEvents.length===1?historyEvents[0]:undefined);
   const budget=new ResearchBudget(db,job.id+'-chat-'+job.attempts,Date.now()+34_000,'development',13);
+  const eventProfile=permittedText([preference.goal,preference.about,preference.source_about].filter(Boolean).join('. ')).slice(0,500);
+  const explainEventCards=async(search:NonNullable<ChatResearch['eventSearch']>,addComment:boolean)=>{
+    if(!search.events.length)return;
+    const result=key&&await scoped(db,job)?await eventSearchComment(budget,key,permittedText(message),search.events,fetcher,
+      eventReasonTopics(search.events,eventProfile)):undefined;
+    if(addComment)search.comment=result?.comment;
+    search.events.forEach((page,index)=>{
+      page.why=result?.reasons.get(index+1) ?? eventFitReason(page,[message,eventProfile].filter(Boolean).join(' '),ru(message));
+    });
+  };
   const tools=new ChatTools(budget,{openai:key,exa:ownerAllowed?process.env.EXA_API_KEY:undefined,
     getx:ownerAllowed?process.env.GETXAPI_API_KEY:undefined,pdl:ownerAllowed?process.env.PDL_API_KEY:undefined,pdlMicroUsd},fetcher,
     [message,goal].filter(Boolean).join(' '));
@@ -637,8 +652,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     selection.answer_type==='event_cards'||!reply&&!namedEvent?searchState.result:undefined;
   if(finishedSearch) {
     const {reason,search}=finishedSearch;
-    if(key&&search.events.length&&await scoped(db,job))
-      search.comment=await eventSearchComment(budget,key,permittedText(message),search.events,fetcher);
+    await explainEventCards(search,true);
     const threadTitle=name_chat?generatedChatTitle(selection.chat_title)||searchState.threadTitle:undefined;
     return {title:ru(message)?'Поиск событий':'Event search',person:'',organization:'',facts:[],candidates:[],conversation:'',
       clarification:'',reason,runtime:discovery?'local':mode,threadTitle,requestedRuntime:requested,tools:[...tools.used],
@@ -775,12 +789,12 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     found.facts.some(fact=>normalized(fact.quote).includes(normalized(found.person)))?{name:found.person,organization:found.organization||undefined}:undefined);
   const focusedEvent=!job.connection_id?(contextEvent??event):undefined;
   const combinedSearch=combined?searchState.result:undefined;
-  if(key&&combinedSearch?.search.events.length&&!hasDirectReply&&await scoped(db,job))
-    combinedSearch.search.comment=await eventSearchComment(budget,key,permittedText(message),combinedSearch.search.events,fetcher);
+  if(combinedSearch)await explainEventCards(combinedSearch.search,!hasDirectReply);
   return {title:choices.length||needsHint?'Choose a person':(event?.name||talk?.title||found.person||found.title||anchor.name||contextEvent?.name||programme?.title||topicBrief?.answer.event?.name||'Research brief'),
     person:needsHint?'':found.person,organization:needsHint?'':found.organization,
     facts:usable?found.facts:earlier?[earlier]:[],candidates:choices,contact,
-    conversation,clarification:found.clarification,reason:combinedSearch?.search.events.length?'observed':reason,runtime:mode,
+    conversation,why:usable&&found.person&&!programmeList&&!advice?found.why||found.facts[0]?.quote.slice(0,220):undefined,
+    clarification:found.clarification,reason:combinedSearch?.search.events.length?'observed':reason,runtime:mode,
     event:combinedSearch||contextEvent&&!context.event_id?undefined:event,eventSearch:combinedSearch?.search,
     focus:focusedEvent||focusedPerson?{event:focusedEvent,person:focusedPerson}:undefined,
     recommendations,reply:response,followups,covered,intent,

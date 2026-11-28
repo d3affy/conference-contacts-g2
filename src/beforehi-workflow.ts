@@ -1,8 +1,8 @@
 import { BeforehiError } from './beforehi-client.ts';
-import type { BookmarkPage, Brief, ChatContext, ChatThread, Job, OpenTopic, Started, TopicRef } from './beforehi-client.ts';
+import type { BookmarkPage, Brief, BriefAttachment, ChatContext, ChatThread, Job, OpenTopic, Started, TopicRef, TopicPersonal } from './beforehi-client.ts';
 
 type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
-type Question = { message: string; threadId?: string; context?: ChatContext; timezone?: string };
+type Question = { message: string; threadId?: string; context?: ChatContext; timezone?: string; attachments?: BriefAttachment[] };
 type ChatStarted = Started & { thread_id: string };
 type BriefResult = NonNullable<Job['result']> & { brief: Brief };
 type SaveReceipt = { bookmark_id: string; saved_at: string };
@@ -92,12 +92,12 @@ export function createBeforehiWorkflow(request: Request) {
   }
 
   return {
-    async sendQuestion({ message, threadId, context, timezone }: Question): Promise<ChatStarted> {
+    async sendQuestion({ message, threadId, context, timezone, attachments }: Question): Promise<ChatStarted> {
       const text = message.trim();
-      const scope = JSON.stringify([text, threadId, context?.brief_id, context?.meeting_id, context?.event_id, timezone]);
+      const scope = JSON.stringify([text, threadId, context?.brief_id, context?.meeting_id, context?.event_id, timezone, attachments]);
       return withReceipt(questions, scope, async key => {
         const result = await request<Started>('/chat/turns', 'POST', {
-          message: text, context, timezone, thread_id: threadId, client_request_id: key,
+          message: text, context, timezone, attachments, thread_id: threadId, client_request_id: key,
         });
         if (!result.thread_id) throw new Error('Could not open this conversation.');
         return { ...result, thread_id: result.thread_id };
@@ -105,6 +105,8 @@ export function createBeforehiWorkflow(request: Request) {
     },
     openTopic: (ref: TopicRef, { prepare = true, retry = false } = {}) =>
       request<OpenTopic>('/chat/topics/open', 'POST', { ref, prepare, retry }),
+    editTopic: (threadId:string, edit:Record<string,unknown>) =>
+      request<TopicPersonal>('/chat/topics/' + encodeURIComponent(threadId) + '/brief', 'POST', edit),
     loadRecentChat: () => request<{ thread_id: string | null }>('/chat/recent'),
     loadThread: (id: string, before?: string) => request<ChatThread>('/chat/threads/' + encodeURIComponent(id) +
       (before ? '?before=' + encodeURIComponent(before) : '')),

@@ -9,6 +9,7 @@ import { briefView,grantActive } from './personal.ts';
 import type { Answer,Brief } from './personal.ts';
 import type { Candidate } from './types.ts';
 import type { ChatInput } from './chat.ts';
+import { readTopicPersonal } from './topic-personal.ts';
 
 type SubjectCandidate = {candidate_id:string;label:string;qualifier:string;role:string;entry?:Candidate;connection?:string};
 type BriefInput = {
@@ -172,12 +173,13 @@ export async function viewJob(db:Pool,owner:string,id:string) {
   const row = (await db.query(`SELECT j.id,j.state,j.stage,j.result FROM work_jobs j LEFT JOIN connections c ON c.id=j.connection_id
     WHERE j.id=$1 AND j.owner=$2 AND (j.connection_id IS NULL OR (c.owner=$2 AND ${grantActive}))`,[id,owner])).rows[0];
   if (!row) throw problem(404,'Job not found.');
-  const result = row.result as {brief_id?:string; people?:{brief_id:string}[]} | null;
+  const result = row.result as {brief_id?:string;people?:{brief_id:string}[];thread_id?:string;topic_personal_updated?:boolean} | null;
   if (result?.brief_id) {
     const brief = await briefView(db,owner,result.brief_id);
     row.result = brief.answer.outcome === 'unavailable' || brief.answer.missing.includes('evidence')
       ? {brief_id:brief.id,brief}
-      : {...result,brief};
+      : {...result,brief,...(result.topic_personal_updated&&result.thread_id?
+        {personal:await readTopicPersonal(db,owner,result.thread_id)}:{})};
   }
   return row as { id:string; state:string; stage:string; result: (typeof result & {brief?:Brief}) | null };
 }

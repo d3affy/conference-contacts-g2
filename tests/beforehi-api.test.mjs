@@ -97,6 +97,9 @@ test('onboarding progress and public project sources follow the Telegram account
     assert.match((await request('GET','/preferences',owner)).json().source_about,/ClearFrame/);
     assert.deepEqual((await request('GET','/profile/setup',other)).json().sources,[]);
     assert.equal((await request('DELETE','/profile/sources/'+id,other)).statusCode,404);
+    assert.equal((await request('PATCH','/profile/setup',owner,{step:'goal'})).json().step,'goal');
+    assert.equal((await request('GET','/profile/setup',owner)).json().step,'goal');
+    assert.equal((await request('PATCH','/profile/setup',owner,{step:'profile'})).json().step,'goal');
     assert.equal((await request('PATCH','/profile/setup',owner,{step:'done'})).json().step,'done');
     assert.equal((await request('PATCH','/profile/setup',owner,{step:'profile'})).json().step,'done');
     assert.equal((await request('DELETE','/profile/sources/'+id,owner)).statusCode,204);
@@ -543,8 +546,10 @@ test('the agent routes informal requests to verified event cards with Save', ena
           assert.equal(input.events[0].name,scenario.first);
           assert.ok(input.events.every(event=>!event.name.includes('Hamburg')));
           assert.ok(!body.input.includes('Private profile signal'));
-          const result=index===0?{comment:verifiedComment,evidence:[{event:1,quote:rows[2].description}]}:
-            {comment:unsupportedComment,evidence:[{event:1,quote:'Any founder is promised funding overnight.'}]};
+          const result=index===0?{comment:verifiedComment,evidence:[{event:1,quote:rows[2].description}],
+            reasons:[{event:1,quote:rows[2].description,reason:'На питчах Web3 можно обсудить твой стартап с венчурными инвесторами.'}]}:
+            {comment:unsupportedComment,evidence:[{event:1,quote:'Any founder is promised funding overnight.'}],
+              reasons:[{event:1,quote:'Money is guaranteed.',reason:unsupportedComment}]};
           return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{type:'message',content:[{
             type:'output_text',text:JSON.stringify(result),
           }]}]});
@@ -590,11 +595,13 @@ test('the agent routes informal requests to verified event cards with Save', ena
     if(index===0) {
       assert.equal(cards.filter(card=>card.name===crypto).length,1);
       assert.ok(!cards.some(card=>card.name===ai));
+      assert.equal(cards[0].why,'На питчах Web3 можно обсудить твой стартап с венчурными инвесторами.');
       assert.ok(job.result.brief.answer.detail.includes(verifiedComment));
       const thread=(await request('GET','/chat/threads/'+turn.json().thread_id,token)).json();
       assert.ok(thread.items[0].brief.answer.detail.includes(verifiedComment));
     }
     assert.ok(!job.result.brief.answer.detail.includes(unsupportedComment));
+    assert.ok(cards.every(card=>card.why&&card.why!==unsupportedComment));
     if(scenario.only)assert.equal(cards.length,1);
     assert.ok(cards.every(card=>card.city==='Berlin'&&Date.parse(card.start)>=Date.parse('2026-11-28T00:00:00+01:00')));
     assert.ok(job.result.tools.includes('search_events'));
@@ -1007,6 +1014,50 @@ async function telegram(id) {
   assert.equal(response.statusCode, 200, response.body);
   return response.json().token;
 }
+
+test('Ask keeps a removable Brief snapshot per turn and only applies personal edits when authorized',enabled,async()=>{
+  const user=8095201;
+  const token=await telegram(user);
+  const owner=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[user])).rows[0].id;
+  const id=randomUUID();
+  const opener='What makes prototype reviews slow for your team?';
+  await db.query('INSERT INTO briefs(id,owner,subject,title,answer) VALUES($1,$2,$3,$4,$5)',[id,owner,
+    'Mira Lee | FrameLab','Mira Lee',{answer_id:id,outcome:'supported',hud:'Head of Design at FrameLab',
+      detail:'Head of Design at FrameLab',missing:[],evidence:[],conversation:opener}]);
+  const open=async()=> (await request('POST','/chat/topics/open',token,{ref:{kind:'brief',brief_id:id}})).json();
+  const topic=await open();
+  const attachment={kind:'conversation',text:opener};
+  const attach=await request('POST','/chat/turns',token,{message:'Why open with this?',thread_id:topic.thread_id,
+    client_request_id:'topic-attachment',attachments:[attachment]});
+  assert.equal(attach.statusCode,202,attach.body);
+  const thread=()=>request('GET','/chat/threads/'+topic.thread_id,token).then(result=>result.json());
+  assert.deepEqual((await thread()).items.at(-1).attachments,[attachment]);
+  await runBeforehiOne(db,config);
+  assert.match((await thread()).items.at(-1).brief.answer.detail,/prototype reviews/i);
+  assert.equal((await open()).personal.version,0);
+
+  const send=async (message,key)=>{
+    const response=await request('POST','/chat/turns',token,{message,thread_id:topic.thread_id,client_request_id:key});
+    assert.equal(response.statusCode,202,response.body);
+    await runBeforehiOne(db,config);
+    return (await thread()).items.at(-1);
+  };
+  const observed=await send('Мира попросила демо','topic-suggest-note');
+  assert.equal(observed.topic_proposal.edit.action,'add_note');
+  assert.deepEqual((await open()).personal.notes,[]);
+  const confirm=await request('POST','/chat/topics/'+topic.thread_id+'/brief',token,{action:'confirm',job_id:observed.id,
+    version:observed.topic_proposal.version,client_request_id:'topic-confirm-note',approved:true});
+  assert.equal(confirm.statusCode,200,confirm.body);
+  assert.equal((await open()).personal.notes[0].text,'Мира попросила демо');
+  assert.equal((await thread()).items.at(-1).topic_proposal.resolved,true);
+
+  await send('Отметь, что мы поговорили','topic-mark-met');
+  assert.equal((await open()).personal.marked,true);
+  const update=await send('Замени вопрос для знакомства на «Как команда собирает правки к прототипам?»','topic-update-opener');
+  const polled=(await request('GET','/jobs/'+update.id,token)).json();
+  assert.equal(polled.result.personal.conversation,'Как команда собирает правки к прототипам?');
+  assert.equal((await open()).personal.conversation,'Как команда собирает правки к прототипам?');
+});
 
 test('Telegram rejects expiry, tampering and replay, and does not cache an authenticated response', enabled, async () => {
   const valid = signedInit(101);

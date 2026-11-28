@@ -16,6 +16,7 @@ import { directorySearch, selectCandidate, startBrief, viewJob } from './briefs.
 import { chatTurns,readPreferences,recentChat,savePreferences,startChat } from './chat.ts';
 import { listHomeEvents } from './home-events.ts';
 import { openTopic } from './topics.ts';
+import { applyTopicEdit, confirmTopicProposal, parseEdit, readTopicPersonal } from './topic-personal.ts';
 import { addProfileSource,advanceProfileSetup,deleteProfileSource,finishGithubProfile,readProfileSetup,startGithubProfile } from './profile-sources.ts';
 
 type Id = {Params: {id: string}};
@@ -161,8 +162,30 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       const p=principal(req); await limit('topic:'+p.account,60);
       return reply.send(await openTopic(db,p,req.body));
     });
+    api.post<Id>('/chat/topics/:id/brief',{bodyLimit:8192},async (req,reply)=>{
+      const p=principal(req);
+      await limit('topic-edit:'+p.account,90);
+      const body=fields(req.body);
+      const thread=idField(req.params.id);
+      const version=body.version;
+      if(typeof version!=='number')throw problem(400,'Invalid brief version.');
+      const key=field(body.client_request_id,100,'request key');
+      const result=await transaction(db,async c=>{
+        await lockPrincipal(c,p);
+        if(body.action==='confirm') {
+          const job=idField(body.job_id);
+          if(typeof body.approved!=='boolean')throw problem(400,'Invalid proposal decision.');
+          return confirmTopicProposal(c,p.account,thread,job,body.approved,key);
+        }
+        const edit=parseEdit(body);
+        if(!await readTopicPersonal(c,p.account,thread))throw problem(404,'Topic not found.');
+        return receipt(c,p.account,'topic-edit',key,{thread,edit,version},
+          ()=>applyTopicEdit(c,p.account,thread,edit,version));
+      });
+      return reply.send(result);
+    });
     api.get<Id & {Querystring:{before?:string}}>('/chat/threads/:id',req=>chatTurns(db,principal(req).account,idField(req.params.id),req.query.before));
-    api.post('/chat/turns',{bodyLimit:8192},async (req,reply)=>{
+    api.post('/chat/turns',{bodyLimit:28_000},async (req,reply)=>{
       const p=principal(req);
       await limit('chat:'+p.account,45);
       return reply.code(202).send(await startChat(db,p,req.body));

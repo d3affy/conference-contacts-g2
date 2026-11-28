@@ -45,6 +45,23 @@ const weights={chat:2,saved:3,upcoming:4,import:3,calendar:1};
 type Signal={kind:keyof typeof weights;text:string;seen_at:Date};
 type EventPage={event:EventInfo;description:string;recommendations?:Answer['recommendations']};
 
+export function eventReasonTopics(pages:EventPage[],goal:string) {
+  const profile=features(permittedChatText(goal));
+  const advertised=features(pages.map(page=>page.event.name+' '+page.description).join(' '));
+  return [...profile].flatMap(([topic,weight])=>weight===1&&advertised.has(topic)?[topic]:[]).slice(0,8);
+}
+
+export function eventFitReason(page:EventPage,goal:string,russian:boolean) {
+  const wanted=features(permittedChatText(goal));
+  const lines=[...(page.recommendations?.talks ?? []).map(item=>item.title),
+    ...(page.description.match(/[^.!?]+[.!?]?/gu) ?? [])]
+    .map(line=>line.trim()).filter(line=>line.length>=16&&line.length<=220);
+  const match=lines.find(line=>[...features(line)].some(([word])=>wanted.has(word)));
+  if(match)return russian?'По твоим интересам в программе есть «'+match.replace(/[.!?]+$/u,'')+'».':
+    '“'+match.replace(/[.!?]+$/u,'')+'” matches your interests.';
+  return lines[0];
+}
+
 async function historySignals(db:Pool,owner:string) {
   const {rows}=await db.query<Signal>(`
     (SELECT 'chat' AS kind, concat_ws(' ',t.question,e.info->>'name') AS text,t.created_at AS seen_at
@@ -53,6 +70,7 @@ async function historySignals(db:Pool,owner:string) {
      LEFT JOIN topic_threads x ON x.thread_id=h.id AND x.owner=h.owner
      LEFT JOIN events e ON e.id=x.context->>'event_id' AND e.id<>'beforehi-demo-program'
      WHERE h.owner=$1 AND (b.connection_id IS NULL OR ${grantActive})
+       AND (b.answer->'missing' ? 'topic_discussion') IS DISTINCT FROM true
      ORDER BY t.created_at DESC,t.id DESC LIMIT 300)
     UNION ALL
     (SELECT CASE WHEN s.upcoming THEN 'upcoming' ELSE 'saved' END,

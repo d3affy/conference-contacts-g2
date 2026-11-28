@@ -14,6 +14,7 @@ import { eventPageUrl,eventSource,eventSourceLabel } from './event-links.ts';
 import type { Brief } from './personal.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import type { EventInfo } from './types.ts';
+import { readTopicPersonal } from './topic-personal.ts';
 
 type EventRef={kind:'event';event_id?:string;url?:string};
 type MeetingRef={kind:'meeting';meeting_id:string};
@@ -166,9 +167,10 @@ async function recommendationTopic(c:PoolClient,owner:string,ref:RecommendationR
     normalized(evidence.excerpt ?? '').includes(normalized(item.title)));
   const excerpt=item.excerpt || (kind==='talk'?[item.subtitle,item.title].filter(Boolean).join(' · '):'');
   const id=randomUUID();
-  const detail=item.detail||excerpt||matching[0]?.excerpt||source||item.title;
+  const detail=excerpt||matching[0]?.excerpt||source||item.title;
   await putBrief(c,owner,connection,subject,item.title,{answer_id:id,outcome:matching.length?'supported':'partial',
-    hud:detail,detail,evidence:matching,missing:[],topic_context:{kind,source}});
+    hud:detail,detail,evidence:matching,missing:[],topic_context:{kind,source},
+    ...(kind==='person'?{why:item.detail,conversation:item.conversation}:{})});
   return {key,topic,brief:await briefView(c,owner,id),context:{brief_id:id}};
 }
 
@@ -230,6 +232,7 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
     if(request.prepare!==false&&(topic.kind==='event'||topic.kind==='meeting')&&(initial||retry)) {
       overview=await queueOverview(c,p,thread,source);
     }
-    return {thread_id:thread,topic,brief,overview:overview?{job_id:overview.id,state:overview.state,stage:overview.stage}:undefined};
+    return {thread_id:thread,topic,brief,overview:overview?{job_id:overview.id,state:overview.state,stage:overview.stage}:undefined,
+      personal:await readTopicPersonal(c,p.account,thread)};
   });
 }

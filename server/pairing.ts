@@ -53,17 +53,19 @@ async function currentAccount(c: PoolClient, installation: string) {
 }
 
 async function transferSnapshot(c: PoolClient, account: string) {
-  const r = await c.query<{briefs: number; bookmarks: number; conversations: number; jobs: number; busy: boolean; revision: string}>(`
+  const r = await c.query<{briefs: number; bookmarks: number; conversations: number; jobs: number; personal: number; busy: boolean; revision: string}>(`
     SELECT (SELECT count(*)::int FROM briefs WHERE owner=$1) AS briefs,
            (SELECT count(*)::int FROM bookmarks WHERE owner=$1) AS bookmarks,
            (SELECT count(*)::int FROM threads WHERE owner=$1) AS conversations,
            (SELECT count(*)::int FROM work_jobs WHERE owner=$1) AS jobs,
+           (SELECT count(*)::int FROM topic_personal WHERE owner=$1 AND version>0) AS personal,
            EXISTS(SELECT 1 FROM work_jobs WHERE owner=$1 AND state IN ('queued','running','waiting_input')) AS busy,
            md5(CONCAT(
              (SELECT string_agg(CONCAT(id,version),',' ORDER BY id) FROM bookmarks WHERE owner=$1),
              (SELECT string_agg(id::text,',' ORDER BY id) FROM threads WHERE owner=$1),
              (SELECT string_agg(id::text,',' ORDER BY id) FROM briefs WHERE owner=$1),
-             (SELECT string_agg(CONCAT(id,state),',' ORDER BY id) FROM work_jobs WHERE owner=$1))) AS revision`, [account]);
+             (SELECT string_agg(CONCAT(id,state),',' ORDER BY id) FROM work_jobs WHERE owner=$1),
+             (SELECT string_agg(CONCAT(topic_kind,topic_key,version),',' ORDER BY topic_kind,topic_key) FROM topic_personal WHERE owner=$1))) AS revision`, [account]);
   return r.rows[0];
 }
 
@@ -87,7 +89,7 @@ export async function confirmPairing(db: Pool, principal: Principal, code: strin
     if (current.id === principal.account) return bind(c, pair, principal.account);
     if (current.telegram_user_id) throw problem(409, 'Unlink this installation from its current owner first.');
     const snapshot = await transferSnapshot(c, current.id);
-    if (snapshot.briefs || snapshot.bookmarks || snapshot.conversations || snapshot.jobs) {
+    if (snapshot.briefs || snapshot.bookmarks || snapshot.conversations || snapshot.jobs || snapshot.personal) {
       await c.query(`UPDATE pairings SET proposed_account_id=$2,transfer_revision=$3,
         acknowledged_phone=acknowledged_phone AND transfer_revision=$3,
         acknowledged_glasses=acknowledged_glasses AND transfer_revision=$3 WHERE id=$1`,
@@ -146,6 +148,15 @@ export async function chooseTransfer(db: Pool, principal: Principal, id: string,
     await c.query(`DELETE FROM bookmarks old USING bookmarks canonical
       WHERE old.owner=$1 AND canonical.owner=$2 AND old.event_id=canonical.event_id`,
     [current.id,pair.proposed_account_id]);
+    await c.query(`INSERT INTO topic_personal(owner,topic_kind,topic_key,version,marked,conversation)
+      SELECT $2,topic_kind,topic_key,version,marked,conversation FROM topic_personal WHERE owner=$1
+      ON CONFLICT(owner,topic_kind,topic_key) DO UPDATE SET
+        version=GREATEST(topic_personal.version,EXCLUDED.version)+1,
+        marked=topic_personal.marked OR EXCLUDED.marked,
+        conversation=COALESCE(topic_personal.conversation,EXCLUDED.conversation)`,
+    [current.id,pair.proposed_account_id]);
+    await c.query('UPDATE topic_notes SET owner=$2 WHERE owner=$1',[current.id,pair.proposed_account_id]);
+    await c.query('DELETE FROM topic_personal WHERE owner=$1',[current.id]);
     for (const table of ['connections','meetings','briefs','threads','topic_threads','bookmarks','work_jobs'] as const) {
       await c.query('UPDATE ' + table + ' SET owner=$2 WHERE owner=$1', [current.id, pair.proposed_account_id]);
     }

@@ -6,6 +6,7 @@ export type ProgrammeItem = { title:string; subtitle?:string; detail?:string; ur
 export type Brief = { id:string; subject:string; title:string; thread_id?:string; answer:{
   outcome:'supported'|'partial'|'ambiguous'|'unavailable'; hud:string; detail:string; evidence:Source[]; missing:string[];
   as_of?:string; contact?:{label:string;url:string}; conversation?:string;
+  why?:string;
   reply?:ChatReply[];
   followups?:Followup[];
   covered?:FollowupIntent[];
@@ -13,8 +14,8 @@ export type Brief = { id:string; subject:string; title:string; thread_id?:string
   facts?:{text:string;evidence_id:string;kind:string;date?:string}[];
   candidates?:{id:string;name:string;organization:string;url?:string}[];
   recommendations?:{meetings:ProgrammeItem[];talks:ProgrammeItem[]};
-  event?:EventInfo;
-  events?:Array<EventInfo & {brief_id:string}>;
+  event?:EventInfo & {why?:string};
+  events?:Array<EventInfo & {brief_id:string;why?:string}>;
   event_links?:Array<{url:string;label:string}>;
   event_choices?:EventInfo[];
   topic_context?:{kind:'person'|'talk';source?:string};
@@ -31,11 +32,14 @@ export type EventPerson = {brief_id:string;name:string;role:string;organization:
 export type Job = {id:string;state:string;stage:string;result?:{
   brief?:Brief;thread_id?:string;thread_title?:string;people?:EventPerson[];coverage?:string;synthetic?:boolean;status?:string;
   runtime?:'codex'|'responses'|'local';requested_runtime?:'codex'|'responses';reason?:string;tools?:string[];fallback?:string;
+  topic_proposal?:{edit:Record<string,unknown>;version:number;resolved?:boolean};personal?:TopicPersonal;
 }};
 export type Choice = {candidate_id:string;label:string;qualifier:string};
 export type Started = {job_id:string;thread_id?:string;thread_title?:string;resolution_id?:string;candidates?:Choice[]};
-export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;reason?:string;brief?:Brief};
-export type ChatThread = {thread_id:string;thread_title?:string;items:ChatTurn[];next_cursor?:string|null};
+export type BriefAttachment = {kind:'overview'|'conversation'|'note'|'fact'|'why';text:string;id?:string};
+export type TopicPersonal = {version:number;marked:boolean;notes:{id:string;text:string}[];conversation?:string};
+export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;reason?:string;brief?:Brief;attachments?:BriefAttachment[];topic_proposal?:{edit:Record<string,unknown>;version:number;resolved?:boolean}};
+export type ChatThread = {thread_id:string;thread_title?:string;items:ChatTurn[];next_cursor?:string|null;personal?:TopicPersonal};
 export type ChatContext = {brief_id?:string;meeting_id?:string;event_id?:string};
 export type TopicRef =
   | {kind:'event';event_id?:string;url?:string}
@@ -47,12 +51,12 @@ export type TopicSummary = {
   source?:string;url?:string;timezone?:string;
 };
 export type TopicOverview = {job_id:string;state:string;stage?:string};
-export type OpenTopic = {thread_id:string;topic:TopicSummary;brief?:Brief;overview?:TopicOverview};
+export type OpenTopic = {thread_id:string;topic:TopicSummary;brief?:Brief;overview?:TopicOverview;personal?:TopicPersonal};
 export type Preferences = {about:string;goal:string;source_about?:string;runtime:'default'|'codex'|'responses';available:{codex:boolean;responses:boolean;default:'codex'|'responses'}};
 export type ProfileProvider='github'|'linkedin'|'website';
 export type ProfileSource={id:string;provider:ProfileProvider;url:string;label:string;summary:string;
   projects:Array<{name:string;description:string;url:string}>};
-export type ProfileSetup={step:'calendar'|'profile'|'done';sources:ProfileSource[];draft_about:string;github_oauth:boolean};
+export type ProfileSetup={step:'calendar'|'profile'|'goal'|'done';sources:ProfileSource[];draft_about:string;github_oauth:boolean};
 export type Pairing = {pairing_id:string;status?:string;code?:string;expires_at?:string;
   snapshot?:{briefs:number;bookmarks:number;conversations:number;jobs:number;busy:boolean;revision:string}};
 export type Page<T> = {items:T[];next_cursor?:string|null};

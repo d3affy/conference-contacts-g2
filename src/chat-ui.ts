@@ -1,5 +1,5 @@
 import { escapeHtml as e,safeHref } from './mini-ui.ts';
-import type { Brief,ChatTurn,ProgrammeItem,Source } from './beforehi-client';
+import type { Brief,BriefAttachment,ChatTurn,ProgrammeItem,Source } from './beforehi-client';
 
 export function evidenceLink(source:Pick<Source,'url'|'label'>,kind='citation') {
   const href=safeHref(source.url);
@@ -35,12 +35,18 @@ export function recommendationList(label:string,items:ProgrammeItem[],group:'mee
   return '<ul class="recommendation-list" aria-label="'+e(label)+'">'+items.map((item,index)=>{
     const time=group==='talks'?item.subtitle?.match(/^\d{1,2}:\d{2}\s*(?:[AP]M\b)?/i)?.[0].trim():undefined;
     const subtitle=time?item.subtitle?.slice(time.length).replace(/^[\s·–—,-]+/,''):item.subtitle;
-    const copy='<strong>'+e(item.title)+'</strong>'+(subtitle?'<small>'+e(subtitle)+'</small>':'');
+    const copy='<strong>'+e(item.title)+'</strong>'+(subtitle?'<small>'+e(subtitle)+'</small>':'')+
+      (item.detail?'<small class="recommendation-why">'+e(item.detail)+'</small>':'');
     return '<li><button type="button" class="recommendation-row" data-action="topic-recommendation" data-id="'+group+':'+index+'">'+
       (time?'<span class="recommendation-time">'+e(time)+'</span>':'')+
       '<span class="recommendation-copy">'+copy+'</span><span class="recommendation-arrow" aria-hidden="true">›</span></button></li>';
   }).join('')+'</ul>';
 }
+
+const attachmentLabels:Record<BriefAttachment['kind'],string>={
+  conversation:'Conversation starter',note:'Personal note',why:'Recommendation',overview:'Brief overview',fact:'Brief fact',
+};
+export const attachmentLabel=(kind:BriefAttachment['kind'])=>attachmentLabels[kind];
 
 function options(brief:Brief,turnId:string) {
   if (brief.answer.outcome!=='ambiguous')return '';
@@ -63,15 +69,25 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
   }) ?? [];
   const answer=brief?briefFacts(brief,collapseSources):
     '<p'+(pending?' aria-live="polite"':'')+'>'+e(turn.stage || (pending?'Preparing your answer…':'This turn could not be completed.'))+'</p>';
+  const attached=turn.attachments?.length?'<div class="chat-brief-attachments" aria-label="Attached brief sections">'+turn.attachments.map(item=>
+    '<details class="chat-brief-chip"><summary>'+e(attachmentLabel(item.kind))+'</summary><p>'+e(item.text)+'</p></details>').join('')+'</div>':'';
+  const pendingEdit=turn.topic_proposal&&!turn.topic_proposal.resolved?turn.topic_proposal.edit:undefined;
+  const ru=/\p{Script=Cyrillic}/u.test(turn.question);
+  const proposal=pendingEdit?'<div class="topic-proposal">'+
+    (typeof pendingEdit.text==='string'?'<blockquote>'+e(pendingEdit.text)+'</blockquote>':'')+
+    '<div><button type="button" class="button secondary" data-action="topic-proposal" data-id="'+e(turn.id)+'|approve">'+
+    (pendingEdit.action==='add_note'?(ru?'Добавить заметку':'Add note'):(ru?'Подтвердить':'Confirm'))+'</button>'+
+    '<button type="button" class="button quiet" data-action="topic-proposal" data-id="'+e(turn.id)+'|reject">'+
+    (ru?'Не сейчас':'Not now')+'</button></div></div>':'';
   const ask=brief?.answer.conversation?
     '<div class="talk"><strong>Conversation starter</strong><p>'+e(brief.answer.conversation)+'</p></div>':'';
   const retry=turn.reason==='provider_unavailable'&&brief?.answer.outcome==='partial'?
     '<button type="button" class="button quiet" data-action="retry-chat" data-id="'+e(turn.id)+'">'+
     (/\p{Script=Cyrillic}/u.test(turn.question)?'Повторить':'Retry')+'</button>':'';
   return '<article class="chat-turn" data-turn="'+e(turn.id)+'" data-chat-state="'+e(turn.state)+'" data-chat-runtime="'+e(turn.runtime ?? '')+'">'+
-    '<div class="bubble-user"><span class="sr-only">You: </span>'+e(turn.question)+'</div>'+
+    '<div class="bubble-user">'+attached+'<span class="sr-only">You: </span>'+e(turn.question)+'</div>'+
     '<section class="bubble-assistant'+(pending?' pending':'')+'" aria-label="BeforeHi">'+
-      (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+
+      (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+proposal+
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
       (brief?options(brief,turn.id):'')+(brief?.answer.event_choices?.length&&eventChoices?eventChoices(turn):'')+retry+
       (events?.length&&eventCard?'<div class="event-result-list">'+events.map(event=>eventCard(event,event.brief_id)).join('')+'</div>':'')+
