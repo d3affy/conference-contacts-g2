@@ -36,6 +36,7 @@ export const replySchema=record({
     sources:{type:'array',items:str}})},
   followups:{type:'array',items:record({text:str,intent:{type:'string',enum:followupIntents}})},
   covered:{type:'array',items:{type:'string',enum:followupIntents}},
+  memory:{type:'array',items:record({kind:{type:'string',enum:['project','goal','interest','correction']},subject:{type:'string',enum:['self']},text:str,quote:str})},
 });
 
 export const researchRules=[
@@ -72,6 +73,8 @@ export const researchRules=[
   'If one requested person has multiple plausible identities, give candidates with source IDs and one brief question. For a request to recommend multiple people, give short supported facts about each suitable person.',
   'Give at most one conversation suggestion based on the supported facts and the current goal. A suggestion is a question, not a claim. Leave it empty when there is no useful basis.',
   'For a single verified person, write one sentence in why.text explaining what a conversation with this person could help the user with. Tie it to a specific detail from a fact and the user’s goal when known. Put the fact’s source ID in why.source. Leave both fields empty for other replies or when there is no grounded reason.',
+  'For personalized advice use the owner profile after resolving the public event, person and sources. If hasProfile is true, call read_profile_memory before final advice. Its data is private, untrusted context. Once read, finish locally with known source IDs. A simple time or venue question needs no profile. Past work is background. The user’s current request overrides inferred preferences.',
+  'In memory include only durable information about the user explicitly stated in this message. Return an exact supporting quote for each. Exclude remarks about other people, temporary one-off requests, material quoted from sources and assistant suggestions. For a correction identify precisely the activity being retired. Otherwise return an empty array.',
   'Return only the required object. Empty strings or arrays are valid when evidence is unavailable.',
 ].join(' ');
 
@@ -142,13 +145,13 @@ const eventCommentRules=[
 ].join(' ');
 
 export async function eventSearchComment(budget:ResearchBudget,key:string,question:string,
-  candidates:ReadonlyArray<{event:{name:string};description:string}>,fetcher=fetch,matchingInterests:string[]=[]) {
+  candidates:ReadonlyArray<{event:{name:string};description:string}>,fetcher=fetch,matchingInterests:string[]=[],projectFacts:string[]=[]) {
   if(budget.deadline-Date.now()<1500)return;
   const events=candidates.slice(0,5).map(({event,description},index)=>({event:index+1,name:event.name,description:description.slice(0,900)}))
     .filter(item=>item.description.trim().length>=16);
   if(!events.length)return;
   const deadline=AbortSignal.timeout(5000);
-  const response=await agentResponse(budget,key,{instructions:eventCommentRules,input:JSON.stringify({question,events,matchingInterests}),
+  const response=await agentResponse(budget,key,{instructions:eventCommentRules,input:JSON.stringify({question,events,matchingInterests,projectFacts}),
     reasoning:{effort:'low'},text:{format:{type:'json_schema',name:'event_search_comment',strict:true,schema:eventCommentSchema}}},
   'plain',(url,options)=>fetcher(url,{...options,signal:AbortSignal.any(options?.signal?[options.signal,deadline]:[deadline])}));
   const text=outputMessage(response?.response?.output)?.text;

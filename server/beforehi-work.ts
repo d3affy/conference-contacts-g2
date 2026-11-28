@@ -21,13 +21,14 @@ import { eventFitReason } from './event-relevance.ts';
 import { programmeTalks } from './luma-programs.ts';
 import { structuredLog } from './logs.ts';
 import { localIntent } from './models.ts';
+import { declaredTurnMemory, selectUserContext } from './user-memory.ts';
 import { browsePeople, normalizeFacets, programmePersonReason, programmePersonSource, rankPeople } from './ranking.ts';
 import type { Candidate,EventInfo,Ranked } from './types.ts';
 import { sendBotMessage } from './telegram-bot.ts';
 import { intentPredicates,researchFacts } from './agent.ts';
 import { researchChat } from './chat-research.ts';
 import type { ChatResearch } from './chat-research.ts';
-import { readPreferences } from './chat.ts';
+
 import { researchTopicChat } from './topic-chat.ts';
 import type { TopicProposal } from './topic-chat.ts';
 import { topicEditConfirmation,topicProposalPrompt } from './topic-copy.ts';
@@ -115,7 +116,7 @@ function personAnswer(person:Candidate,evidence:Evidence[],rank?:Ranked):Answer 
   const source=rank&&evidence.map(item=>programmePersonSource(person,item.url,rank.reason)).find(Boolean);
   return { answer_id:randomUUID(),outcome:published ? 'supported' : 'partial',hud:title.slice(0,105),detail,
     as_of:evidence[0]?.observed_at,missing:published ? [] : ['verified_profile'],evidence,contact:published?publicProgrammeContact(person):undefined,
-    why:source?programmePersonReason(person,source.quote):undefined,conversation:published?rank?.opener || undefined:undefined };
+    why:source?programmePersonReason(person,source.quote,rank?.match):undefined,conversation:published?rank?.opener || undefined:undefined };
 }
 
 export function applyPublicAnnouncements(people:Candidate[],eventName:string,posts:XPost[]):Candidate[] {
@@ -152,13 +153,16 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const result=await gateway.invoke('getxapi_search_posts',{}).catch(()=>undefined);
     if(result?.status==='ok')people=applyPublicAnnouncements(people,event.name,result.items as XPost[]);
   }
-  const profile=await readPreferences(db,job.owner);
+  // Rank against the owner's editable memory, including the current onboarding goal.
+  const memory=await selectUserContext(db,job.owner,job.input.goal ?? '',{config,limit:8,includePrivate:true}).catch(()=>({facts:[],summary:'',publicSummary:''}));
   const suppliedGoal=job.input.goal ?? '';
-  const goal = /^show the (?:public )?programme\.?$/i.test(suppliedGoal)?profile.goal||profile.about||profile.source_about:suppliedGoal;
+  const current=memory.facts.filter(f=>!f.historical&&!['correction','note','marked'].includes(f.kind));
+  const goal=/^show the (?:public )?programme\.?$/i.test(suppliedGoal)?current.find(f=>f.kind==='goal')?.text??'':suppliedGoal;
   const geo = /(?:invest[^.]{0,50}(?:\beurope\b|\beu\b)|инвест[^.]{0,50}европ)/iu.test(goal);
-  const intent = localIntent(goal,'');
+  const memoryText=current.map(f=>f.text).join(' ');
+  const intent=localIntent(goal,memoryText);
   const generic = ![intent.requiredRoles,intent.roles,intent.topics,intent.stages,intent.geographies].some(items=>items.length);
-  const selected = generic ? browsePeople(people) : await rankPeople(people,intent,profile.about,deterministic);
+  const selected=generic?browsePeople(people):await rankPeople(people,intent,memoryText,deterministic);
   const ranks = new Map(selected.map(rank=>[rank.id,rank]));
   const entries = new Map(people.map(person=>[person.id,person]));
   return transaction(db,async c => {
@@ -193,7 +197,7 @@ async function eventJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       missing:items.length ? [] : [geo ? 'verified_deal_geography' : 'public_programme_match'],
       event:page?event:undefined,
       why:page?eventFitReason({event,description:page.description.map(line=>line.text).join(' ')},
-        [goal,profile.about,profile.source_about].filter(Boolean).join(' '),/\p{Script=Cyrillic}/u.test(goal)):undefined,
+        [goal,memoryText].filter(Boolean).join(' '),/\p{Script=Cyrillic}/u.test(goal)):undefined,
       recommendations:{meetings:items.map(person=>({title:person.name,
         subtitle:[person.role,person.organization].filter(Boolean).join(' · '),
         detail:person.why,brief_id:person.brief_id})),talks}};
@@ -276,7 +280,7 @@ function eventSearchDetail(search:NonNullable<ChatResearch['eventSearch']>,reaso
 }
 
 async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
-  const discussion=await researchTopicChat(db,job,config.fetcher ?? fetch);
+  const discussion=await researchTopicChat(db,job,config.fetcher ?? fetch,config);
   if(discussion) {
     return transaction(db,async c=>{
       if(!await stillValid(c,job))return;
@@ -304,13 +308,13 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       const answer:Answer={answer_id:id,outcome:'partial',hud:detail.slice(0,100),detail,evidence:[],missing:['topic_discussion'],
         reply:[{kind:'clarification',text:detail,evidence_ids:[]}]};
       await putBrief(c,job.owner,job.connection_id,'',discussion.title,answer);
-      await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
-        [randomUUID(),thread_id,id,question,channel]);
+      await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel,memory) VALUES($1,$2,$3,$4,$5,$6)',
+        [randomUUID(),thread_id,id,question,channel,JSON.stringify(declaredTurnMemory(question??''))]);
       return complete(c,job,'done','Complete',{brief_id:id,thread_id,runtime:discussion.runtime,topic_proposal:proposal,
         topic_personal_updated:appliedEdit?true:undefined,topic_change:appliedEdit});
     });
   }
-  const research=await researchChat(db,job,config.fetcher ?? fetch);
+  const research=await researchChat(db,job,config.fetcher ?? fetch,config);
   const {message}=job.input.chat!;
   const russian=/\p{Script=Cyrillic}/u.test(message);
   const reply=await transaction(db,async c=>{
@@ -395,8 +399,8 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       }))}:{})};
     await putBrief(c,job.owner,job.connection_id,ambiguous?'':subject,title,answer);
     if(!job.input.topic_overview) {
-      await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
-        [randomUUID(),job.input.thread_id,id,message,job.input.channel]);
+      await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel,memory) VALUES($1,$2,$3,$4,$5,$6)',
+        [randomUUID(),job.input.thread_id,id,message,job.input.channel,JSON.stringify(declaredTurnMemory(message,research.memory))]);
       if(research.establishesSubject)
         await c.query('UPDATE threads SET subject=COALESCE(NULLIF(subject,\'\'),$2),brief_id=$3 WHERE id=$1 AND owner=$4 AND brief_id IS NULL',
           [job.input.thread_id,subject,id,job.owner]);
@@ -435,8 +439,8 @@ async function briefJob(db:Pool,job:WorkItem,services:typeof privateWork) {
     const simple = !previous && !company && (!question || question === name || question === 'Prepare for a meeting');
     const answer = entry && simple && evidence.length ? personAnswer(entry,evidence) : composeFacts(job,facts);
     const id = await putBrief(c,job.owner,job.connection_id,subject,name || 'Meeting preparation',answer);
-    await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
-      [randomUUID(),job.input.thread_id,id,question,job.input.channel]);
+    await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel,memory) VALUES($1,$2,$3,$4,$5,$6)',
+      [randomUUID(),job.input.thread_id,id,question,job.input.channel,JSON.stringify(declaredTurnMemory(question??''))]);
     await c.query('UPDATE threads SET brief_id=$2,subject=COALESCE(NULLIF(subject,\'\'),$3) WHERE id=$1',[job.input.thread_id,id,name]);
     return complete(c,job,answer.outcome === 'supported' ? 'done' : 'partial','Complete',{brief_id:id,thread_id:job.input.thread_id});
   });

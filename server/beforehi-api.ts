@@ -18,6 +18,10 @@ import { listHomeEvents } from './home-events.ts';
 import { openTopic } from './topics.ts';
 import { applyTopicEdit, confirmTopicProposal, parseEdit, readTopicPersonal } from './topic-personal.ts';
 import { addProfileSource,advanceProfileSetup,deleteProfileSource,finishGithubProfile,readProfileSetup,startGithubProfile } from './profile-sources.ts';
+import { importLinkedinArchive,refreshProfileSource } from './profile-sources.ts';
+import { registerGithubPrivateApi,registerGithubPrivatePublic } from './github-private-routes.ts';
+import { githubPrivateEnabled,refreshPrivateRepo } from './github-private.ts';
+import { listMemoryFacts,editMemoryFact } from './user-memory.ts';
 
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
@@ -38,6 +42,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
   async function limit(key: string, maximum: number) {
     if (!await allowUsage(db, key, maximum)) throw problem(429, 'Too many attempts. Try later.');
   }
+  registerGithubPrivatePublic(app,db,config);
   app.post('/auth/telegram', {bodyLimit: 12_000}, async req => {
     if (!config.botToken) throw problem(503, 'Telegram sign-in is unavailable.');
     await limit('telegram:ip:' + digest(req.ip), 120);
@@ -65,6 +70,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
   await app.register(async api => {
     const principals = new WeakMap<FastifyRequest, Principal>();
     const principal = (req: FastifyRequest) => principals.get(req)!;
+    registerGithubPrivateApi(api,db,config,principal);
     api.addHook('preHandler', async req => {
       principals.set(req, await authenticate(db, req.headers.authorization));
     });
@@ -141,7 +147,37 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.get<Id>('/briefs/:id', req => briefView(db, principal(req).account, idField(req.params.id)));
     api.get('/preferences', req => readPreferences(db, principal(req).account));
     api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
-    api.get('/profile/setup',req=>readProfileSetup(db,principal(req).account,config));
+    api.get('/profile/setup',async req=>({...await readProfileSetup(db,principal(req).account,config),github_private:githubPrivateEnabled(config)}));
+    api.get<{Querystring:{q?:string;offset?:string}}>('/profile/memory',req=>{
+      const p=principal(req);telegramOnly(p);
+      const offset=Number(req.query.offset??0);
+      if(!Number.isSafeInteger(offset)||offset<0)throw problem(400,'Invalid offset.');
+      return listMemoryFacts(db,p.account,config,String(req.query.q??'').slice(0,160),offset);
+    });
+    api.patch<Id>('/profile/memory/:id',{bodyLimit:4096},async(req,reply)=>{
+      await editMemoryFact(db,principal(req),req.params.id,field(fields(req.body).text,600,'memory'),config);
+      return reply.code(204).send();
+    });
+    api.delete<Id>('/profile/memory/:id',async(req,reply)=>{
+      await editMemoryFact(db,principal(req),req.params.id,null,config);return reply.code(204).send();
+    });
+    api.post('/profile/linkedin/archive',{bodyLimit:27_000_000},async(req,reply)=>{
+      const p=principal(req);telegramOnly(p);await limit('linkedin-archive:'+p.account,5);
+      const data=fields(req.body).data;
+      if(typeof data!=='string'||!data.length||data.length>26_666_668||/[^a-z0-9+/=]/iu.test(data))throw problem(400,'Choose a ZIP archive up to 20 MB.');
+      const bytes=Buffer.from(data,'base64');
+      if(bytes.length>20_000_000)throw problem(413,'Choose a ZIP archive up to 20 MB.');
+      await importLinkedinArchive(db,p,bytes);
+      return reply.code(201).send({imported:true});
+    });
+    api.post<Id>('/profile/sources/:id/refresh',async req=>{
+      const p=principal(req);telegramOnly(p);await limit('profile-refresh:'+p.account,20);
+      const id=idField(req.params.id);
+      const row=(await db.query('SELECT provider FROM profile_sources WHERE owner=$1 AND id=$2',[p.account,id])).rows[0];
+      if(!row)throw problem(404,'Source unavailable.');
+      if(row.provider==='linkedin_archive')throw problem(400,'Upload a newer export to update this snapshot.');
+      return row.provider==='github_private'?refreshPrivateRepo(db,p.account,id,config):refreshProfileSource(db,config,p.account,id);
+    });
     api.patch('/profile/setup',{bodyLimit:1024},req=>advanceProfileSetup(db,principal(req),req.body,config));
     api.post('/profile/sources',{bodyLimit:2048},async(req,reply)=>{
       const p=principal(req);

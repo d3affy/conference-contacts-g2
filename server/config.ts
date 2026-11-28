@@ -10,6 +10,11 @@ export type BeforehiConfig = {
   githubClientId?: string;
   githubClientSecret?: string;
   githubRedirectUri?: string;
+  githubAppSlug?:string;
+  githubAppClientId?:string;
+  githubAppClientSecret?:string;
+  githubAppRedirectUri?:string;
+  githubAppWebhookSecret?:string;
   encryptionKey?: string;
   previousEncryptionKey?: string;
   fetcher?: typeof fetch;
@@ -28,6 +33,11 @@ export function beforehiConfig(env = process.env): BeforehiConfig {
     githubClientId: env.GITHUB_CLIENT_ID,
     githubClientSecret: env.GITHUB_CLIENT_SECRET,
     githubRedirectUri: env.GITHUB_REDIRECT_URI,
+    githubAppSlug:env.GITHUB_APP_SLUG,
+    githubAppClientId:env.GITHUB_APP_CLIENT_ID,
+    githubAppClientSecret:env.GITHUB_APP_CLIENT_SECRET,
+    githubAppRedirectUri:env.GITHUB_APP_REDIRECT_URI,
+    githubAppWebhookSecret:env.GITHUB_APP_WEBHOOK_SECRET,
     encryptionKey: env.DATA_ENCRYPTION_KEY,
     previousEncryptionKey: env.DATA_ENCRYPTION_KEY_PREVIOUS,
   };

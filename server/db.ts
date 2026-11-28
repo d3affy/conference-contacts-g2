@@ -93,6 +93,11 @@ export async function migrate(db: Pool) {
     `);
     const topicPersonalMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (10) ON CONFLICT DO NOTHING RETURNING version');
     if(topicPersonalMigration.rowCount) await c.query(topicPersonal);
+    const memoryMigration=await c.query('INSERT INTO beforehi_schema_migrations VALUES (11) ON CONFLICT DO NOTHING RETURNING version');
+    if(memoryMigration.rowCount) {
+      await c.query(await readFile(new URL('./schema-user-memory.sql',import.meta.url),'utf8'));
+      await c.query(await readFile(new URL('./schema-github-private.sql',import.meta.url),'utf8'));
+    }
   });
 }
 

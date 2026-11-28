@@ -107,6 +107,96 @@ test('onboarding progress and public project sources follow the Telegram account
   } finally {await fixture.close();}
 });
 
+test('LinkedIn imports professional context from the submitted public profile',enabled,async()=>{
+  const owner=await telegram(8095104);
+  const profileUrl='https://www.linkedin.com/in/example-designer';
+  const fixture=await buildApi(db,async()=>'',{...config,fetcher:async(input,options)=>{
+    assert.equal(new URL(input).href,profileUrl);
+    assert.equal(options.redirect,'manual');
+    assert.equal(new Headers(options.headers).has('authorization'),false);
+    assert.equal(new Headers(options.headers).has('cookie'),false);
+    return new Response(`<!doctype html><link rel="canonical" href="${profileUrl}">
+      <script type="application/ld+json">{"@graph":[{"@type":"Person","name":"Another Person",
+        "url":"https://www.linkedin.com/in/another-person"},{"@type":"Person","name":"Jo Rivera",
+        "url":"${profileUrl}","jobTitle":"Design engineer","worksFor":{"name":"ClearFrame"},
+        "description":"Building visual editors for product teams. jo@example.com"}]}</script>`,
+    {headers:{'content-type':'text/html'}});
+  }});
+  try {
+    const added=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+      payload:{provider:'linkedin',url:'https://de.linkedin.com/in/Example-Designer/?utm_source=share'}});
+    assert.equal(added.statusCode,201,added.body);
+    const source=added.json();
+    assert.equal(source.label,'Jo Rivera');
+    assert.equal(source.url,profileUrl);
+    assert.match(source.summary,/Design engineer.*ClearFrame.*Building visual editors/);
+    assert.doesNotMatch(source.summary,/jo@example\.com|Another Person/);
+    assert.match((await request('GET','/profile/setup',owner)).json().draft_about,/visual editors/);
+    assert.match((await request('GET','/preferences',owner)).json().source_about,/ClearFrame/);
+  } finally {await fixture.close();}
+});
+
+test('agent reads private profile locally after discovery and cannot pass it to an external search tool',enabled,async t=>{
+  const token=await telegram(8095150);
+  const goal='I build a private prototype named CobaltCanary.';
+  await request('PATCH','/preferences',token,{goal,runtime:'responses'});
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',OPENAI_API_KEY:'fixture-ai',EXA_API_KEY:'fixture-search'})){
+    const old=process.env[key];process.env[key]=value;t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const steps=[];
+  const tool=(name,args)=>({type:'function_call',name,call_id:name,arguments:JSON.stringify(args)});
+  const fetcher=async (input,options)=>{
+    const url=new URL(input);
+    const body=JSON.parse(options.body);
+    if(url.hostname!=='api.openai.com'){
+      assert.doesNotMatch(JSON.stringify(body),/CobaltCanary/i);
+      return Response.json({results:[],costDollars:{total:0}});
+    }
+    let output=[];
+    if(body.tools?.some(t=>t.name==='read_profile_memory')){
+      const results=body.input.filter(i=>i.type==='function_call_output');
+      if(!results.length){
+        assert.doesNotMatch(JSON.stringify(body.input),/CobaltCanary/);
+        steps.push('discovery');
+        output=[tool('read_profile_memory',{query:'my prototype'})];
+      }else if(results.at(-1).call_id==='read_profile_memory'){
+        const facts=JSON.parse(results.at(-1).output).facts;
+        assert.ok(facts.some(f=>f.text===goal&&f.confidence==='stated'));
+        steps.push('read');
+        output=[tool('search_exa',{query:'CobaltCanary'})];
+      }else{
+        assert.equal(JSON.parse(results.at(-1).output).status,'policy_blocked');
+        steps.push('blocked');
+        output=[{type:'message',content:[{type:'output_text',text:JSON.stringify({answer_type:'clarification',clarification:'Which event are you attending?'})}]}];
+      }
+    }
+    return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:50},output});
+  };
+  const turn=await request('POST','/chat/turns',token,{message:'Which people should I meet for my project?',client_request_id:'memory-tool-pilot'});
+  assert.equal(turn.statusCode,202);
+  await runBeforehiOne(db,{...config,fetcher});
+  assert.deepEqual(steps.slice(0,3),['discovery','read','blocked']);
+});
+
+test('LinkedIn saves the link when the public page requires sign-in',enabled,async()=>{
+  const owner=await telegram(8095105);
+  const url='https://www.linkedin.com/in/example-private';
+  let requests=0;
+  const fixture=await buildApi(db,async()=>'',{...config,fetcher:async(input)=>{
+    assert.equal(new URL(input).href,url);
+    requests++;
+    return Response.redirect('https://www.linkedin.com/authwall',302);
+  }});
+  try {
+    const added=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+      payload:{provider:'linkedin',url}});
+    assert.equal(added.statusCode,201,added.body);
+    assert.equal(requests,1);
+    assert.equal(added.json().url,url);
+    assert.equal(added.json().summary,'');
+  } finally {await fixture.close();}
+});
+
 test('GitHub onboarding OAuth reads public projects and consumes state once',enabled,async()=>{
   const token=await telegram(8095103);
   const fixtures=await buildApi(db,async()=>'',{...config,githubClientId:'github-test',githubClientSecret:'github-secret',
@@ -117,6 +207,13 @@ test('GitHub onboarding OAuth reads public projects and consumes state once',ena
         return Response.json({access_token:'github-fixture-token',scope:''});
       }
       if(url.pathname==='/user')return Response.json({login:'clearframe',name:'Clearframe Studio'});
+      if(url.pathname==='/search/issues')return Response.json({items:[{user:{login:'clearframe'},title:'Add keyboard navigation',
+        created_at:'2026-11-20T12:00:00Z',repository_url:'https://api.github.com/repos/design-team/toolkit'}]});
+      if(url.pathname.endsWith('/commits'))return Response.json([
+        {author:{login:'collaborator'},commit:{message:'Someone else change',author:{date:'2026-11-27T00:00:00Z'}}},
+        {author:{login:'clearframe'},commit:{message:'Build accessibility inspector',author:{date:'2026-11-21T00:00:00Z'}}}]);
+      if(url.pathname.endsWith('/readme'))return Response.json({encoding:'base64',
+        content:Buffer.from('Visual prototype reviews for keyboard-first design teams.').toString('base64')});
       assert.equal(url.pathname,'/users/clearframe/repos');
       return Response.json([{name:'visual-editor',description:'A visual editor for design teams.',fork:false,private:false},
         {name:'internal-secret',description:'Private work',fork:false,private:true},
@@ -137,6 +234,11 @@ test('GitHub onboarding OAuth reads public projects and consumes state once',ena
     assert.equal(sources[0].projects.length,1);
     assert.equal(sources[0].url,'https://github.com/clearframe');
     assert.ok(!JSON.stringify(sources).includes('github-fixture-token'));
+    const {items}= (await request('GET','/profile/memory',token)).json();
+    assert.ok(items.some(f=>f.kind==='readme'&&f.text.includes('keyboard-first')));
+    assert.ok(items.some(f=>f.kind==='pull_request'&&f.text.includes('design-team/toolkit')));
+    assert.ok(items.some(f=>f.kind==='commit'&&f.date==='2026-11-21T00:00:00Z'));
+    assert.ok(!items.some(f=>/collaborator|Someone else change|internal-secret/.test(f.text)));
   } finally {await fixtures.close();}
 });
 

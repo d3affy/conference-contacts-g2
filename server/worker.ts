@@ -3,6 +3,9 @@ import { database,migrate } from './db.ts';
 import { runOne } from './jobs.ts';
 import { runBeforehiOne } from './beforehi-work.ts';
 import { structuredLog } from './logs.ts';
+import { refreshProfileSources } from './profile-sources.ts';
+import { runPrivateRefresh } from './github-private.ts';
+import { beforehiConfig } from './config.ts';
 const db=database();
 if (process.env.BEFOREHI_SKIP_MIGRATE !== '1') await migrate(db);
 structuredLog('info','worker.started');
@@ -17,5 +20,17 @@ async function workLoop() {
     } catch { structuredLog('warn','worker.queue_unavailable'); await setTimeout(2000); }
   }
 }
-await Promise.all([workLoop(),workLoop()]);
+const refreshConfig=beforehiConfig();
+const shutdown=new AbortController();
+for(const signal of ['SIGTERM','SIGINT'])process.once(signal,()=>shutdown.abort());
+async function refreshLoop(){
+  while(!stopping){
+    try {
+      await refreshProfileSources(db,refreshConfig);
+      await runPrivateRefresh(db,refreshConfig);
+    } catch {structuredLog('warn','profile.refresh_unavailable');}
+    if(!stopping)await setTimeout(30_000,undefined,{signal:shutdown.signal}).catch(()=>{});
+  }
+}
+await Promise.all([workLoop(),workLoop(),refreshLoop()]);
 await db.end();

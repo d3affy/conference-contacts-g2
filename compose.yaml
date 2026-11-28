@@ -1,3 +1,13 @@
+x-profile-env: &profile-env
+  BEFOREHI_MEMORY_ACCOUNTS: ${BEFOREHI_MEMORY_ACCOUNTS:-}
+  BEFOREHI_ORIGIN: ${BEFOREHI_ORIGIN:-}
+  DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:-}
+  DATA_ENCRYPTION_KEY_PREVIOUS: ${DATA_ENCRYPTION_KEY_PREVIOUS:-}
+  GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+  GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
+  GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET:-}
+  GITHUB_APP_REDIRECT_URI: ${GITHUB_APP_REDIRECT_URI:-}
+  GITHUB_APP_WEBHOOK_SECRET: ${GITHUB_APP_WEBHOOK_SECRET:-}
 services:
   postgres:
     image: postgres:17-alpine
@@ -16,6 +26,7 @@ services:
     build: .
     command: ["node", "server/start.ts"]
     environment:
+      <<: *profile-env
       DATABASE_URL: postgres://${POSTGRES_USER:-conference}:${POSTGRES_PASSWORD:-conference-dev}@postgres:5432/${POSTGRES_DB:-conference}
       PORT: 8787
       HOST: 0.0.0.0
@@ -33,6 +44,7 @@ services:
     build: .
     command: ["node", "server/worker.ts"]
     environment:
+      <<: *profile-env
       DATABASE_URL: postgres://${POSTGRES_USER:-conference}:${POSTGRES_PASSWORD:-conference-dev}@postgres:5432/${POSTGRES_DB:-conference}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       EXA_API_KEY: ${EXA_API_KEY:-}

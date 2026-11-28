@@ -24,6 +24,8 @@ import type { EventInfo } from './types.ts';
 import { generatedChatTitle,permittedChatText as permittedText } from './chat-title.ts';
 import { accountReferences,answerEventLogistics,eventMetadata,eventPosition,personFromBrief,refersToEvent,refersToPast,refersToPerson,validTimezone } from './chat-context.ts';
 import type { ChatPerson } from './chat-context.ts';
+import { selectUserContext, useOwnProfile, validatedTurnMemory } from './user-memory.ts';
+import type { BeforehiConfig } from './config.ts';
 
 type Kind='role'|'organization'|'attendance'|'update'|'other';
 type VerifiedFact={source:ChatSource;quote:string;kind:Kind;evidence?:Evidence};
@@ -49,6 +51,7 @@ export type ChatResearch={
   covered?:FollowupIntent[];
   intent?:FollowupIntent;
   establishesSubject?:boolean;
+  memory?:Array<{kind:'project'|'goal'|'interest'|'correction';subject:'self';text:string;quote:string}>;
 };
 
 const clean=(value:unknown,max:number)=>typeof value==='string'?value.replace(/\s+/g,' ').trim().slice(0,max):'';
@@ -233,7 +236,8 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
   const suggested=clean(row.conversation,225);
   const explanation=(row.why&&typeof row.why==='object'?row.why:{}) as {text?:unknown;source?:unknown};
   const why=clean(explanation.text,220);
-  return {person,organization,title:clean(row.title,130),facts:details,candidates:distinct,
+  const memory=validatedTurnMemory(question,row.memory);
+  return {person,organization,title:clean(row.title,130),facts:details,candidates:distinct,memory,
     threadTitle:generatedChatTitle(row.chat_title),
     conversation:suggested.endsWith('?')?suggested:'',
     why:why&&permittedText(why)===why&&!/[<>]/u.test(why)&&details.some(fact=>fact.source.id===explanation.source)?why:undefined,
@@ -315,10 +319,12 @@ function localFollowups(person:string,programme:Answer['recommendations'],messag
     {intent:'conversation',text:russian?'О чём его спросить?':'What should I ask '+person+'?'}]:[];
 }
 
-export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<ChatResearch> {
+export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:BeforehiConfig):Promise<ChatResearch> {
   const {message,context,runtime,name_chat,attachments}=job.input.chat!;
   const quotedPassages=attachments?.filter(item=>item.kind==='quote').map(item=>permittedText(item.text,maxAttachmentLength)).filter(Boolean) ?? [];
   const preference=await readPreferences(db,job.owner);
+  const intent=followupIntent(message);
+  const memory=intent==='logistics'?{facts:[]}:await selectUserContext(db,job.owner,message,{config,limit:20}).catch(()=>({facts:[]}));
   const requested=runtime==='default'?preference.available.default:runtime;
   if(triesToReadSecrets.test(message))return {title:'Research brief',person:'',organization:'',facts:[],candidates:[],conversation:'',clarification:'',
     reason:'scope_required',runtime:'local',tools:[],requestedRuntime:requested};
@@ -326,8 +332,8 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const key=ownerAllowed?process.env.OPENAI_API_KEY:undefined;
   const priced=process.env.BEFOREHI_PDL_MICRO_USD;
   const pdlMicroUsd=priced!==undefined && /^\d{1,6}$/.test(priced) && Number(priced)<=100_000 ? Number(priced):undefined;
-  const goal=explicitGoal.test(message)?'':clean(permittedText(preference.goal||preference.about||preference.source_about),120);
-  const intent=followupIntent(message);
+  const currentFacts=memory.facts.filter(f=>!f.historical&&f.kind!=='correction');
+  const goal=explicitGoal.test(message)?'':currentFacts.find(f=>f.kind==='goal')?.text??'';
   const advice=intent==='conversation'||intent==='intro'||intent==='fit';
   const contextHistory=await conversationContext(db,job);
   const publicTurns=job.connection_id?[]:contextHistory.recent.filter(turn=>!turn.privateSource).reverse();
@@ -357,11 +363,13 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     (historyPeople.length===1?historyPeople[0]:undefined):undefined;
   const contextEvent=currentEvent ?? (historyEvents.length===1?historyEvents[0]:undefined);
   const budget=new ResearchBudget(db,job.id+'-chat-'+job.attempts,Date.now()+34_000,'development',13);
-  const eventProfile=permittedText([preference.goal,preference.about,preference.source_about].filter(Boolean).join('. ')).slice(0,500);
+  const eventProfile=currentFacts.filter(f=>!['marked','note'].includes(f.kind)).map(f=>f.text).join('. ');
   const explainEventCards=async(search:NonNullable<ChatResearch['eventSearch']>,addComment:boolean)=>{
     if(!search.events.length)return;
     const result=key&&await scoped(db,job)?await eventSearchComment(budget,key,permittedText(message),search.events,fetcher,
-      eventReasonTopics(search.events,eventProfile)):undefined;
+      eventReasonTopics(search.events,eventProfile),currentFacts.filter(f=>
+        ['project','readme','experience','interest','honor','publication'].includes(f.kind)&&eventReasonTopics(search.events,f.text).length
+      ).slice(0,3).map(f=>f.text)):undefined;
     if(addComment)search.comment=result?.comment;
     search.events.forEach((page,index)=>{
       page.why=result?.reasons.get(index+1) ?? eventFitReason(page,[message,eventProfile].filter(Boolean).join(' '),ru(message));
@@ -369,7 +377,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   };
   const tools=new ChatTools(budget,{openai:key,exa:ownerAllowed?process.env.EXA_API_KEY:undefined,
     getx:ownerAllowed?process.env.GETXAPI_API_KEY:undefined,pdl:ownerAllowed?process.env.PDL_API_KEY:undefined,pdlMicroUsd},fetcher,
-    [message,goal].filter(Boolean).join(' '));
+    message,memory.facts.filter(f=>f.private).flatMap(f=>[f.text,f.source]),eventProfile);
   const messageAnchor=namedEvent||eventReference||personReference||pastReference?{name:'',company:''}:questionSubject(message);
   let local=context.brief_id?await briefView(db,job.owner,context.brief_id):await overviewContext(db,job);
   if(!local&&context.event_id&&job.input.thread_id&&!job.input.topic_overview) {
@@ -433,11 +441,20 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const canDiscover=!contextEvent&&!programme&&!job.connection_id&&!context.meeting_id&&!context.event_id&&!context.event_url;
   const protectedLocal=new Set([...tools.sources.values()].filter(s=>job.connection_id&&s.channel==='local').map(s=>s.id));
   let stageCount=0;
+  let personalContextRead=false;
   const invoke=async (name:string,args:unknown)=>{
     if(!await scoped(db,job))return {status:'policy_blocked',items:[]};
     if(args&&typeof args==='object'&&'source' in args&&protectedLocal.has(String(args.source)))return {status:'policy_blocked',items:[]};
     if(stageCount++<8) await progress(db,job,name.includes('x_')||name==='search_x'?'Checking public X posts':
       name.startsWith('read_')?'Checking sources':'Searching public sources');
+    if(name==='read_profile_memory') {
+      if(!useOwnProfile(message)||intent==='logistics')return {status:'not_applicable',items:[],facts:[]};
+      const query=args&&typeof args==='object'&&'query' in args&&typeof args.query==='string'?args.query.slice(0,240):'';
+      tools.used.add(name);
+      personalContextRead=true;
+      const selected=await selectUserContext(db,job.owner,query||message,{config,limit:8});
+      return {status:'ok',items:[],facts:selected.facts.map(({kind,text,source,historical,date,checkedAt,confidence})=>({kind,text,source,historical,date,checkedAt,confidence}))};
+    }
     return tools.invoke(name,args);
   };
   const reuseForAdvice=Boolean(advice&&reused.length&&!subjectChanged&&!wantsX&&!seed.some(source=>source.lead&&source!==programme));
@@ -491,7 +508,8 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     }
     const known=new Set(matches.flatMap(({event})=>[event.url,...(event.source_urls ?? [])]));
     const links=[...pendingLinks].filter(([url])=>!known.has(url)).slice(0,3).map(([url,label])=>({url,label}));
-    const events=(await rankEventSearch(db,job.owner,discovery.topic,preference,matches,discovery.goal)).slice(0,discovery.limit);
+    const events=(await rankEventSearch(db,job.owner,discovery.topic,preference,matches,discovery.goal,
+      currentFacts)).slice(0,discovery.limit);
     const range=discovery.range(events[0]?.event.timezone);
     const reason=events.length?'observed':!leads.length?'external_search_unavailable':
       !verified.length&&((pages.length>0&&pages.every(page=>page.status==='rejected'))||
@@ -543,11 +561,14 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   });
   const historyEventRefs=historyEvents.flatMap(event=>describeEvent(event)??[]);
   const modelInvoke=async (name:string,args:unknown)=>{
+    // After reading the owner's memory, the model may only read sources already identified in this turn.
+    if(personalContextRead&&!['read_profile_memory','read_source','read_programme','read_x_post'].includes(name))return {status:'policy_blocked',items:[]};
     if(name!==eventSearchTool.name)return invoke(name,args);
     if(!canDiscover||!await scoped(db,job))return {status:'policy_blocked',items:[]};
     const requests=eventSearchRequestsFromTool(args);
     if(!requests)return {status:'invalid_arguments',items:[]};
-    const normalizedRequests=requests.map(request=>({...request,topic:publicQuery(request.topic),goal:publicQuery(request.goal)}));
+    if(requests.some(r=>tools.publicQuery(r.city)!==publicQuery(r.city)))return {status:'policy_blocked',items:[]};
+    const normalizedRequests=requests.map(request=>({...request,topic:tools.publicQuery(request.topic),goal:tools.publicQuery(request.goal)}));
     if(requests.some((request,index)=>request.topic&&!normalizedRequests[index].topic||request.goal&&!normalizedRequests[index].goal))
       return {status:'invalid_arguments',items:[]};
     const fresh=normalizedRequests.filter(request=>!citySearches.has(request.city));
@@ -603,17 +624,19 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   const canUsePublic=key && await scoped(db,job);
   const seen=(preferred:ChatSource[])=>[...new Map([...preferred,...tools.sources.values()].map(source=>[source.id,source])).values()]
     .filter(s=>!protectedLocal.has(s.id)).slice(0,16);
-  const prompt=(preferred:ChatSource[]=[])=>JSON.stringify({question:permittedText(message),
+  const prompt=(preferred:ChatSource[]=[],personal=false)=>JSON.stringify({question:permittedText(message),
     quotedPassages:quotedPassages.length?quotedPassages:undefined,
     nameChat:name_chat===true,
     todayUtc:canDiscover?new Date().toISOString().slice(0,10):undefined,
     nowUtc:canDiscover?new Date().toISOString():undefined,
     publicAnchor:job.connection_id?undefined:anchor.name||undefined,
-    intent,goal:goal||undefined,
-    projectContext:preference.source_about?permittedText(preference.source_about):undefined,
+    intent,hasProfile:memory.facts.length>0,
+    memory:personal?memory.facts.map(({kind,text,source,historical,date,confidence})=>({kind,text,source,historical,date,confidence})):undefined,
     topic:topicBrief&&!job.connection_id?{title:topicBrief.title,subject:topicBrief.subject,kind:topicBrief.answer.topic_context?.kind}:undefined,
     recent:job.connection_id?[]:contextHistory.recent.filter(turn=>!turn.privateSource).map(({question,brief})=>({
-      question:permittedText(question).slice(0,260),answer:permittedText(brief.answer.detail).slice(0,420),
+      question:permittedText(question).slice(0,260),
+      answer:personal?permittedText(brief.answer.detail).slice(0,420):
+        brief.answer.evidence.filter(e=>e.url&&e.excerpt).slice(0,2).map(e=>permittedText(e.excerpt!)).join(' ').slice(0,420),
     })),
     eventContext:focusRef||cardRefs.length?{focus:focusRef,list:cardRefs}:undefined,
     historyPeople:historyPeople.length?historyPeople.map(({name,organization})=>({name,organization})):undefined,
@@ -631,9 +654,12 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   if(openModel && key) {
     await progress(db,job,'Researching your question');
     if(!programme&&!wantsX&&/\bopenai web search\b/i.test(message)) await invoke('search_web',{query:publicQuery(message.replace(/\b(?:use|with|via)?\s*openai web search\b/gi,' '))});
-    const toolCatalog=reuseForAdvice?[]:[...(canDiscover?[eventSearchTool]:[]),...tools.catalog()];
+    const toolCatalog=reuseForAdvice?[]:[...(canDiscover?[eventSearchTool]:[]),{
+      name:'read_profile_memory',description:'Read owner-scoped memory relevant to the user’s own current request. Never use for another person or include private terms in external queries.',
+      inputSchema:{type:'object',additionalProperties:false,properties:{query:{type:'string'}},required:['query']},
+    },...tools.catalog()];
     if(requested==='codex'&&runtimeStatus().codex&&process.env.BEFOREHI_CODEX_SOCKET) {
-      const outcome=await codexTurn(process.env.BEFOREHI_CODEX_SOCKET,budget,key,prompt(),toolCatalog,modelInvoke,fetcher);
+      const outcome=await codexTurn(process.env.BEFOREHI_CODEX_SOCKET,budget,key,prompt([],!toolCatalog.length),toolCatalog,modelInvoke,fetcher);
       if(process.env.BEFOREHI_LOG==='structured')
         structuredLog(outcome.answer?'info':'warn','agent.codex',{outcome:outcome.diagnostic ?? 'runner_unavailable',count:outcome.modelCalls});
       mode=outcome.started||outcome.answer?'codex':'local';
@@ -642,12 +668,12 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
       if(!reply&&Date.now()+6000<budget.deadline) {
         // Reuse all gathered sources. A started CLI run gets a synthesis opportunity without more paid search calls.
         mode='responses';
-        reply=await responsesTurn(budget,key,prompt(),outcome.started?[]:toolCatalog,modelInvoke,fetcher);
+        reply=await responsesTurn(budget,key,prompt([],outcome.started||!toolCatalog.length),outcome.started?[]:toolCatalog,modelInvoke,fetcher);
       }
     } else {
       if(requested==='codex')fallback='codex_unavailable';
       mode='responses';
-      reply=await responsesTurn(budget,key,prompt(),toolCatalog,modelInvoke,fetcher);
+      reply=await responsesTurn(budget,key,prompt([],!toolCatalog.length),toolCatalog,modelInvoke,fetcher);
     }
   }
   const selection=(reply && typeof reply==='object'&&!Array.isArray(reply)?reply:{}) as Record<string,unknown>;
@@ -660,7 +686,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     const threadTitle=name_chat?generatedChatTitle(selection.chat_title)||searchState.threadTitle:undefined;
     return {title:ru(message)?'Поиск событий':'Event search',person:'',organization:'',facts:[],candidates:[],conversation:'',
       clarification:'',reason,runtime:discovery?'local':mode,threadTitle,requestedRuntime:requested,tools:[...tools.used],
-      eventSearch:search};
+      eventSearch:search,memory:validatedTurnMemory(message,selection.memory)};
   }
   const selectedSources=(!job.connection_id&&!talk&&Array.isArray(selection.event_sources)?selection.event_sources.slice(0,3):[])
     .flatMap(id=>tools.sources.get(clean(id,8)) ?? []).filter(source=>source.channel==='web'||source.channel==='luma');
@@ -707,7 +733,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
   if(openModel&&key&&factsScope.current&&anchor.name&&!found.facts.length&&!found.candidates.length&&Date.now()+7000<budget.deadline) {
     const subject=publicNameQuery(found.person||anchor.name);
     const lookup=await invoke('search_exa',{query:[subject,anchor.company,'official biography current role'].filter(Boolean).join(' ')});
-    const recovered=await responsesTurn(budget,key,prompt(lookup.items),[],invoke,fetcher);
+    const recovered=await responsesTurn(budget,key,prompt(lookup.items,true),[],invoke,fetcher);
     if(recovered) {
       mode='responses';
       if(requested==='codex')fallback='codex_evidence_retry';
@@ -802,7 +828,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch):Promise<C
     clarification:found.clarification,reason:combinedSearch?.search.events.length?'observed':reason,runtime:mode,
     event:combinedSearch||contextEvent&&!context.event_id?undefined:event,eventSearch:combinedSearch?.search,
     focus:focusedEvent||focusedPerson?{event:focusedEvent,person:focusedPerson}:undefined,
-    recommendations,reply:response,followups,covered,intent,
+    recommendations,reply:response,followups,covered,intent,memory:found.memory,
     threadTitle:name_chat?found.threadTitle:undefined,
     establishesSubject:usable&&!advice&&!subjectChanged&&!priorPerson&&(!programme||programmeList),
     requestedRuntime:requested,tools:[...tools.used],fallback};

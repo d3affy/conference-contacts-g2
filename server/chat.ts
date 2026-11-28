@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import type { Pool,PoolClient } from 'pg';
 import { lockPrincipal,receipt,telegramOnly } from './accounts.ts';
 import type { Principal } from './accounts.ts';
-import { transaction } from './db.ts';
+import { digest, transaction } from './db.ts';
 import { field,fields,idField,problem } from './input.ts';
 import { splitLookup } from './identity.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
@@ -32,7 +32,7 @@ export async function readPreferences(db:Queryable,owner:string) {
   const {rows:[row]}=await db.query<Preferences&{source_about:string}>(`
     SELECT COALESCE(p.about,'') AS about,COALESCE(p.goal,'') AS goal,COALESCE(p.runtime,'default') AS runtime,
       COALESCE((SELECT left(string_agg(summary,' ' ORDER BY created_at,id),320)
-        FROM profile_sources WHERE owner=a.id AND summary<>''),'') AS source_about
+        FROM profile_sources WHERE owner=a.id AND provider IN ('github','website','linkedin') AND summary<>''),'') AS source_about
     FROM accounts a LEFT JOIN chat_preferences p ON p.owner=a.id WHERE a.id=$1`,[owner]);
   return {...(row ?? {about:'',goal:'',runtime:'default' as const,source_about:''}),available:runtimeStatus()};
 }
@@ -50,7 +50,12 @@ export async function savePreferences(db:Pool,p:Principal,value:unknown) {
     if (runtime!=='default'&&runtime!=='responses'&&runtime!=='codex') throw problem(400,'Invalid research mode.');
     if (!about&&!goal&&runtime==='default') await c.query('DELETE FROM chat_preferences WHERE owner=$1',[p.account]);
     else await c.query(`INSERT INTO chat_preferences(owner,about,goal,runtime) VALUES($1,$2,$3,$4)
-      ON CONFLICT(owner) DO UPDATE SET about=excluded.about,goal=excluded.goal,runtime=excluded.runtime`,[p.account,about,goal,runtime]);
+      ON CONFLICT(owner) DO UPDATE SET about=excluded.about,goal=excluded.goal,runtime=excluded.runtime,
+        goal_updated_at=CASE WHEN chat_preferences.goal IS DISTINCT FROM excluded.goal THEN now() ELSE chat_preferences.goal_updated_at END,
+        about_updated_at=CASE WHEN chat_preferences.about IS DISTINCT FROM excluded.about THEN now() ELSE chat_preferences.about_updated_at END`,[p.account,about,goal,runtime]);
+    const changed=['goal','about'].filter(key=>key==='goal'?goal!==old.goal:about!==old.about);
+    if(changed.length)await c.query('DELETE FROM memory_overrides WHERE owner=$1 AND fact_id=ANY($2::text[])',
+      [p.account,changed.map(key=>digest('preferences:'+key))]);
     return {about,goal,runtime,source_about:old.source_about,available:old.available};
   });
 }

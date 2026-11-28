@@ -49,13 +49,15 @@ export function programmePersonSource(person:Candidate,url:string,selected?:stri
   return richer ?? (selected?sources.find(source=>source.quote.startsWith(selected)):undefined) ?? byDetail[0];
 }
 
-export function programmePersonReason(person:Candidate,quote:string) {
+export function programmePersonReason(person:Candidate,quote:string,match?:GoalMatch) {
   const clean=quote.replace(/\s+/gu,' ').trim();
   const block=clean.startsWith(person.name+' — ')?clean.slice(person.name.length+3):clean;
   const description=block.split(/(?<=[.!?])\s+/u)[0];
   const remainder=block.slice(description.length).trim();
   const reason=remainder.length>=25&&block.length<=220?block:description;
-  return reason.length<=220?reason:reason.slice(0,217).replace(/\s+\S*$/u,'')+'…';
+  const excerpt=reason.length<=220?reason:reason.slice(0,217).replace(/\s+\S*$/u,'')+'…';
+  const shared=match?.supported.filter(item=>item.dimension==='topics'||item.dimension==='stages').slice(0,2);
+  return shared?.length?excerpt+' Matches your focus on '+shared.map(item=>item.term).join(' and ')+'.':excerpt;
 }
 
 function card(person:Candidate,index=0,intent?:Intent):Ranked {

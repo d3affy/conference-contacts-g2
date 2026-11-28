@@ -32,7 +32,7 @@ import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
 import caretDownIcon from '@phosphor-icons/core/assets/regular/caret-down.svg?raw';
 import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
 import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
-import type { Bookmark,BookmarkState,Brief,ChatAttachment,ChatContext,ChatHistory,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProgrammeItem,Started,OpenTopic,TopicRef,TopicPersonal } from './beforehi-client';
+import type { Bookmark,BookmarkState,Brief,ChatAttachment,ChatContext,ChatHistory,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProgrammeItem,Started,OpenTopic,TopicRef,TopicPersonal,ProfileMemory,ProfileMemoryPage,GithubPrivateRepos } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
@@ -106,12 +106,15 @@ let token = '';
 let setup = false;
 let setupStep:'calendar'|'profile'|'goal'='calendar';
 let profileSetup:ProfileSetup|undefined;
+let profileMemory:ProfileMemory[]=[];
+let profileMemoryNext:number|null=null;
+let githubPrivate:GithubPrivateRepos|undefined;
 let profileNoteOpen=false;
 let profileNote='';
 let profileNoteBase='';
 let suggestedGoal='';
 let firstWelcome=false;
-let providerReturn:{provider:'calendar'|'github';expiresAt:number;previousGithub:string}|undefined;
+let providerReturn:{provider:'calendar'|'github'|'github-private';expiresAt:number;previousGithub:string}|undefined;
 let providerTimer:number|undefined;
 let returning:Promise<void>|undefined;
 let signed = false;
@@ -318,11 +321,11 @@ function setupOption(label:string,description:string,name:string,iconSource:stri
 function profileOptions() {
   return (Object.keys(profileSources) as ProfileProvider[]).map(provider=>{
     const item=profileSources[provider];
-    const sources=profileSetup?.sources.filter(source=>source.provider===provider)??[];
+    const sources=profileSetup?.sources.filter(source=>source.provider===provider||provider==='linkedin'&&source.provider==='linkedin_archive')??[];
     const count=sources.reduce((total,source)=>total+source.projects.length,0);
     const pending=provider==='github'&&providerReturn?.provider==='github';
     const status=sources.length?(count?count+' '+(count===1?'project':'projects')+' found':sources.some(source=>source.summary)?
-      'Profile added':'Link saved · details unavailable'):pending?'Continue connecting or paste a profile':item.description;
+      'Profile added':sources.some(source=>source.provider==='linkedin_archive')?'Archive imported':'Link saved · details unavailable'):pending?'Continue connecting or paste a profile':item.description;
     const label=sources.length?item.label+' added':provider==='github'&&profileSetup?.github_oauth?'Connect GitHub':
       provider==='website'?'Add website or portfolio':'Add '+item.label;
     return setupOption(label,status,'profile-source',item.icon,provider);
@@ -684,21 +687,67 @@ function openSourceSheet(view:'add'|'events') {
 
 function openProfileSourceSheet(provider:ProfileProvider) {
   const item=profileSources[provider];
-  const sources=profileSetup?.sources.filter(source=>source.provider===provider)??[];
-  const saved=sources.map(source=>'<div class="setting"><div><strong>'+e(source.label)+'</strong>'+
-    (link('View source',source.url))+'</div>'+action('Remove','profile-remove',source.id,'quiet danger')+'</div>').join('');
+  const sources=profileSetup?.sources.filter(source=>source.provider===provider||
+    provider==='linkedin'&&source.provider==='linkedin_archive')??[];
+  const saved=sources.map(source=>{
+    const archive=source.provider==='linkedin_archive';
+    const health=[source.refresh_status==='error'?'Last check failed':source.refresh_status==='missing'?'No public details available':'',
+      source.last_success_at?'Updated '+date(source.last_success_at):''].filter(Boolean).join(' · ');
+    return '<div class="memory-fact"><strong>'+e(source.label)+'</strong><small>'+e(health)+'</small><div class="memory-actions">'+
+      action('Remove','profile-remove',source.id,'quiet danger')+(archive?'':link('View source',source.url)+action('Refresh','source-refresh',source.id,'quiet'))+'</div></div>';
+  }).join('');
   const external=provider==='linkedin'?
     '<a class="button secondary" href="https://www.linkedin.com/in/me/" data-external target="_blank" rel="noopener noreferrer">Open LinkedIn</a>':
     provider==='github'&&profileSetup?.github_oauth&&!sources.length?action('Connect GitHub','profile-github','','secondary',githubIcon):'';
   const guidance=provider==='linkedin'?'Open your profile in LinkedIn, copy the public profile link and paste it here.':
     provider==='github'?'Paste your public GitHub profile to import projects.':'Paste the address of your site, portfolio or project.';
-  showBottomSheet(item.label,saved+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+
+  showBottomSheet(item.label,saved+(provider==='github'&&profileSetup?.github_private?action('Manage private repositories','github-private','','secondary',githubIcon):'')+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+
     form('profile-source','<input type="hidden" name="provider" value="'+provider+'">'+
       '<label for="profile-source-url">Public link</label><div class="source-paste">'+
       '<input id="profile-source-url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" maxlength="500" placeholder="'+
       e(item.placeholder)+'" required>'+action('Paste','profile-paste')+'</div>','Add source')+
+    (provider==='linkedin'?'<hr><p><strong>LinkedIn archive</strong><br><small>Import professional sections for personalized recommendations. Upload a newer export to update them.</small></p>'+form('linkedin-archive','<label for="linkedin-archive-file">Archive file</label><input id="linkedin-archive-file" name="file" type="file" accept=".zip" required><small>ZIP only · Up to 20 MB</small>','Upload archive'):'')+
     '<p class="bottom-sheet-status" role="status"></p>');
   syncBottomSheet();
+}
+
+async function openPrivateRepos() {
+  githubPrivate=await request<GithubPrivateRepos>('/profile/github-private/repos');
+  const install=link('Choose repositories on GitHub',githubPrivate.install_url);
+  const status='<p class="bottom-sheet-status" role="status"></p>';
+  if(!githubPrivate.connected){
+    showBottomSheet('Connect private GitHub','<p>Install the GitHub App on the repositories you choose, then connect your account.</p>'+install+action('Connect','github-private-connect','','primary')+status);
+    return;
+  }
+  const choices=githubPrivate.repositories.map(repo=>'<label class="check"><input type="checkbox" data-private-repo="'+repo.id+'" '+
+    (repo.selected?'checked':'')+'> '+e(repo.full_name)+'</label>'+(repo.source_id?'<small>'+e(repo.last_success_at?'Updated '+date(repo.last_success_at):repo.refresh_status||'Pending')+'</small>'+action('Refresh','private-refresh',repo.source_id,'quiet'):'')).join('');
+  showBottomSheet('Private GitHub repositories','<p>Allow BeforeHi to share relevant README excerpts, project descriptions and your contribution dates from selected repositories with its AI provider.</p>'+
+    (choices||empty('Choose repositories on GitHub to make them available here.'))+install+
+    action('Allow selected repositories','github-private-save','','primary')+action('Disconnect','github-private-disconnect','','quiet danger')+status);
+}
+
+function profileResearchSettings() {
+  return structure('Personalization','<div class="setting"><div><strong>Profile memory</strong><small>Review what shapes your recommendations.</small></div>'+action('Open','memory-open','','quiet')+'</div>');
+}
+
+async function openMemorySheet(offset=0,q='') {
+  showBottomSheet('Profile memory','<form class="memory-search" data-form="memory-search"><input name="q" aria-label="Search memory" type="search" placeholder="Search memory" value="'+e(q)+'"><button class="button secondary">Search</button></form><div class="memory-list" aria-live="polite">'+empty('Loading…')+'</div><p class="bottom-sheet-status" role="status"></p>');
+  const list=bottomSheet.querySelector<HTMLElement>('.memory-list')!;
+  try {
+    const page=await request<ProfileMemoryPage>('/profile/memory?offset='+offset+'&q='+encodeURIComponent(q));
+    if(!list.isConnected||!bottomSheet.open)return;
+    profileMemory=offset?[...profileMemory,...page.items]:page.items;
+    profileMemoryNext=page.next;
+    list.innerHTML=profileMemory.map(item=>{
+      const evidenceDate=item.date||item.checkedAt;
+      const meta=[item.source,item.confidence,item.historical?'Past':'',evidenceDate?date(evidenceDate):''].filter(Boolean);
+      return '<article class="memory-fact"><p>'+e(item.text)+'</p><small>'+e(meta.join(' · '))+'</small><div class="memory-actions">'+
+        action('Remove','memory-delete',item.id,'quiet danger')+action('Edit','memory-edit',item.id,'quiet')+'</div></article>';
+    }).join('')||empty(q?'No matching memories.':'Your profile and connected sources will appear here.');
+    if(page.next!==null)list.insertAdjacentHTML('beforeend',action('Load more','memory-more','','quiet'));
+  } catch(err) {
+    if(list.isConnected)list.textContent=err instanceof Error?err.message:'Could not load memory.';
+  }
 }
 
 function settings() {
@@ -723,7 +772,7 @@ function settings() {
       structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
         action('Open','plugin-events','','quiet')+'</div>')+historySettings+demoSettings;
   }
-  return heading + appearance + sourcesSettings() + structure('Project sources','<div class="setup-options">'+profileOptions()+'</div>') +
+  return heading + appearance + sourcesSettings() + structure('Project sources','<div class="setup-options">'+profileOptions()+'</div>') + profileResearchSettings() +
     structure('Profile & research',form('preferences',
       '<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
       '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
@@ -1120,7 +1169,7 @@ function refreshAfterProvider() {
   const approver=providerReturn;
   const session=token;
   const current=()=>signed&&token===session;
-  returning=Promise.all([refresh(current),tab==='home'||tab==='cards'?loadHomeContext(current):undefined]).then(()=>{
+  returning=Promise.all([refresh(current),approver?.provider==='github-private'?request<GithubPrivateRepos>('/profile/github-private/repos').then(x=>{githubPrivate=x;return x;}):undefined,tab==='home'||tab==='cards'?loadHomeContext(current):undefined]).then(()=>{
     if(!current())return;
     if(approver&&providerReturn===approver) {
       const connection=currentConnection('google_calendar');
@@ -1129,6 +1178,9 @@ function refreshAfterProvider() {
       } else if(approver.provider==='github'&&githubSources()!==approver.previousGithub) {
         notice='';providerReturn=undefined;
         if(bottomSheet.open&&bottomSheet.querySelector('[data-form="profile-source"]'))bottomSheet.close();
+      } else if(approver.provider==='github-private'&&githubPrivate?.connected) {
+        providerReturn=undefined;
+        void operation('Loading…',openPrivateRepos);
       }
     }
     render();
@@ -1136,7 +1188,7 @@ function refreshAfterProvider() {
   return returning;
 }
 
-function openProvider(url:string,origin:string,provider:'calendar'|'github') {
+function openProvider(url:string,origin:string,provider:'calendar'|'github'|'github-private') {
   const authorization=new URL(url);
   if(authorization.origin!==origin)throw Error('Unexpected authorization link.');
   providerReturn={provider,expiresAt:Date.now()+120_000,previousGithub:githubSources()};
@@ -1549,7 +1601,7 @@ root.addEventListener('submit', event => {
   tabRevision++;
   const values=new FormData(target);
   const mode=target.dataset.form;
-  const file=values.get('file');
+  const file=values.get('file') ?? values.get('archive');
   if(mode==='topic-note'&&topic?.thread_id) {
     const text=String(values.get('note')??'').trim();
     if(!text)return;
@@ -1567,7 +1619,14 @@ root.addEventListener('submit', event => {
     profileNote=String(values.get('message') ?? '');
     void operation('Saving…',saveSetupNote);return;
   }
+  if(mode==='memory-search') { openMemorySheet(0,String(values.get('q')||'').trim()); return; }
   void operation('Preparing…',async()=>{
+    if(mode==='memory-edit-submit') { const id=String(values.get('id')||''); const text=String(values.get('text')||'').trim(); await request('/profile/memory/'+encodeURIComponent(id),'PATCH',{text}); bottomSheet.close(); notice='Memory updated.'; openMemorySheet(); return; }
+    if(mode==='linkedin-archive') {
+      if(!(file instanceof File)||file.size>20_000_000||!file.name.toLowerCase().endsWith('.zip'))throw new Error('Choose a .zip LinkedIn archive smaller than 20 MB.');
+      const bytes=new Uint8Array(await file.arrayBuffer()); let binary=''; for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+      await request('/profile/linkedin/archive','POST',{data:btoa(binary)}); await refresh(); bottomSheet.close(); notice='LinkedIn archive uploaded.'; return;
+    }
     if (mode==='luma') {
       const url=String(values.get('url') ?? '').trim();
       if(!/^https:\/\/(?:luma\.com|lu\.ma)\/[\w-]+\/?(?:[?#]\S*)?$/i.test(url))throw Error('Enter a public Luma event link.');
@@ -1925,6 +1984,38 @@ root.addEventListener('click',event=>{
     })();
     return;
   }
+  if(kind==='memory-edit') {
+    const item=profileMemory.find(x=>x.id===id); if(!item)return;
+    showBottomSheet('Edit profile memory',form('memory-edit-submit','<input type="hidden" name="id" value="'+e(id)+'"><label>Memory<textarea name="text" maxlength="600" required>'+e(item.text)+'</textarea></label>','Save')+'<p class="bottom-sheet-status" role="status"></p>'); return;
+  }
+  if(kind==='memory-delete') {
+    const q=bottomSheet.querySelector<HTMLInputElement>('[name="q"]')?.value??'';
+    void operation('Removing…',async()=>{
+      await request('/profile/memory/'+encodeURIComponent(id),'DELETE');
+      notice='Memory removed.';await openMemorySheet(0,q);
+    });return;
+  }
+  if(kind==='memory-open') { openMemorySheet(); return; }
+  if(kind==='memory-more'&&profileMemoryNext!==null) { const q=bottomSheet.querySelector<HTMLInputElement>('[name="q"]')?.value||''; openMemorySheet(profileMemoryNext,q); return; }
+  if(kind==='source-refresh'){
+    void operation('Refreshing…',async()=>{
+      const source=profileSetup?.sources.find(s=>s.id===id);
+      const result=await request<{status:string}>('/profile/sources/'+encodeURIComponent(id)+'/refresh','POST');
+      await refresh();
+      if(source&&source.provider!=='linkedin_archive')openProfileSourceSheet(source.provider);
+      notice=result.status==='ok'?'Source updated.':result.status==='error'?'Could not update. Your last import is available.':'Refresh already in progress.';
+    });return;
+  }
+  if(kind==='github-private') {void operation('Loading…',openPrivateRepos);return;}
+  if(kind==='private-refresh') {
+    void operation('Refreshing…',async()=>{
+      await request('/profile/sources/'+encodeURIComponent(id)+'/refresh','POST');
+      await openPrivateRepos();
+    });return;
+  }
+  if(kind==='github-private-connect') { void operation('Connecting…',async()=>{const result=await request<{authorization_url:string}>('/profile/github-private/connect','POST');openProvider(result.authorization_url,'https://github.com','github-private');}); return; }
+  if(kind==='github-private-disconnect') { void operation('Disconnecting…',async()=>{await request('/profile/github-private/connect','DELETE');githubPrivate=undefined;bottomSheet.close();notice='Private GitHub disconnected.';render();}); return; }
+  if(kind==='github-private-save') { void operation('Saving…',async()=>{const ids=[...bottomSheet.querySelectorAll<HTMLInputElement>('[data-private-repo]:checked')].map(x=>Number(x.dataset.privateRepo));githubPrivate=await request<GithubPrivateRepos>('/profile/github-private/repos','POST',{ids,allow_readme:true});bottomSheet.close();notice='Private repository selection saved.';render();}); return; }
   if(kind==='source-add'||kind==='source-events') {openSourceSheet(kind==='source-add'?'add':'events');return;}
   if(kind==='sheet-close') {bottomSheet.close();return;}
   if(kind==='source-mode'&&(id==='luma'||id==='file')) {setSourceMode(id);syncBottomSheet();renderFeedback();return;}

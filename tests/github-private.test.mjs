@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes,randomUUID } from 'node:crypto';
+import pg from 'pg';
+import { migrate } from '../server/db.ts';
+import { storeGithubAuthorization, choosePrivateRepos, refreshPrivateRepo, allowedPrivateSources } from '../server/github-private.ts';
+
+test('private project selection binds to provider IDs, reads the README and drops access on deselection', {skip:!process.env.TEST_DATABASE_URL},async()=>{
+  const admin=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL});
+  const schema='test_private_'+randomUUID().replaceAll('-','');
+  await admin.query('CREATE SCHEMA '+schema);
+  const url=new URL(process.env.TEST_DATABASE_URL);url.searchParams.set('options','-c search_path='+schema);
+  const db=new pg.Pool({connectionString:url.href});
+  const repo={id:99,full_name:'studio/editor',private:true,description:'Visual editor'};
+  let visible=true;
+  const config={githubAppSlug:'fixture',githubAppClientId:'client',githubAppClientSecret:'secret',githubAppRedirectUri:'https://example.org/api/v1/profile/github-private/callback',encryptionKey:randomBytes(32).toString('base64url'),
+    fetcher:async(input,opts)=>{
+      assert.equal(opts.headers.authorization,'Bearer fixture-token');
+      const url=new URL(input);
+      if(url.pathname==='/user')return Response.json({id:7,login:'builder'});
+      if(url.pathname==='/user/installations')return Response.json({installations:[{id:42}]});
+      if(url.pathname==='/user/installations/42/repositories')return Response.json({repositories:visible?[repo]:[]});
+      if(url.pathname.endsWith('/readme'))return new Response('# Editor\n\nPrototype review for design teams.');
+      if(url.pathname.endsWith('/commits'))return Response.json([{author:{id:7},commit:{author:{date:'2026-11-26T12:00:00Z'}}}]);
+      throw Error('Unexpected GitHub endpoint '+url.pathname);
+    }};
+  try {
+    await migrate(db);
+    const owner=randomUUID();await db.query('INSERT INTO accounts(id) VALUES($1)',[owner]);
+    const p={account:owner,channel:'telegram',sessionHash:'fixture'};
+    await storeGithubAuthorization(db,owner,config,{access_token:'fixture-token'});
+    const stored=(await db.query('SELECT credential FROM github_private_oauth')).rows[0];
+    assert.ok(!stored.credential.includes('fixture-token'));
+    await assert.rejects(choosePrivateRepos(db,p,config,[101]));
+    await choosePrivateRepos(db,p,config,[99]);
+    const {id}= (await db.query("SELECT id FROM profile_sources WHERE owner=$1",[owner])).rows[0];
+    await refreshPrivateRepo(db,owner,id,config);
+    const {facts}= (await db.query('SELECT facts FROM profile_sources WHERE id=$1',[id])).rows[0];
+    assert.ok(facts.some(f=>f.private&&f.text.includes('Prototype review')));
+    assert.ok(facts.some(f=>f.observedAt==='2026-11-26T12:00:00Z'));
+    assert.ok((await allowedPrivateSources(db,owner,config)).has(id));
+    visible=false;
+    assert.equal((await allowedPrivateSources(db,owner,config)).size,0);
+    await choosePrivateRepos(db,p,config,[]);
+    assert.equal((await db.query('SELECT id FROM profile_sources WHERE owner=$1',[owner])).rowCount,0);
+  } finally {await db.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end();}
+});

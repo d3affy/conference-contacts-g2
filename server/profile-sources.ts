@@ -12,12 +12,16 @@ import { digest, transaction } from './db.ts';
 import { eventPageUrl } from './event-links.ts';
 import { field, fields, problem } from './input.ts';
 import { boundedBody } from './providers.ts';
+
 import { readPublicHtml } from './public-event-pages.ts';
+import { parseLinkedinArchive, publicProfessionalFacts, readmeExcerpts } from './professional-profile.ts';
 
 const providers=['github','linkedin','website'] as const;
+type InternalProvider='linkedin_archive';
 type Provider=typeof providers[number];
+export type ProfileFact={kind:string;text:string;subject?:string;from?:string;to?:string;observedAt?:string;url?:string;private?:boolean};
 type Project={name:string;description:string;url:string};
-type Source={provider:Provider;url:string;label:string;summary:string;projects:Project[]};
+export type Source={provider:Provider|InternalProvider;url:string;label:string;summary:string;projects:Project[];facts?:ProfileFact[]};
 type SavedSource=Source&{id:string};
 type Step='calendar'|'profile'|'goal'|'done';
 const githubLogin=/^[a-z0-9][a-z0-9-]{0,38}$/i;
@@ -41,11 +45,11 @@ function githubSettings(config:BeforehiConfig) {
 
 export async function readProfileSetup(db:Pool,owner:string,config:BeforehiConfig) {
   const {rows}=await db.query<{onboarding_step:Step;sources:SavedSource[]}>(`
-    SELECT a.onboarding_step,COALESCE((SELECT jsonb_agg(to_jsonb(s)-'owner'-'created_at' ORDER BY s.created_at,s.id)
-      FROM profile_sources s WHERE s.owner=a.id),'[]') AS sources FROM accounts a WHERE a.id=$1`,[owner]);
+    SELECT a.onboarding_step,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',s.id,'provider',s.provider,'url',s.url,'label',s.label,'summary',CASE WHEN s.provider='linkedin_archive' THEN '' ELSE s.summary END,'projects',s.projects,'refresh_status',s.refresh_status,'last_checked_at',s.last_checked_at,'last_success_at',s.last_success_at,'next_refresh_at',s.next_refresh_at)
+      ORDER BY s.created_at,s.id) FROM profile_sources s WHERE s.owner=a.id AND s.provider IN ('github','linkedin','website','linkedin_archive')),'[]') AS sources FROM accounts a WHERE a.id=$1`,[owner]);
   const account=rows[0];
   if(!account)throw problem(404,'Account not found.');
-  const draft_about=[...new Set(account.sources.map(source=>source.summary).filter(Boolean))].join(' ').slice(0,320);
+  const draft_about=[...new Set(account.sources.filter(source=>providers.includes(source.provider as Provider)).map(source=>source.summary).filter(Boolean))].join(' ').slice(0,320);
   return {step:account.onboarding_step,sources:account.sources,draft_about,github_oauth:Boolean(githubSettings(config))};
 }
 
@@ -62,6 +66,15 @@ export async function advanceProfileSetup(db:Pool,p:Principal,value:unknown,conf
   return readProfileSetup(db,p.account,config);
 }
 
+function linkedinProfileUrl(input:unknown) {
+  const href=typeof input==='string'?eventPageUrl(input):'';
+  if(!href)return '';
+  const url=new URL(href);
+  const slug=/^\/in\/([a-z0-9_%.\-]{2,140})\/?$/i.exec(url.pathname)?.[1];
+  return slug&&/^(?:www\.|[a-z]{2}\.)?linkedin\.com$/i.test(url.hostname)?
+    'https://www.linkedin.com/in/'+slug.toLowerCase():'';
+}
+
 function normalizedSource(provider:Provider,input:string) {
   const href=eventPageUrl(input);
   if(!href)throw problem(400,'Enter a public HTTPS link.');
@@ -73,25 +86,26 @@ function normalizedSource(provider:Provider,input:string) {
       return 'https://github.com/'+login.toLowerCase();
     throw problem(400,'Use a public GitHub profile link.');
   }
-  const slug=/^\/in\/([a-z0-9_%.\-]{2,140})\/?$/i.exec(url.pathname)?.[1];
-  if(slug&&/^(?:www\.|[a-z]{2}\.)?linkedin\.com$/i.test(url.hostname))return 'https://www.linkedin.com/in/'+slug.toLowerCase();
+  const profile=linkedinProfileUrl(href);
+  if(profile)return profile;
   throw problem(400,'Use your public LinkedIn profile link.');
 }
 
 async function saveSource(c:PoolClient,owner:string,source:Source) {
   const existing=(await c.query<SavedSource>(`
-    SELECT id,provider,url,label,summary,projects FROM profile_sources WHERE owner=$1 AND provider=$2 AND url=$3`,
+    SELECT id,provider,url,label,summary,projects,facts FROM profile_sources WHERE owner=$1 AND provider=$2 AND url=$3`,
   [owner,source.provider,source.url])).rows[0];
-  if(existing&&!source.summary&&existing.summary)return existing;
+  if(existing&&!source.summary&&!source.facts?.length&&!source.projects.length&&existing.summary)return existing;
   if(!existing) {
     const {rows:[{count}]}=await c.query<{count:number}>('SELECT count(*)::int FROM profile_sources WHERE owner=$1',[owner]);
     if(count>=12)throw problem(409,'Remove a source before adding another.');
   }
-  const {rows}=await c.query<SavedSource>(`INSERT INTO profile_sources(id,owner,provider,url,label,summary,projects)
-    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb) ON CONFLICT(owner,provider,url) DO UPDATE SET
-      label=EXCLUDED.label,summary=EXCLUDED.summary,projects=EXCLUDED.projects
-    RETURNING id,provider,url,label,summary,projects`,
-  [randomUUID(),owner,source.provider,source.url,source.label,source.summary,JSON.stringify(source.projects)]);
+  const initialStatus=source.summary||source.projects.length||source.facts?.length?'ok':'missing';
+  const {rows}=await c.query<SavedSource>(`INSERT INTO profile_sources(id,owner,provider,url,label,summary,projects,facts,last_checked_at,last_success_at,next_refresh_at,refresh_status)
+    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,now(),CASE WHEN $9='ok' THEN now() ELSE NULL END,CASE WHEN $3='github' THEN now()+interval '1 day' WHEN $3<>'linkedin_archive' THEN now()+interval '7 days' END,$9) ON CONFLICT(owner,provider,url) DO UPDATE SET
+      label=EXCLUDED.label,summary=EXCLUDED.summary,projects=EXCLUDED.projects,facts=EXCLUDED.facts,last_checked_at=now(),last_success_at=COALESCE(EXCLUDED.last_success_at,profile_sources.last_success_at),next_refresh_at=EXCLUDED.next_refresh_at,refresh_status=EXCLUDED.refresh_status
+    RETURNING id,provider,url,label,summary,projects,facts`,
+  [randomUUID(),owner,source.provider,source.url,source.label,source.summary,JSON.stringify(source.projects),JSON.stringify(source.facts??[]),initialStatus]);
   return rows[0];
 }
 
@@ -102,14 +116,54 @@ async function githubJson(config:BeforehiConfig,path:string,signal:AbortSignal,t
   return JSON.parse(await boundedBody(response,400_000));
 }
 
-async function githubSource(config:BeforehiConfig,login:string,label:string,signal:AbortSignal,token?:string):Promise<Source> {
+async function githubSource(config:BeforehiConfig,login:string,label:string,signal:AbortSignal,token?:string,refresh=false):Promise<Source> {
+  async function optional(path:string){
+    try {return await githubJson(config,path,signal,token);}
+    catch(error){
+      const status=(error as {status?:number}).status;
+      if(refresh&&status!==404&&status!==409)throw error;
+    }
+  }
   const url='https://github.com/'+login.toLowerCase();
   const response=await githubJson(config,'/users/'+login+'/repos?sort=pushed&per_page=30&type=owner',signal,token);
   if(!Array.isArray(response))throw Error('Invalid GitHub project list.');
-  const projects=response.filter(repo=>repo&&repo.private===false&&!repo.fork&&!repo.archived&&typeof repo.name==='string').slice(0,6)
-    .map(repo=>({name:profileText(repo.name,90),description:profileText(repo.description,140),url:url+'/'+encodeURIComponent(repo.name)}));
+  const visible=response.filter(repo=>repo?.private===false&&!repo.fork&&!repo.archived&&
+    typeof repo.name==='string'&&/^[a-z0-9_.-]+$/i.test(repo.name));
+  const projects:Project[]=visible.map(repo=>({name:profileText(repo.name,90),description:profileText(repo.description,180),
+    url:url+'/'+encodeURIComponent(repo.name)}));
   const summary=projects.slice(0,3).map(item=>[item.name,item.description].filter(Boolean).join(' — ')).join('; ').slice(0,280);
-  return {provider:'github',url,label:label||login,summary,projects};
+  const facts:ProfileFact[]=projects.flatMap((project,i)=>[
+    {kind:'project',text:project.description||project.name,subject:project.name,url:project.url},
+    ...(Array.isArray(visible[i].topics)?visible[i].topics:[]).slice(0,16).map((topic:string)=>({
+      kind:'topic',text:profileText(topic,90),subject:project.name,url:project.url})),
+  ]);
+  const authored=await optional('/search/issues?q='+encodeURIComponent('author:'+login+' is:pr is:public')+
+    '&sort=created&order=desc&per_page=20');
+  for(const pr of Array.isArray(authored?.items)?authored.items:[]){
+    const name=/^https:\/\/api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)$/.exec(pr.repository_url)?.[1];
+    if(name&&pr.user?.login?.toLowerCase()===login.toLowerCase()&&pr.title)
+      facts.push({kind:'pull_request',text:profileText(pr.title,180),subject:name.toLowerCase().startsWith(login.toLowerCase()+'/')?name.slice(login.length+1):name,observedAt:pr.created_at,url:pr.html_url});
+  }
+  const activity=await Promise.all(projects.slice(0,4).map(async project=>{
+    const path='/repos/'+login+'/'+encodeURIComponent(project.name);
+    const [commits,readme]=await Promise.all([
+      optional(path+'/commits?author='+encodeURIComponent(login)+'&per_page=3'),
+      optional(path+'/readme'),
+    ]);
+    const result:ProfileFact[]=[];
+    for(const commit of Array.isArray(commits)?commits:[]){
+      if(commit.author?.login?.toLowerCase()!==login.toLowerCase())continue;
+      const text=profileText(commit.commit?.message,180),date=commit.commit?.author?.date;
+      if(text&&date&&Number.isFinite(Date.parse(date)))result.push({kind:'commit',subject:project.name,text,observedAt:date,url:commit.html_url});
+    }
+    if(readme?.encoding==='base64'&&typeof readme.content==='string'){
+      const paragraphs=readmeExcerpts(Buffer.from(readme.content,'base64').toString('utf8'));
+      for(const text of paragraphs)result.push({kind:'readme',text,subject:project.name,url:project.url});
+    }
+    return result;
+  }));
+  facts.push(...activity.flat());
+  return {provider:'github',url,label:label||login,summary,projects,facts};
 }
 
 async function websiteSource(url:string,config:BeforehiConfig):Promise<Source> {
@@ -120,10 +174,54 @@ async function websiteSource(url:string,config:BeforehiConfig):Promise<Source> {
   const description=profileText($('meta[property="og:description"]').attr('content')||$('meta[name="description"]').attr('content')||
     $('main p,article p').first().text(),165);
   const summary=label+(description?' — '+description:'');
-  return {provider:'website',url,label,summary,projects:[{name:label,description,url:page.href}]};
+  const projects=$('main h1,main h2,main h3,article h1,article h2,article h3').toArray().slice(0,12).map(h=>({name:profileText($(h).text(),90),description:profileText($(h).nextAll('p').first().text(),140),url:page.href})).filter(x=>x.name);
+  return {provider:'website',url,label,summary,projects:projects.length?projects:[{name:label,description,url:page.href}]};
+}
+
+function profileObject(value:unknown):Record<string,unknown> {
+  return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};
+}
+
+async function publicLinkedinSource(url:string,fetcher:typeof fetch):Promise<Source|undefined> {
+  // url is the normalized www.linkedin.com profile URL. A redirect can lead to a sign-in page.
+  const response=await fetcher(url,{headers:{accept:'text/html'},redirect:'manual',signal:AbortSignal.timeout(6500)});
+  if(!response.ok||!/^text\/html\b/i.test(response.headers.get('content-type')??'')) {
+    await response.body?.cancel();
+    return;
+  }
+  const $=load(await boundedBody(response,2_500_000));
+  const canonical=linkedinProfileUrl($('link[rel="canonical"]').attr('href'));
+  if(canonical&&canonical!==url)return;
+  const person=$('script[type="application/ld+json"]').toArray().slice(0,12).flatMap(node=>{
+    try {
+      const root:unknown=JSON.parse($(node).text());
+      const graph=profileObject(root)['@graph'];
+      const entries=Array.isArray(root)?root:Array.isArray(graph)?graph:[profileObject(root).mainEntity,root];
+      return entries.slice(0,200).map(profileObject);
+    } catch {return [];}
+  }).find(entry=>entry['@type']==='Person'&&linkedinProfileUrl(entry.url)===url);
+
+  const headline=canonical===url?profileText($('.top-card-layout__headline').first().text(),170):'';
+  const label=profileText(person?.name,100)||
+    (canonical===url?profileText($('h1.top-card-layout__title').first().text(),100):'');
+  if(!label)return;
+  const role=Array.isArray(person?.jobTitle)?person.jobTitle[0]:person?.jobTitle;
+  const employer=Array.isArray(person?.worksFor)?person.worksFor[0]:person?.worksFor;
+  const work=headline||[profileText(role,100),profileText(profileObject(employer).name,100)].filter(Boolean).join(' · ');
+  const about=profileText(person?.description,240);
+  const summary=[work,about].filter((part,index,parts)=>part&&parts.indexOf(part)===index).join(' — ').slice(0,280);
+  const facts=publicProfessionalFacts($,person,url).flatMap(fact=>{
+    const text=profileText(fact.text,650);
+    return text?[{...fact,text,subject:profileText(fact.subject,120)||undefined}]:[];
+  });
+  if(summary)facts.unshift({kind:'profile',text:summary,subject:label,url});
+  const projects=facts.filter(f=>f.kind==='project').map(f=>({name:f.subject||f.text.slice(0,90),description:f.text,url:f.url||url}));
+  return facts.length?{provider:'linkedin',url,label,summary,projects,facts}:undefined;
 }
 
 async function linkedinSource(db:Pool,owner:string,url:string,config:BeforehiConfig):Promise<Source> {
+  const publicSource=await publicLinkedinSource(url,config.fetcher??fetch).catch(()=>undefined);
+  if(publicSource)return publicSource;
   const pending:Source={provider:'linkedin',url,label:'LinkedIn profile',summary:'',projects:[]};
   const price=process.env.BEFOREHI_PDL_MICRO_USD;
   const key=process.env.PDL_API_KEY;
@@ -211,4 +309,46 @@ export async function finishGithubProfile(db:Pool,config:BeforehiConfig,query:{s
     await saveSource(c,state.owner,source);
   });
   return true;
+}
+
+async function refreshOne(db:Pool,config:BeforehiConfig,row:any) {
+  if(!['github','linkedin','website'].includes(row.provider)) return {id:row.id,status:'skipped'};
+  try {
+    let source:Source|undefined;
+    if(row.provider==='github') source=await githubSource(config,new URL(row.url).pathname.slice(1),row.label,AbortSignal.timeout(12000),undefined,true);
+    else if(row.provider==='linkedin') source=await publicLinkedinSource(row.url,config.fetcher??fetch);
+    else source=await websiteSource(row.url,config);
+    if(!source || (!source.summary && !source.projects.length && !(source.facts?.length))) throw Error('No public profile data');
+    const result=await db.query(`UPDATE profile_sources SET label=$3,summary=$4,projects=$5::jsonb,facts=$6::jsonb,last_checked_at=now(),last_success_at=now(),next_refresh_at=now()+CASE WHEN provider='github' THEN interval '1 day' ELSE interval '7 days' END,refresh_status='ok' WHERE id=$1 AND owner=$2 AND provider=$7 AND last_checked_at::text=$8 RETURNING id`,[row.id,row.owner,source.label,source.summary,JSON.stringify(source.projects),JSON.stringify(source.facts??[]),row.provider,row.claimed_at]);
+    return {id:row.id,status:result.rowCount?'ok':'skipped'};
+  } catch { await db.query(`UPDATE profile_sources SET next_refresh_at=now()+CASE WHEN provider='github' THEN interval '1 day' ELSE interval '7 days' END,refresh_status='error' WHERE id=$1 AND owner=$2 AND provider=$3 AND last_checked_at::text=$4`,[row.id,row.owner,row.provider,row.claimed_at]); return {id:row.id,status:'error'}; }
+}
+
+/** Refresh due public sources. Safe to call from a worker; failures retain prior facts. */
+export async function refreshProfileSources(db:Pool,config:BeforehiConfig,opts:{owner?:string;force?:boolean}={}) {
+  const {rows}=await db.query<any>(`WITH claimed AS (SELECT id FROM profile_sources WHERE ($1::uuid IS NULL OR owner=$1::uuid) AND ($2::boolean OR next_refresh_at IS NULL OR next_refresh_at<=now()) AND provider IN ('github','linkedin','website') ORDER BY next_refresh_at NULLS FIRST LIMIT 2 FOR UPDATE SKIP LOCKED)
+    UPDATE profile_sources s SET last_checked_at=now(),next_refresh_at=now()+interval '5 minutes',refresh_status='refreshing' FROM claimed c WHERE s.id=c.id RETURNING s.id,s.owner,s.provider,s.url,s.label,s.last_checked_at::text AS claimed_at`,[opts.owner??null,!!opts.force]);
+  const results=[];
+  for(const row of rows) results.push(await refreshOne(db,config,row));
+  return results;
+}
+
+export async function refreshProfileSource(db:Pool,config:BeforehiConfig,owner:string,id:string) {
+  const {rows}=await db.query(`UPDATE profile_sources SET refresh_status='refreshing',last_checked_at=clock_timestamp(),
+    next_refresh_at=now()+interval '5 minutes' WHERE id=$1 AND owner=$2 AND provider IN ('github','website','linkedin')
+    AND (refresh_status<>'refreshing' OR next_refresh_at<=now()) RETURNING id,owner,provider,url,label,last_checked_at::text AS claimed_at`,[id,owner]);
+  if(rows[0])return refreshOne(db,config,rows[0]);
+  const existing=await db.query('SELECT provider FROM profile_sources WHERE id=$1 AND owner=$2',[id,owner]);
+  if(!existing.rowCount)throw problem(404,'Profile source not found.');
+  return {id,status:'skipped'};
+}
+
+export async function importLinkedinArchive(db:Pool,p:Principal,input:Buffer|Uint8Array) {
+  telegramOnly(p);
+  let facts:ProfileFact[];
+  try {facts=parseLinkedinArchive(Buffer.from(input));} catch {throw problem(400,'Could not read this LinkedIn export. Choose a valid ZIP archive.');}
+  const label='LinkedIn archive';
+  if(!facts.length)throw problem(400,'Archive did not contain supported LinkedIn professional data.');
+  const source:Source={provider:'linkedin_archive',url:'urn:beforehi:linkedin-export',label,summary:'',projects:[],facts};
+  return transaction(db,async c=>{await lockPrincipal(c,p);return saveSource(c,p.account,source);});
 }

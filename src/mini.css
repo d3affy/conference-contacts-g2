@@ -157,6 +157,12 @@ small { display: block; color: var(--hint); line-height: 1.25; margin-top: 4px; 
 .bottom-sheet-header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .bottom-sheet-header h2 { margin:0; font:680 1.25rem/1.2 var(--display-font); }
 .bottom-sheet .form { gap:8px; }
+.memory-search { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+.memory-search input { min-width:0; }
+.memory-fact { padding:12px 0 8px; border-bottom:1px solid var(--stroke); overflow-wrap:anywhere; }
+.memory-fact p { margin:0; }
+.memory-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; }
+.memory-actions .button { min-height:40px; }
 .bottom-sheet .form[hidden], .bottom-sheet-status:empty { display:none; }
 .bottom-sheet .form > label:not(.check) { font-size:.875rem; font-weight:600; }
 .bottom-sheet .form .primary { min-height:44px; margin-top:4px; }

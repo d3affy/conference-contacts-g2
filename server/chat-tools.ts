@@ -115,10 +115,14 @@ export class ChatTools {
   private readonly keys:Keys;
   private readonly fetcher:typeof fetch;
   private readonly programmeGoal:string;
+  private readonly privatePhrases:string[];
+  private readonly programmeProfile:string;
 
-  constructor(budget:ResearchBudget,keys:Keys,fetcher=fetch,programmeGoal='') {
+  constructor(budget:ResearchBudget,keys:Keys,fetcher=fetch,programmeGoal='',privateFacts:string[]=[],programmeProfile=''){
     this.budget=budget;this.keys=keys;this.fetcher=fetcher;
     this.programmeGoal=programmeGoal;
+    this.programmeProfile=programmeProfile;
+    this.privatePhrases=privateFacts.map(s=>s.toLowerCase().trim()).filter(s=>s.length>2&&!programmeGoal.toLowerCase().includes(s));
   }
 
   catalog() {
@@ -158,9 +162,10 @@ export class ChatTools {
       return Promise.resolve(result('policy_blocked'));
     const provider=eventProviders.find(value=>value===args.provider);
     if(args.provider!==undefined&&!provider)return Promise.resolve(result('policy_blocked'));
-    const q=publicQuery(args.query);
+    const q=this.publicQuery(args.query);
     const id=typeof args.source==='string' && /^S\d{1,2}$/.test(args.source)?args.source:'';
     const handle=typeof args.handle==='string' && /^@?[A-Za-z\d_]{1,15}$/.test(args.handle)?args.handle.replace(/^@/,''):'';
+    if(handle&&!this.publicQuery(handle))return Promise.resolve(result('policy_blocked'));
     if(!name.startsWith('search_')&&!this.sources.has(id)) return Promise.resolve(result('policy_blocked'));
     const key=JSON.stringify([name,normalized(q),id,handle.toLowerCase(),provider,sections]);
     const prior=this.cache.get(key);
@@ -173,6 +178,15 @@ export class ChatTools {
     });
     this.cache.set(key,pending);
     return pending;
+  }
+
+  publicQuery(value:unknown) {
+    // A public result can independently establish a term. Private memory alone cannot supply search terms.
+    const publicText=[...this.sources.values()].filter(s=>s.channel!=='local').map(s=>s.title+' '+s.url).join(' ').toLowerCase();
+    const q=publicQuery(value);
+    const disclosed=q.toLowerCase();
+    if(this.privatePhrases.some(phrase=>disclosed.includes(phrase)&&!publicText.includes(phrase)))return '';
+    return q;
   }
 
   private async execute(name:string,q:string,id:string,handle:string,provider:EventProvider|undefined,sections:EventSection[]):Promise<Result> {
@@ -282,7 +296,7 @@ export class ChatTools {
     const description=tidy(page.description.map(line=>line.text).join(' '),2800);
     this.programmeDescriptions.set(url,description);
     source.title=event.name;
-    const rank=await rankPeople(people,localIntent(this.programmeGoal,''),'',async()=>{throw Error('Local programme ranking.');});
+    const rank=await rankPeople(people,localIntent(this.programmeGoal,this.programmeProfile),this.programmeProfile,async()=>{throw Error('Local programme ranking.');});
     const places=new Map(rank.map((entry,index)=>[entry.id,index]));
     const selected=[...people].sort((a,b)=>(places.get(a.id)??Infinity)-(places.get(b.id)??Infinity)).slice(0,8);
     const talks=programmeTalks(page);
@@ -291,7 +305,7 @@ export class ChatTools {
       const card=rank.find(item=>item.id===person.id) ?? defaultCards.get(person.id);
       const reference=programmePersonSource(person,url,card?.reason);
       return {title:person.name,subtitle:[person.role,person.company].filter(Boolean).join(' · '),
-        detail:reference?programmePersonReason(person,reference.quote):undefined,
+        detail:reference?programmePersonReason(person,reference.quote,card?.match):undefined,
         conversation:card?.opener,organization:person.company,url:reference?.url ?? event.url,
         excerpt:reference?.quote};
     });

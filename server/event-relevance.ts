@@ -1,8 +1,7 @@
 import type { Pool } from 'pg';
 import { permittedChatText } from './chat-title.ts';
-import { eventDiscoveryRequest } from './event-search.ts';
+import { selectUserContext } from './user-memory.ts';
 import { extractFacets } from './facets.ts';
-import { grantActive } from './personal.ts';
 import type { Answer } from './personal.ts';
 import type { EventInfo } from './types.ts';
 
@@ -41,8 +40,6 @@ function features(value:string) {
   return result;
 }
 
-const weights={chat:2,saved:3,upcoming:4,import:3,calendar:1};
-type Signal={kind:keyof typeof weights;text:string;seen_at:Date};
 type EventPage={event:EventInfo;description:string;recommendations?:Answer['recommendations']};
 
 export function eventReasonTopics(pages:EventPage[],goal:string) {
@@ -62,42 +59,8 @@ export function eventFitReason(page:EventPage,goal:string,russian:boolean) {
   return lines[0];
 }
 
-async function historySignals(db:Pool,owner:string) {
-  const {rows}=await db.query<Signal>(`
-    (SELECT 'chat' AS kind, concat_ws(' ',t.question,e.info->>'name') AS text,t.created_at AS seen_at
-     FROM threads h JOIN turns t ON t.thread_id=h.id JOIN briefs b ON b.id=t.brief_id AND b.owner=h.owner
-     LEFT JOIN connections c ON c.id=b.connection_id AND c.owner=h.owner
-     LEFT JOIN topic_threads x ON x.thread_id=h.id AND x.owner=h.owner
-     LEFT JOIN events e ON e.id=x.context->>'event_id' AND e.id<>'beforehi-demo-program'
-     WHERE h.owner=$1 AND (b.connection_id IS NULL OR ${grantActive})
-       AND (b.answer->'missing' ? 'topic_discussion') IS DISTINCT FROM true
-     ORDER BY t.created_at DESC,t.id DESC LIMIT 300)
-    UNION ALL
-    (SELECT CASE WHEN s.upcoming THEN 'upcoming' ELSE 'saved' END,
-       concat_ws(' ',COALESCE(e.info->>'name',b.title),b.subject,left(b.answer->>'detail',600)),s.saved_at
-     FROM bookmarks s JOIN briefs b ON b.id=s.brief_id AND b.owner=s.owner
-     LEFT JOIN events e ON e.id=s.event_id LEFT JOIN connections c ON c.id=b.connection_id AND c.owner=s.owner
-     WHERE s.owner=$1 AND (b.connection_id IS NULL OR ${grantActive})
-       AND b.answer->>'outcome'='supported' AND COALESCE(s.event_id,b.answer #>> '{event,id}') IS DISTINCT FROM 'beforehi-demo-program'
-     ORDER BY s.saved_at DESC,s.id DESC LIMIT 200)
-    UNION ALL
-    (SELECT 'import',concat_ws(' ',COALESCE(e.info->>'name',b.title),left(b.answer->>'detail',600)),j.created_at
-     FROM work_jobs j LEFT JOIN events e ON e.id=j.result->>'event_id'
-     LEFT JOIN briefs b ON b.id::text=j.result->>'brief_id' AND b.owner=j.owner
-     LEFT JOIN connections c ON c.id=j.connection_id AND c.owner=j.owner
-     WHERE j.owner=$1 AND j.kind='event' AND j.state IN ('done','partial') AND j.input ? 'eventUrl'
-       AND j.result->>'synthetic' IS DISTINCT FROM 'true' AND (j.connection_id IS NULL OR ${grantActive})
-     ORDER BY j.created_at DESC,j.id DESC LIMIT 200)
-    UNION ALL
-    (SELECT 'calendar',m.title,m.starts_at
-     FROM meetings m JOIN connections c ON c.id=m.connection_id AND c.owner=m.owner
-     WHERE m.owner=$1 AND ${grantActive}
-     ORDER BY m.starts_at DESC,m.id DESC LIMIT 200)`,[owner]);
-  return rows;
-}
-
 export async function rankEventSearch<T extends EventPage>(db:Pool,owner:string,topic:string,
-  profile:{about:string;goal:string;source_about?:string},pages:T[],currentGoal='') {
+  profile:{about:string;goal:string;source_about?:string},pages:T[],currentGoal='',memory?:ReadonlyArray<{kind:string;text:string;historical?:boolean;date?:string}>) {
   const chronological=(a:T,b:T)=>Date.parse(a.event.start)-Date.parse(b.event.start);
   if(!pages.length||pages.length===1&&!currentGoal)return pages;
   const required=features(topic);
@@ -116,24 +79,18 @@ export async function rankEventSearch<T extends EventPage>(db:Pool,owner:string,
       }
     }
   };
-  add(explicit,permittedChatText(profile.about),5,true);
-  add(explicit,permittedChatText(profile.source_about??''),3,true);
-  add(explicit,permittedChatText(profile.goal),9,true);
-  add(explicit,permittedChatText(currentGoal),16,true);
-
-  const seen=new Set<string>();
-  const now=Date.now();
-  const rows=await historySignals(db,owner);
-  for(const row of rows) {
-    const text=permittedChatText(row.text);
-    const subject=(row.kind==='chat'?eventDiscoveryRequest(text)?.topic ?? text:text).trim();
-    const key=row.kind+' '+subject.toLowerCase().replace(/[^\p{L}\p{N}+#]+/gu,' ').trim();
-    if(!subject||seen.has(key))continue;
-    seen.add(key);
-    const ageDays=Math.max(0,now-row.seen_at.getTime())/86_400_000;
-    const recency=Math.max(.35,1/(1+ageDays/90));
-    add(learned,subject,weights[row.kind]*recency,row.kind==='chat');
+  const facts=memory??(await selectUserContext(db,owner,topic+' '+currentGoal,{limit:30})).facts;
+  const strengths:Record<string,number>={goal:9,about:5,project:3,interest:4,upcoming:4,saved:3,import:3,calendar:1,inferred:1};
+  for(const fact of facts){
+    if(fact.historical||['note','marked','correction'].includes(fact.kind))continue;
+    const direct=fact.kind==='goal'||fact.kind==='about';
+    const age=fact.date?Math.max(0,Date.now()-Date.parse(fact.date))/86_400_000:0;
+    const recency=direct||!Number.isFinite(age)?1:Math.max(.25,1/(1+age/90));
+    const positive=fact.kind==='goal'?fact.text.split(/(?:\binstead of\b|\sвместо\s)/iu,1)[0]:fact.text;
+    add(direct?explicit:learned,permittedChatText(positive),(strengths[fact.kind]??2)*recency,true);
   }
+
+  add(explicit,permittedChatText(currentGoal),16,true);
 
   const scored=pages.flatMap(page=>{
     const title=features(page.event.name);
