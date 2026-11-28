@@ -284,7 +284,7 @@ const input = (name:string,placeholder:string,value='',max=400) =>
   '<input name="' + name + '" placeholder="' + e(placeholder) + '" maxlength="' + max + '" value="' + e(value) + '" autocomplete="off" required>';
 const form = (name:string,inside:string,label:string) => '<form data-form="' + name + '" class="form">' + inside +
   '<button class="button primary"' + (busy ? ' disabled' : '') + '>' + e(label) + '</button></form>';
-const structure = (title:string,inside:string) => '<section class="group"><h2>' + e(title) + '</h2><div class="panel">' + inside + '</div></section>';
+const structure = (title:string,inside:string,id='') => '<section class="group"'+(id?' id="'+e(id)+'"':'')+'><h2>' + e(title) + '</h2><div class="panel">' + inside + '</div></section>';
 const empty = (text:string) => '<p class="empty">' + e(text) + '</p>';
 const pageHeading = (title:string,description='',extra='') =>
   '<header class="page-heading"><span class="brand-mark" aria-hidden="true"></span><div>' +
@@ -321,15 +321,20 @@ function setupOption(label:string,description:string,name:string,iconSource:stri
     '<span><strong>'+e(label)+'</strong><small>'+e(description)+'</small></span>'+icon(rightIcon)+'</button>';
 }
 
+function sourcesForProvider(provider:ProfileProvider) {
+  return profileSetup?.sources.filter(source=>source.provider===provider||provider==='linkedin'&&source.provider==='linkedin_archive')??[];
+}
+
 function profileOptions() {
   return (Object.keys(profileSources) as ProfileProvider[]).map(provider=>{
     const item=profileSources[provider];
-    const sources=profileSetup?.sources.filter(source=>source.provider===provider||provider==='linkedin'&&source.provider==='linkedin_archive')??[];
+    const sources=sourcesForProvider(provider);
     const count=sources.reduce((total,source)=>total+source.projects.length,0);
     const pending=provider==='github'&&providerReturn?.provider==='github';
+    const privateLogin=provider==='github'&&profileSetup?.github_private_login;
     const status=sources.length?(count?count+' '+(count===1?'project':'projects')+' found':sources.some(source=>source.summary)?
-      'Profile added':sources.some(source=>source.provider==='linkedin_archive')?'Archive imported':'Link saved · details unavailable'):pending?'Continue connecting or paste a profile':item.description;
-    const label=sources.length?item.label+' added':provider==='github'&&profileSetup?.github_oauth?'Connect GitHub':
+      'Profile added':sources.some(source=>source.provider==='linkedin_archive')?'Archive imported':'Link saved · details unavailable'):privateLogin?'@'+privateLogin:pending?'Waiting for GitHub':item.description;
+    const label=sources.length||privateLogin?item.label+' added':provider==='github'&&profileSetup?.github_oauth?'Connect GitHub':
       provider==='website'?'Add website or portfolio':'Add '+item.label;
     return setupOption(label,status,'profile-source',item.icon,provider);
   }).join('');
@@ -607,7 +612,7 @@ function sourcesSettings() {
     return '<div class="source-row">'+sourceLabel(name,item.coverage.replaceAll('_',' '),fileIcon)+
       sourceMenu(name,action('Remove','disconnect',item.id,'quiet danger'))+'</div>';
   }).join('');
-  return '<section class="group sources-group" aria-labelledby="sources-heading"><h2 id="sources-heading">Sources</h2>'+
+  return '<section id="settings_sources" class="group sources-group" aria-labelledby="sources-heading"><h2 id="sources-heading">Sources</h2>'+
     '<div class="panel sources-list"><div class="source-row">'+calendar+googleActions+'</div>'+
     '<button type="button" class="source-row source-select" data-action="source-events" aria-haspopup="dialog"'+(busy?' disabled':'')+'>'+
     sourceLabel('Luma','Public events',lumaIcon)+icon(rightIcon)+'</button>'+files+'</div>'+
@@ -688,10 +693,46 @@ function openSourceSheet(view:'add'|'events') {
   syncBottomSheet();
 }
 
+function profileLinkForm(provider:ProfileProvider) {
+  return form('profile-source','<input type="hidden" name="provider" value="'+provider+'">'+
+    '<label for="profile-source-url">Public link</label><div class="source-paste">'+
+    '<input id="profile-source-url" name="url" type="url" inputmode="url" autocomplete="url" spellcheck="false" maxlength="500" placeholder="'+
+    e(profileSources[provider].placeholder)+'" required>'+action('Paste','profile-paste')+'</div>','Add source');
+}
+
+function openGithubSheet() {
+  const sources=profileSetup?.sources.filter(source=>source.provider==='github')??[];
+  const privateLogin=profileSetup?.github_private_login;
+  const hasPrivate=Boolean(profileSetup?.github_private);
+  const manage=(login:string)=>action('Manage private repositories','github-private',login,'secondary github-button',githubIcon);
+  const accountHeader=(login:string,details:string,remove='')=>'<div class="github-account-header"><div><strong>'+
+    link('@'+login,'https://github.com/'+encodeURIComponent(login))+'</strong><small>'+e(details)+'</small></div>'+remove+'</div>';
+  const rows=sources.map(source=>{
+    const login=new URL(source.url).pathname.slice(1).replace(/\/$/,'');
+    const details=[source.last_success_at?'Updated '+date(source.last_success_at):'',source.refresh_status==='error'?'Last update failed':
+      source.refresh_status==='missing'?'No public projects found':''].filter(Boolean).join(' · ')||'Public profile';
+    const canManage=hasPrivate&&(!privateLogin||privateLogin.toLowerCase()===login.toLowerCase());
+    return '<section class="github-account">'+accountHeader(login,details,action('Remove','profile-remove',source.id,'quiet danger'))+
+      (canManage?manage(login):'')+(source.refresh_status==='error'?action('Retry update','source-refresh',source.id,'quiet'):'')+'</section>';
+  });
+  if(hasPrivate&&privateLogin&&!sources.some(source=>source.url.toLowerCase()==='https://github.com/'+privateLogin.toLowerCase())) {
+    rows.push('<section class="github-account">'+accountHeader(privateLogin,'Private repository access')+manage(privateLogin)+'</section>');
+  }
+  const oauth=profileSetup?.github_oauth?action('Connect with GitHub','profile-github','','primary github-button',githubIcon):'';
+  const manual=profileLinkForm('github');
+  const add=(oauth?oauth+'<details class="github-alternative"><summary>Use a public profile link</summary>'+manual+'</details>':manual);
+  const connected=sources.some(source=>source.github_authorized_at);
+  showBottomSheet('GitHub','<div class="github-source">'+rows.join('')+(connected?
+    '<details class="github-alternative"><summary>Add another profile</summary><div class="github-add">'+add+'</div></details>':
+    (!rows.length?'<p class="source-paste-hint">Import your public projects to personalize recommendations.</p>':'')+add)+
+    '</div><p class="bottom-sheet-status" role="status"></p>');
+  syncBottomSheet();
+}
+
 function openProfileSourceSheet(provider:ProfileProvider) {
+  if(provider==='github') {openGithubSheet();return;}
   const item=profileSources[provider];
-  const sources=profileSetup?.sources.filter(source=>source.provider===provider||
-    provider==='linkedin'&&source.provider==='linkedin_archive')??[];
+  const sources=sourcesForProvider(provider);
   const saved=sources.map(source=>{
     const archive=source.provider==='linkedin_archive';
     const health=[source.refresh_status==='error'?'Last check failed':source.refresh_status==='missing'?'No public details available':'',
@@ -700,37 +741,63 @@ function openProfileSourceSheet(provider:ProfileProvider) {
       action('Remove','profile-remove',source.id,'quiet danger')+(archive?'':link('View source',source.url)+action('Refresh','source-refresh',source.id,'quiet'))+'</div></div>';
   }).join('');
   const external=provider==='linkedin'?
-    '<a class="button secondary" href="https://www.linkedin.com/in/me/" data-external target="_blank" rel="noopener noreferrer">Open LinkedIn</a>':
-    provider==='github'&&profileSetup?.github_oauth&&!sources.length?action('Connect GitHub','profile-github','','secondary',githubIcon):'';
+    '<a class="button secondary" href="https://www.linkedin.com/in/me/" data-external target="_blank" rel="noopener noreferrer">Open LinkedIn</a>':'';
   const guidance=provider==='linkedin'?'Open your profile in LinkedIn, copy the public profile link and paste it here.':
-    provider==='github'?'Paste your public GitHub profile to import projects.':'Paste the address of your site, portfolio or project.';
-  showBottomSheet(item.label,saved+(provider==='github'&&profileSetup?.github_private?action('Manage private repositories','github-private','','secondary',githubIcon):'')+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+
-    form('profile-source','<input type="hidden" name="provider" value="'+provider+'">'+
-      '<label for="profile-source-url">Public link</label><div class="source-paste">'+
-      '<input id="profile-source-url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" maxlength="500" placeholder="'+
-      e(item.placeholder)+'" required>'+action('Paste','profile-paste')+'</div>','Add source')+
+    'Paste the address of your site, portfolio or project.';
+  showBottomSheet(item.label,saved+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+profileLinkForm(provider)+
     (provider==='linkedin'?'<hr><p><strong>LinkedIn archive</strong><br><small>Import professional sections for personalized recommendations. Upload a newer export to update them.</small></p>'+form('linkedin-archive','<label for="linkedin-archive-file">Archive file</label><input id="linkedin-archive-file" name="file" type="file" accept=".zip" required><small>ZIP only · Up to 20 MB</small>','Upload archive'):'')+
     '<p class="bottom-sheet-status" role="status"></p>');
   syncBottomSheet();
 }
 
-async function openPrivateRepos() {
-  githubPrivate=await request<GithubPrivateRepos>('/profile/github-private/repos');
-  const install=link('Choose repositories on GitHub',githubPrivate.install_url);
-  const status='<p class="bottom-sheet-status" role="status"></p>';
-  if(!githubPrivate.connected){
-    showBottomSheet('Connect private GitHub','<p>Install the GitHub App on the repositories you choose, then connect your account.</p>'+install+action('Connect','github-private-connect','','primary')+status);
+async function openPrivateRepos(login:string) {
+  const content=bottomSheet.firstElementChild;
+  const repos=await request<GithubPrivateRepos>('/profile/github-private/repos');
+  if(!bottomSheet.open||bottomSheet.firstElementChild!==content)return;
+  if(repos.login&&repos.login.toLowerCase()!==login.toLowerCase()) {
+    await refresh();
+    if(bottomSheet.open&&bottomSheet.firstElementChild===content)openGithubSheet();
     return;
   }
-  const choices=githubPrivate.repositories.map(repo=>'<label class="check"><input type="checkbox" data-private-repo="'+repo.id+'" '+
-    (repo.selected?'checked':'')+'> '+e(repo.full_name)+'</label>'+(repo.source_id?'<small>'+e(repo.last_success_at?'Updated '+date(repo.last_success_at):repo.refresh_status||'Pending')+'</small>'+action('Refresh','private-refresh',repo.source_id,'quiet'):'')).join('');
-  showBottomSheet('Private GitHub repositories','<p>Allow BeforeHi to share relevant README excerpts, project descriptions and your contribution dates from selected repositories with its AI provider.</p>'+
-    (choices||empty('Choose repositories on GitHub to make them available here.'))+install+
-    action('Allow selected repositories','github-private-save','','primary')+action('Disconnect','github-private-disconnect','','quiet danger')+status);
+  showPrivateRepos(login,repos);
+}
+
+function showPrivateRepos(login:string,repos:GithubPrivateRepos) {
+  githubPrivate=repos;
+  const handle='@'+e(repos.login||login);
+  const sheet=bottomSheet.querySelector<HTMLElement>('[data-private-login]');
+  const edited=new Map<number,boolean>();
+  if(repos.connected&&sheet&&sheet.dataset.privateLogin?.toLowerCase()===(repos.login||login).toLowerCase()){
+    for(const field of sheet.querySelectorAll<HTMLInputElement>('[data-private-repo]')){
+      if(field.checked!==field.defaultChecked)edited.set(Number(field.dataset.privateRepo),field.checked);
+    }
+  }
+  let body:string;
+  if(!repos.connected){
+    body='<p>Authorize '+handle+' to choose which private repositories BeforeHi can use.</p>'+
+      action('Authorize on GitHub','github-private-connect',login,'primary github-button',githubIcon);
+  } else {
+    const choices=repos.repositories.map(repo=>{
+      const status=repo.refresh_status==='error'?'Last update failed':repo.last_success_at?'Updated '+date(repo.last_success_at):repo.source_id?'Pending':'';
+      return '<label class="github-repo"><input type="checkbox" data-private-repo="'+repo.id+'" '+(repo.selected?'checked':'')+
+        '><span>'+e(repo.full_name)+(status?'<small>'+e(status)+'</small>':'')+'</span></label>';
+    }).join('');
+    const install=action('Choose repositories on GitHub','github-install','',choices?'quiet':'primary github-button');
+    body='<strong>'+handle+'</strong>'+(choices?'<p>Allow BeforeHi to share README excerpts, descriptions and contribution dates from the repositories you select with its AI provider.</p>'+
+      '<div class="github-repo-list">'+choices+'</div>'+action('Save selection','github-private-save','','primary')+install:
+      '<p>Choose which private repositories the BeforeHi app can access on GitHub, then return here.</p>'+install)+
+      action('Disconnect private access','github-private-disconnect','','quiet danger');
+  }
+  showBottomSheet('Private repositories','<div class="github-private" data-private-login="'+e(repos.login||login)+'">'+body+'</div><p class="bottom-sheet-status" role="status"></p>');
+  for(const field of bottomSheet.querySelectorAll<HTMLInputElement>('[data-private-repo]')) {
+    const selected=edited.get(Number(field.dataset.privateRepo));
+    if(selected!==undefined)field.checked=selected;
+  }
+  syncBottomSheet();
 }
 
 function profileResearchSettings() {
-  return structure('Personalization','<div class="setting"><div><strong>Profile memory</strong><small>Review what shapes your recommendations.</small></div>'+action('Open','memory-open','','quiet')+'</div>');
+  return structure('Personalization','<div class="setting"><div><strong>Profile memory</strong><small>Review what shapes your recommendations.</small></div>'+action('Open','memory-open','','quiet')+'</div>','settings_memory');
 }
 
 function accountSettings() {
@@ -738,7 +805,7 @@ function accountSettings() {
     '<button type="button" class="button row delete-account-button" data-action="delete-account" aria-haspopup="dialog" '+
     'aria-labelledby="delete-account-label" aria-describedby="delete-account-description"'+(busy?' disabled':'')+'>'+
     '<span class="row-copy"><strong id="delete-account-label">Delete account</strong>'+
-    '<small id="delete-account-description">Erase your BeforeHi data and start over.</small></span></button>');
+    '<small id="delete-account-description">Erase your BeforeHi data and start over.</small></span></button>','settings_account');
 }
 
 function openDeleteAccountSheet() {
@@ -769,8 +836,50 @@ async function openMemorySheet(offset=0,q='') {
   }
 }
 
+const settingsSections={
+  settings_sources:'Sources',settings_projects:'Project sources',settings_memory:'Personalization',
+  settings_profile:'Profile & research',settings_glasses:'Glasses',settings_account:'Account',
+};
+type SettingsSection=keyof typeof settingsSections;
+function isSettingsSection(value:string|null):value is SettingsSection {
+  return value!==null&&Object.hasOwn(settingsSections,value);
+}
+
+function telegramSettingsLink(section:SettingsSection) {
+  return botLink?link('Open BeforeHi in Telegram',botLink+'?startapp='+section):'';
+}
+
+function openTelegramSetting(section:SettingsSection,provider?:ProfileProvider) {
+  const destination=pluginLinked?section:'settings_glasses';
+  const title=provider?profileSources[provider].label:settingsSections[section];
+  const sources=provider?sourcesForProvider(provider).map(source=>
+    '<p>'+ (link(source.label,source.url)||e(source.label))+'</p>').join(''):'';
+  const guidance=pluginLinked?'Manage this in the Telegram Mini App under Settings → '+settingsSections[section]+'.':
+    'To manage this for your glasses, enter the link code in the Telegram Mini App under Settings → Glasses.';
+  showBottomSheet(title,sources+'<p>'+e(guidance)+'</p>'+
+    (!pluginLinked?(pluginPairing?.code?'<p class="plugin-link-code">'+e(pluginPairing.code)+'</p>':
+      action('Show link code','plugin-pair','','primary')):'')+telegramSettingsLink(destination));
+}
+
+function glassesSettings() {
+  if(plugin) {
+    const code=pluginPairing?.code;
+    return structure('Glasses','<div class="setting"><div><strong>'+(pluginLinked?'Telegram linked':'Link Telegram')+
+      '</strong><small>'+(code?'Enter this code in the Telegram Mini App under Settings → Glasses.':
+      'Share your chats, saved briefs, and profile with Telegram.')+'</small></div>'+
+      (!pluginLinked&&!code?action('Show link code','plugin-pair','','quiet'):'')+'</div>'+
+      (code?'<p class="plugin-link-code" role="status">'+e(code)+'</p>':'')+
+      (pluginPairing?.snapshot?'<div class="setting"><div><strong>Transfer saved work?</strong><small>Confirm on both devices.</small></div>'+
+        action('Transfer','plugin-transfer','','quiet')+action('Keep separate','plugin-keep','','quiet')+'</div>':'')+
+      telegramSettingsLink('settings_glasses'),'settings_glasses');
+  }
+  return structure('Glasses','<div class="setting"><div><strong>' + (devices ? 'Glasses linked' : 'Link your glasses') +
+    '</strong><small>Open BeforeHi on the glasses for an eight-digit code.</small></div></div>' +
+    form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link'),'settings_glasses');
+}
+
 function settings() {
-  const historySettings=structure('History','<div class="setting"><div><strong>Delete question history</strong><small>Saved cards stay available.</small></div>' +
+  const historySettings=structure('History','<div class="setting"><div><strong>Delete question history</strong><small>Saved briefs stay available.</small></div>' +
     action('Clear','clear-history','','quiet danger') + '</div>');
   const demoSettings=structure('Demo',row('Try the demo programme','','demo',''));
   const heading=pageHeading('Settings','Manage your profile, sources, and glasses.');
@@ -778,32 +887,18 @@ function settings() {
     '<small>Applies on this device.</small></div>'+selectControl('<select id="appearance-theme">'+
     [['telegram',plugin?'System':'Telegram'],['light','BeforeHi Light'],['dark','BeforeHi Dark']].map(([value,label])=>
       '<option value="'+value+'"'+(themeMode===value?' selected':'')+'>'+label+'</option>').join('')+'</select>')+'</div>');
-  if(plugin) {
-    const code=pluginPairing?.code;
-    return heading+appearance+structure('Telegram','<div class="setting"><div><strong>'+(pluginLinked?'Telegram linked':'Link Telegram')+
-      '</strong><small>'+(code?'Enter this code in the Telegram Mini App settings.':
-      'Manage your profile and connected sources in Telegram.')+'</small></div>'+
-      (!pluginLinked&&!code?action('Show link code','plugin-pair','','quiet'):'')+'</div>'+
-      (code?'<p class="plugin-link-code" role="status">'+e(code)+'</p>':'')+
-      (pluginPairing?.snapshot?'<div class="setting"><div><strong>Transfer saved work?</strong><small>Confirm on both devices.</small></div>'+
-        action('Transfer','plugin-transfer','','quiet')+action('Keep separate','plugin-keep','','quiet')+'</div>':'')+
-      (botLink?link('Open BeforeHi in Telegram',botLink):''))+
-      structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
-        action('Open','plugin-events','','quiet')+'</div>')+historySettings+demoSettings;
-  }
-  return heading + appearance + sourcesSettings() + structure('Project sources','<div class="setup-options">'+profileOptions()+'</div>') + profileResearchSettings() +
-    structure('Profile & research',form('preferences',
-      '<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
-      '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
-      '<label>Agent runtime'+selectControl('<select name="runtime">'+
+  const profileFields='<label>What I do<textarea name="about" maxlength="320" rows="2"'+(plugin?' readonly':'')+'>'+e(preference?.about ?? '')+'</textarea></label>'+
+      '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2"'+(plugin?' readonly':'')+'>'+e(preference?.goal ?? '')+'</textarea></label>'+
+      '<label>Agent runtime'+selectControl('<select name="runtime"'+(plugin?' disabled':'')+'>'+
         [['default','Automatic'],['codex','Codex CLI · Terra 6.1'],['responses','Responses API · Terra 6.1']].map(([value,text])=>
           '<option value="'+value+'"'+((preference?.runtime ?? 'default')===value?' selected':'')+'>'+text+
-          (value==='codex'&&!preference?.available.codex?' (fallback available)':'')+'</option>').join('')+'</select>')+'</label>',
-      'Save preferences'))+
-    structure('Glasses','<div class="setting"><div><strong>' + (devices ? 'Glasses linked' : 'Link your glasses') +
-    '</strong><small>Open BeforeHi on the glasses for an eight-digit code.</small></div></div>' +
-    form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link')) +
-    historySettings + demoSettings + accountSettings();
+          (value==='codex'&&!preference?.available.codex?' (fallback available)':'')+'</option>').join('')+'</select>')+'</label>';
+  const directory=plugin?structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
+    action('Open','plugin-events','','quiet')+'</div>'):'';
+  return heading + appearance + sourcesSettings() + structure('Project sources','<div class="setup-options">'+profileOptions()+'</div>','settings_projects') + profileResearchSettings() +
+    structure('Profile & research',plugin?'<div class="form">'+profileFields+action('Edit in Telegram','edit-profile-in-telegram')+'</div>':
+      form('preferences',profileFields,'Save preferences'),'settings_profile')+
+    glassesSettings() + directory + historySettings + demoSettings + accountSettings();
 }
 
 function bookRow(item:Bookmark) {
@@ -840,7 +935,7 @@ function list() {
     return pageHeading('Saved','Revisit the briefs you’ve saved.') +
       listSection('Upcoming',upcoming,'No upcoming meetings or events.') +
       (pinned.length ? listSection('Pinned',pinned) : '') +
-      (ordinary.length || !pinned.length ? listSection('Saved cards',ordinary,'Save a brief to see it here and on your linked glasses.') : '') +
+      (ordinary.length || !pinned.length ? listSection('Saved briefs',ordinary,'Save a brief to see it here and on your linked glasses.') : '') +
       (bookCursor ? action('Load more','more-cards') : '');
   }
   const conversations=history.map(historyRow);
@@ -888,10 +983,10 @@ function topicBrief(value:OpenTopic,feedback:string) {
     (noteList?'<ul class="brief-notes">'+noteList+'</ul>':'')+'</section>':'';
   const recommendations=sections.filter(section=>section.items.length).map(({id,label,items})=>{
     const expanded=topicExpanded.has(id);
-    const control=items.length>2?'<button class="button quiet" type="button" data-action="topic-expand" data-id="'+id+
-      '" aria-expanded="'+expanded+'" aria-controls="topic-'+id+'">'+(expanded?'Show less':'See all '+items.length)+' <span aria-hidden="true">›</span></button>':'';
+    const control=items.length>2?'<button class="button quiet disclosure-toggle" type="button" data-action="topic-expand" data-id="'+id+
+      '" aria-expanded="'+expanded+'" aria-controls="topic-'+id+'">'+(expanded?'Show less':'See all '+items.length)+'</button>':'';
     return '<section class="topic-recommendations"><div class="topic-section-heading"><h2>'+label+'</h2>'+control+'</div>'+
-      '<div id="topic-'+id+'">'+recommendationList(label,expanded?items:items.slice(0,2),id)+'</div></section>';
+      '<div id="topic-'+id+'"'+(expanded?'':' class="recommendation-preview"')+'>'+recommendationList(label,items,id)+'</div></section>';
   }).join('');
   const facts=answer?.facts?.length?'<section class="brief-facts"><h2>Key facts</h2>'+answer.facts.map((fact,index)=>
     '<div class="claim"><p>'+e(fact.text)+'</p>'+briefAttach('fact:'+index,'Discuss this fact in Ask')+'</div>').join('')+'</section>':'';
@@ -1060,13 +1155,36 @@ function keyboardChatFeed() {
     ? screen.querySelector<HTMLElement>(':scope > .chat-feed') : null;
 }
 
+function refreshWhileTyping(body:string,field:HTMLTextAreaElement) {
+  const template=document.createElement('template');
+  template.innerHTML=body;
+  const nextForm=template.content.querySelector<HTMLFormElement>('.composer')!;
+  const form=field.form!;
+  form.dataset.waiting=nextForm.dataset.waiting;
+  if(field.value!==chatDraft)field.value=chatDraft;
+
+  // Keep the native editing session mounted as messages, suggestions and attachments change.
+  let current:Element=form;
+  let incoming:Element=nextForm;
+  while(current!==screen) {
+    const parent=current.parentElement!;
+    const siblings=Array.from(incoming.parentNode!.children);
+    const index=siblings.indexOf(incoming);
+    for(const sibling of Array.from(parent.children))if(sibling!==current)sibling.remove();
+    current.before(...siblings.slice(0,index));
+    current.after(...siblings.slice(index+1));
+    current=parent;
+    if(current!==screen)incoming=incoming.parentElement!;
+  }
+}
+
 function render() {
   closeListMenu();
   hideQuoteAction();
   rememberTopicReading();
   const chatFeedTop=keyboardChatFeed()?.scrollTop;
   const composer=document.activeElement instanceof HTMLTextAreaElement && document.activeElement.id==='chat-message'?document.activeElement:undefined;
-  const selection=composer?[composer.selectionStart,composer.selectionEnd] as const:undefined;
+  const selection=composer?[composer.selectionStart,composer.selectionEnd,composer.selectionDirection] as const:undefined;
   controlsSize?.disconnect();
   scrollFadeSize?.disconnect();
   updateDock();
@@ -1080,7 +1198,7 @@ function render() {
   }
   let body = setup ? setupView() : topic ? topicView() : tab==='settings' ? settings() : tab==='home' ? home() : list();
   if (pairing?.snapshot) body += structure('Move your saved work?',
-    '<div class="setting"><div><strong>' + pairing.snapshot.bookmarks + ' cards · ' + pairing.snapshot.conversations + ' conversations</strong>' +
+    '<div class="setting"><div><strong>' + pairing.snapshot.bookmarks + ' briefs · ' + pairing.snapshot.conversations + ' conversations</strong>' +
     '<small>Confirm transfer on both devices.</small></div></div>' + action('Transfer','transfer',pairing.pairing_id) +
     action('Keep separate','keep-separate',pairing.pairing_id));
   const inChat=!setup&&(topic?topicMode==='ask':tab==='home');
@@ -1088,8 +1206,11 @@ function render() {
   root.classList.toggle('chat-home-shell',inChat&&!topic&&!turns.length);
   root.classList.toggle('topic-shell',Boolean(topic));
   root.classList.toggle('setup-shell',setup);
-  screen.innerHTML = body;
-  animateNavigation(setup?'setup:'+setupStep:topic?`topic:${JSON.stringify(topicRef)}`:tab==='home'&&turns.length?'conversation':tab);
+  const pageKey=setup?'setup:'+setupStep:topic?`topic:${JSON.stringify(topicRef)}`:tab==='home'&&turns.length?'conversation':tab;
+  const keepEditor=inChat&&composer?.form?.dataset.form==='chat'&&renderedPage?.key===pageKey;
+  if(keepEditor)refreshWhileTyping(body,composer);
+  else screen.innerHTML=body;
+  animateNavigation(pageKey);
   syncComposer();
   const topicContent=screen.querySelector<HTMLElement>('.topic-content');
   const chatFeed=keyboardChatFeed();
@@ -1107,7 +1228,7 @@ function render() {
     homeScrollTop=homeList.scrollTop;
     trackScrollFade(homeList,()=>{homeScrollTop=homeList.scrollTop;});
   }
-  if(selection) {
+  if(selection&&!keepEditor) {
     const field=root.querySelector<HTMLTextAreaElement>('#chat-message');
     field?.focus({preventScroll:true});
     field?.setSelectionRange(...selection);
@@ -1132,7 +1253,7 @@ function render() {
 async function refresh(apply=()=>true) {
   const [source,upcoming,session,prefs,profile] = await Promise.all([request<Page<Connection>>('/connections'),request<Page<Meeting>>('/meetings'),
     request<{devices:number;linked?:boolean}>('/session'),request<Preferences>('/preferences'),
-    plugin?undefined:request<ProfileSetup>('/profile/setup')]);
+    request<ProfileSetup>('/profile/setup')]);
   if(!apply())return;
   connections=source.items;
   meetings=upcoming.items;
@@ -1171,7 +1292,8 @@ async function saveSetupNote() {
   profileNote=profileNoteBase=suggestedGoal='';
 }
 
-const githubSources=()=>profileSetup?.sources.filter(source=>source.provider==='github').map(source=>source.id).join(',')??'';
+const githubAuthorizationStamp=()=>profileSetup?.sources.filter(source=>source.provider==='github'&&source.github_authorized_at)
+  .map(source=>source.id+':'+source.github_authorized_at).join(',')??'';
 
 function scheduleProviderRefresh() {
   window.clearTimeout(providerTimer);
@@ -1188,20 +1310,26 @@ function refreshAfterProvider() {
   const approver=providerReturn;
   const session=token;
   const current=()=>signed&&token===session;
-  returning=Promise.all([refresh(current),approver?.provider==='github-private'?request<GithubPrivateRepos>('/profile/github-private/repos').then(x=>{githubPrivate=x;return x;}):undefined,tab==='home'||tab==='cards'?loadHomeContext(current):undefined]).then(()=>{
+  const githubSheet=bottomSheet.open?bottomSheet.querySelector('.github-source'):null;
+  const beforeGithub=githubAuthorizationStamp();
+  const privateSheet=bottomSheet.open?bottomSheet.querySelector<HTMLElement>('[data-private-login]'):null;
+  const returningFromInstall=privateSheet?.querySelector('[data-action="github-install-return"]');
+  const authorizingPrivate=privateSheet?.querySelector('[data-action="github-private-connect"]');
+  returning=Promise.all([refresh(current),tab==='home'||tab==='cards'?loadHomeContext(current):undefined]).then(async()=>{
     if(!current())return;
     if(approver&&providerReturn===approver) {
       const connection=currentConnection('google_calendar');
       if(approver.provider==='calendar'&&connection&&connection.coverage!=='pending') {
         notice='';providerReturn=undefined;
-      } else if(approver.provider==='github'&&githubSources()!==approver.previousGithub) {
+      } else if(approver.provider==='github'&&githubAuthorizationStamp()!==approver.previousGithub) {
         notice='';providerReturn=undefined;
-        if(bottomSheet.open&&bottomSheet.querySelector('[data-form="profile-source"]'))bottomSheet.close();
-      } else if(approver.provider==='github-private'&&githubPrivate?.connected) {
-        providerReturn=undefined;
-        void operation('Loading…',openPrivateRepos);
+      } else if(approver.provider==='github-private'&&profileSetup?.github_private_login) {
+        notice='';providerReturn=undefined;
       }
     }
+    if(githubSheet?.isConnected&&bottomSheet.open&&beforeGithub!==githubAuthorizationStamp())openGithubSheet();
+    if(privateSheet?.isConnected&&privateSheet.dataset.privateLogin&&bottomSheet.open&&
+      (returningFromInstall||authorizingPrivate&&profileSetup?.github_private_login))await openPrivateRepos(privateSheet.dataset.privateLogin);
     render();
   }).catch(()=>{}).finally(()=>{returning=undefined;});
   return returning;
@@ -1210,7 +1338,7 @@ function refreshAfterProvider() {
 function openProvider(url:string,origin:string,provider:'calendar'|'github'|'github-private') {
   const authorization=new URL(url);
   if(authorization.origin!==origin)throw Error('Unexpected authorization link.');
-  providerReturn={provider,expiresAt:Date.now()+120_000,previousGithub:githubSources()};
+  providerReturn={provider,expiresAt:Date.now()+120_000,previousGithub:githubAuthorizationStamp()};
   if(telegram?.openLink)telegram.openLink(authorization.href);
   else window.open(authorization.href,'_blank','noopener,noreferrer');
   notice='Finish connecting, then return to BeforeHi.';
@@ -1270,6 +1398,9 @@ async function selectTab(next:Tab) {
   leaveTopic(true);
   if(next!=='home')stopChatWatch();
   tab=next;pairing=undefined;notice='';error='';
+  if(next==='home'&&!plugin&&profileSetup&&profileSetup.step!=='done') {
+    setup=true;setupStep=profileSetup.step;
+  }
   render();
   if(next==='home'&&chatId)void pollChat(chatId);
 }
@@ -1436,7 +1567,7 @@ function loseSession() {
   workflow.resetSession();
   ++homeContextRevision;
   homeEvents=[];homeHistory=[];homeScrollTop=0;
-  profileSetup=undefined;profileNoteOpen=false;profileNote=profileNoteBase=suggestedGoal='';
+  profileSetup=undefined;githubPrivate=undefined;profileNoteOpen=false;profileNote=profileNoteBase=suggestedGoal='';
   firstWelcome=false;providerReturn=undefined;window.clearTimeout(providerTimer);
   eventBookmarks.clear();
   sessionStorage.removeItem(sessionKey);
@@ -1883,6 +2014,17 @@ root.addEventListener('click',event=>{
   if (!button) return;
   const {action:kind,id=''}=button.dataset;
   if(kind==='list-actions') {toggleListMenu(button);return;}
+  if(plugin) {
+    if(kind==='profile-source'&&(id==='github'||id==='linkedin'||id==='website')) {
+      openTelegramSetting('settings_projects',id);return;
+    }
+    if(kind==='calendar'||kind==='source-add'||kind==='disconnect') {
+      closeListMenu();openTelegramSetting('settings_sources');return;
+    }
+    if(kind==='memory-open') {openTelegramSetting('settings_memory');return;}
+    if(kind==='delete-account') {openTelegramSetting('settings_account');return;}
+    if(kind==='edit-profile-in-telegram') {openTelegramSetting('settings_profile');return;}
+  }
   if(kind==='attachment-remove') {chatAttachments.splice(Number(id),1);render();return;}
   if(kind==='attachment-open') {
     const item=chatAttachments[Number(id)];
@@ -1999,12 +2141,7 @@ root.addEventListener('click',event=>{
     return;
   }
   if(kind==='profile-source'&&(id==='github'||id==='linkedin'||id==='website')) {
-    if(id==='github'&&profileSetup?.github_oauth&&!githubSources()&&providerReturn?.provider!=='github') {
-      void operation('Connecting…',async()=>{
-        const auth=await request<{authorization_url:string}>('/profile/github/connect','POST');
-        openProvider(auth.authorization_url,'https://github.com','github');
-      });
-    } else openProfileSourceSheet(id);
+    openProfileSourceSheet(id);
     return;
   }
   if(kind==='profile-paste') {
@@ -2052,15 +2189,19 @@ root.addEventListener('click',event=>{
       notice=result.status==='ok'?'Source updated.':result.status==='error'?'Could not update. Your last import is available.':'Refresh already in progress.';
     });return;
   }
-  if(kind==='github-private') {void operation('Loading…',openPrivateRepos);return;}
-  if(kind==='private-refresh') {
-    void operation('Refreshing…',async()=>{
-      await request('/profile/sources/'+encodeURIComponent(id)+'/refresh','POST');
-      await openPrivateRepos();
-    });return;
+  if(kind==='github-private'||kind==='github-install-return') {
+    void operation('Loading…',()=>openPrivateRepos(id));return;
   }
-  if(kind==='github-private-connect') { void operation('Connecting…',async()=>{const result=await request<{authorization_url:string}>('/profile/github-private/connect','POST');openProvider(result.authorization_url,'https://github.com','github-private');}); return; }
-  if(kind==='github-private-disconnect') { void operation('Disconnecting…',async()=>{await request('/profile/github-private/connect','DELETE');githubPrivate=undefined;bottomSheet.close();notice='Private GitHub disconnected.';render();}); return; }
+  if(kind==='github-install'&&githubPrivate) {
+    const login=button.closest<HTMLElement>('[data-private-login]')?.dataset.privateLogin;
+    const url=safeHref(githubPrivate.install_url);
+    if(!login||!url||new URL(url).origin!=='https://github.com')return;
+    button.dataset.action='github-install-return';button.dataset.id=login;button.textContent='Done on GitHub';
+    if(telegram?.openLink)telegram.openLink(url);else window.open(url,'_blank','noopener,noreferrer');
+    return;
+  }
+  if(kind==='github-private-connect') { void operation('Connecting…',async()=>{const result=await request<{authorization_url:string}>('/profile/github-private/connect','POST',{login:id});openProvider(result.authorization_url,'https://github.com','github-private');}); return; }
+  if(kind==='github-private-disconnect') { void operation('Disconnecting…',async()=>{await request('/profile/github-private/connect','DELETE');githubPrivate=undefined;await refresh();openGithubSheet();notice='Private GitHub disconnected.';}); return; }
   if(kind==='github-private-save') { void operation('Saving…',async()=>{const ids=[...bottomSheet.querySelectorAll<HTMLInputElement>('[data-private-repo]:checked')].map(x=>Number(x.dataset.privateRepo));githubPrivate=await request<GithubPrivateRepos>('/profile/github-private/repos','POST',{ids,allow_readme:true});bottomSheet.close();notice='Private repository selection saved.';render();}); return; }
   if(kind==='source-add'||kind==='source-events') {openSourceSheet(kind==='source-add'?'add':'events');return;}
   if(kind==='sheet-close') {bottomSheet.close();return;}
@@ -2076,6 +2217,7 @@ root.addEventListener('click',event=>{
     if(kind==='plugin-events') { plugin.openEventSearch();return; }
     if(kind==='plugin-retry') { ready=false;error='';render();void boot();return; }
     if(kind==='plugin-pair'||kind==='plugin-transfer'||kind==='plugin-keep') {
+      if(bottomSheet.open)bottomSheet.close();
       plugin.pairing(kind==='plugin-pair'?'pair':kind==='plugin-transfer'?'transfer':'keep');return;
     }
   }
@@ -2100,10 +2242,12 @@ root.addEventListener('click',event=>{
     return;
   }
   if(kind==='topic-expand'&&(id==='meetings'||id==='talks')) {
-    if(topicExpanded.has(id))topicExpanded.delete(id);
-    else topicExpanded.add(id);
-    render();
-    screen.querySelector<HTMLButtonElement>('[data-action="topic-expand"][data-id="'+id+'"]')?.focus({preventScroll:true});
+    const expanded=!topicExpanded.has(id);
+    if(expanded)topicExpanded.add(id);
+    else topicExpanded.delete(id);
+    button.setAttribute('aria-expanded',String(expanded));
+    button.textContent=expanded?'Show less':'See all '+topicRecommendations()[id].length;
+    screen.querySelector('#topic-'+id)?.classList.toggle('recommendation-preview',!expanded);
     return;
   }
   if(kind==='topic-recommendation'&&topic?.brief) {
@@ -2211,7 +2355,7 @@ root.addEventListener('click',event=>{
       }
     }
     else if (kind==='save') {
-      await workflow.saveCard(id);await loadCards();notice='Card saved.';
+      await workflow.saveCard(id);await loadCards();notice='Brief saved.';
     } else if (kind==='pin'||kind==='event-upcoming') {
       const item=bookmarks.find(row=>row.id===id) ?? [...eventBookmarks.values()].find(row=>row.id===id);
       if(item) {
@@ -2222,14 +2366,14 @@ root.addEventListener('click',event=>{
           throw err;
         }
         await Promise.all([loadCards(),kind==='event-upcoming'?loadHomeContext():undefined]);
-        notice=kind==='pin'?(item.pinned?'Card unpinned.':'Card pinned.'):
+        notice=kind==='pin'?(item.pinned?'Brief unpinned.':'Brief pinned.'):
           (item.upcoming?'Removed from Upcoming.':'Added to Upcoming.');
       }
     } else if (kind==='remove-card') {
       await request('/bookmarks/'+id,'DELETE');
-      await Promise.all([loadCards(),loadHomeContext()]);notice='Card removed.';
+      await Promise.all([loadCards(),loadHomeContext()]);notice='Removed from Saved.';
     }
-    else if (kind==='clear-history' && window.confirm('Delete all question history? Saved cards will stay.')) {
+    else if (kind==='clear-history' && window.confirm('Delete all question history? Saved briefs will stay.')) {
       await request('/history','DELETE');resetChat();homeHistory=[];
       await Promise.all([loadHistory(),loadHomeContext()]);notice='History deleted.';
     } else if ((kind==='transfer'||kind==='keep-separate') && pairing?.snapshot) {
@@ -2308,7 +2452,7 @@ document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden')cancelDictation();
   if(document.visibilityState==='visible')void refreshAfterProvider();
 });
-window.addEventListener('focus',()=>{if(providerReturn)void refreshAfterProvider();});
+window.addEventListener('focus',()=>{if(providerReturn||bottomSheet.open&&bottomSheet.querySelector('[data-action="github-install-return"]'))void refreshAfterProvider();});
 window.addEventListener('pagehide',()=>cancelDictation());
 
 async function followGlasses(route:GlassesRoute) {
@@ -2316,7 +2460,8 @@ async function followGlasses(route:GlassesRoute) {
   try {
     if(route.kind==='error') {error=route.message;render();return;}
     if(route.kind==='pairing') {
-      leaveTopic(true);stopChatWatch();tab='settings';pluginPairing=route.pairing;render();return;
+      leaveTopic(true);stopChatWatch();tab='settings';pluginPairing=route.pairing;render();
+      document.getElementById('settings_glasses')?.scrollIntoView({block:'start'});return;
     }
     if(route.kind==='home') {
       const session=await request<{linked:boolean}>('/session');
@@ -2371,6 +2516,7 @@ async function boot() {
     await Promise.all([refresh(),loadCards(),loadHomeContext()]);
     setup=!plugin&&Boolean(profileSetup&&profileSetup.step!=='done');
     setupStep=profileSetup&&profileSetup.step!=='done'?profileSetup.step:'calendar';
+    const setting=new URLSearchParams(telegram?.initData).get('start_param');
     const activeChat=!plugin&&!setup?sessionStorage.getItem(activeChatKey):null;
     if(activeChat) {
       try {await loadChat(activeChat);}
@@ -2386,7 +2532,10 @@ async function boot() {
     }
     const saved=new URLSearchParams(location.search).get('saved');
     const matching=saved && bookmarks.find(item=>item.id===saved);
-    if(matching) {setup=false;await showBrief(matching.brief,matching.brief.thread_id,'cards');}
+    if(!plugin&&isSettingsSection(setting)) {
+      setup=false;tab='settings';
+      requestAnimationFrame(()=>document.getElementById(setting)?.scrollIntoView({block:'start'}));
+    } else if(matching) {setup=false;await showBrief(matching.brief,matching.brief.thread_id,'cards');}
   } catch (err) {if(plugin)signed=false;error=err instanceof Error?err.message:'Could not sign in.';}
   finally {ready=true;render();}
   if(plugin&&signed)plugin.observeGlasses(route=>void followGlasses(route));

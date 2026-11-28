@@ -492,8 +492,8 @@ async function deliveryJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
   let message: number | undefined;
   let state = 'delivery_unknown';
   try {
-    message = await sendBotMessage(config,record.id,'Your saved card is ready in BeforeHi.',config.origin ? {
-      text:'Open saved card',url:config.origin.replace(/\/$/,'') + '/mini.html?saved=' + job.input.bookmark_id,
+    message = await sendBotMessage(config,record.id,'Your saved brief is ready in BeforeHi.',config.origin ? {
+      text:'Open saved brief',url:config.origin.replace(/\/$/,'') + '/mini.html?saved=' + job.input.bookmark_id,
     } : undefined);
     state = 'sent';
   } catch (error) { if ((error as {rejected?:boolean}).rejected) state = 'failed'; }

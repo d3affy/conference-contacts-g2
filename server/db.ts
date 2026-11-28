@@ -106,6 +106,11 @@ export async function migrate(db: Pool) {
         END IF;
       END $$;
     `);
+    const githubIdentityMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (13) ON CONFLICT DO NOTHING RETURNING version');
+    if (githubIdentityMigration.rowCount) await c.query(`
+      ALTER TABLE oauth_states ADD COLUMN github_login text;
+      ALTER TABLE profile_sources ADD COLUMN github_authorized_at timestamptz;
+    `);
   });
 }
 

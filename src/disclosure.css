@@ -1,0 +1,51 @@
+details > summary, .disclosure-toggle {
+  display: flex;
+  align-items: center;
+  gap: .45em;
+  cursor: pointer;
+}
+
+details > summary { list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+
+details > summary::before, .disclosure-toggle::after {
+  content: "";
+  inline-size: 1.05em;
+  block-size: 1.05em;
+  flex: none;
+  background-color: currentColor;
+  -webkit-mask: url('@phosphor-icons/core/assets/regular/caret-down.svg') center / contain no-repeat;
+  mask: url('@phosphor-icons/core/assets/regular/caret-down.svg') center / contain no-repeat;
+}
+
+details[open] > summary::before, .disclosure-toggle[aria-expanded="true"]::after {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details > summary::before, .disclosure-toggle::after {
+    transition: transform 180ms cubic-bezier(.2,.7,.2,1);
+  }
+
+  @supports selector(details::details-content) and (transition-behavior: allow-discrete) {
+    details::details-content {
+      opacity: 0;
+      transition: opacity 180ms ease, content-visibility 180ms allow-discrete;
+    }
+    details[open]::details-content { opacity: 1; }
+
+    @supports (interpolate-size: allow-keywords) {
+      details::details-content {
+        interpolate-size: allow-keywords;
+        block-size: 0;
+        overflow: clip;
+        transition-property: opacity, content-visibility, block-size;
+      }
+      details[open]::details-content { block-size: auto; }
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  details > summary::before, .disclosure-toggle::after { forced-color-adjust: none; }
+}

@@ -40,14 +40,16 @@ function encrypted(c:BeforehiConfig,owner:string,tokens:Tokens){
   return seal(JSON.stringify({access_token:tokens.access_token,refresh_token:tokens.refresh_token,
     expiresAt:tokens.expires_in?Date.now()+tokens.expires_in*1000:undefined}),'github-app:'+owner,c.encryptionKey);
 }
-export async function storeGithubAuthorization(db:Pool,owner:string,c:BeforehiConfig,tokens:Tokens,session?:string){
+export async function storeGithubAuthorization(db:Pool,owner:string,c:BeforehiConfig,tokens:Tokens,session?:string,expectedLogin?:string){
   const user=await json<{id:number;login:string}>(await github(c,tokens.access_token,'/user'));
   if(!Number.isSafeInteger(user.id)||!slug.test(user.login))throw problem(502,'Could not verify your GitHub account.');
+  if(expectedLogin&&user.login.toLowerCase()!==expectedLogin.toLowerCase())throw problem(409,'Connect the GitHub account for this profile.');
   await transaction(db,async tx=>{
     await tx.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE',[owner]);
     if(session&&!(await tx.query('SELECT 1 FROM telegram_sessions WHERE account_id=$1 AND token_hash=$2 AND expires_at>now()',[owner,session])).rowCount)
       throw problem(403,'Telegram session expired.');
     const old=await tx.query('SELECT github_id FROM github_private_oauth WHERE owner=$1',[owner]);
+    if(expectedLogin&&old.rowCount&&String(old.rows[0].github_id)!==String(user.id))throw problem(409,'A different private GitHub account is already connected.');
     if(old.rowCount&&String(old.rows[0].github_id)!==String(user.id))await tx.query("DELETE FROM profile_sources WHERE owner=$1 AND provider='github_private'",[owner]);
     await tx.query(`INSERT INTO github_private_oauth(owner,github_id,login,credential) VALUES($1,$2,$3,$4)
       ON CONFLICT(owner) DO UPDATE SET github_id=excluded.github_id,login=excluded.login,credential=excluded.credential`,
@@ -94,7 +96,7 @@ export async function listPrivateRepos(db:Pool,owner:string,c:BeforehiConfig){
   const access=await authorization(db,owner,c);
   if(!access)return {connected:false,install_url,repositories:[]};
   const selected=new Map((await bindings(db,owner)).rows.map(row=>[Number(row.repo_id),row]));
-  return {connected:true,install_url,repositories:(await accessibleRepos(c,access)).map(repo=>{
+  return {connected:true,login:access.login,install_url,repositories:(await accessibleRepos(c,access)).map(repo=>{
     const source=selected.get(repo.id);
     return {id:repo.id,full_name:repo.full_name,selected:Boolean(source),source_id:source?.id,
       refresh_status:source?.refresh_status,last_success_at:source?.last_success_at};

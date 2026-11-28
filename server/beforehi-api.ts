@@ -261,7 +261,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.patch<Id>('/bookmarks/:id', {bodyLimit: 1024}, async (req, reply) => {
       const { pinned,upcoming } = fields(req.body);
       if ((pinned===undefined&&upcoming===undefined)||(pinned!==undefined&&typeof pinned!=='boolean')||
-        (upcoming!==undefined&&typeof upcoming!=='boolean'))throw problem(400,'Invalid saved card change.');
+        (upcoming!==undefined&&typeof upcoming!=='boolean'))throw problem(400,'Invalid saved brief change.');
       const result = await updateBookmark(db, principal(req), idField(req.params.id), {pinned,upcoming}, bookmarkVersion(req.headers['if-match']));
       return reply.header('ETag', '"' + result.version + '"').send(result);
     });
@@ -279,7 +279,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
         return receipt(c,p.account,'delivery',key,{id},async()=>{
           const row=(await c.query(`SELECT a.telegram_user_id,t.chat_id FROM bookmarks b JOIN accounts a ON a.id=b.owner
             LEFT JOIN telegram_chats t ON t.user_id=a.telegram_user_id WHERE b.owner=$1 AND b.id=$2`,[p.account,id])).rows[0];
-          if(!row) throw problem(404,'Saved card not found.');
+          if(!row) throw problem(404,'Saved brief not found.');
           if(!row.chat_id) return { status:'no_private_chat' };
           const job=randomUUID();
           await c.query("INSERT INTO work_jobs(id,owner,kind,input_key,input) VALUES($1,$2,'delivery',$3,$4)",[job,p.account,key,{bookmark_id:id}]);

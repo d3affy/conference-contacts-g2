@@ -44,13 +44,14 @@ function githubSettings(config:BeforehiConfig) {
 }
 
 export async function readProfileSetup(db:Pool,owner:string,config:BeforehiConfig) {
-  const {rows}=await db.query<{onboarding_step:Step;sources:SavedSource[]}>(`
-    SELECT a.onboarding_step,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',s.id,'provider',s.provider,'url',s.url,'label',s.label,'summary',CASE WHEN s.provider='linkedin_archive' THEN '' ELSE s.summary END,'projects',s.projects,'refresh_status',s.refresh_status,'last_checked_at',s.last_checked_at,'last_success_at',s.last_success_at,'next_refresh_at',s.next_refresh_at)
+  const {rows}=await db.query<{onboarding_step:Step;private_login?:string;sources:SavedSource[]}>(`
+    SELECT a.onboarding_step,(SELECT o.login FROM github_private_oauth o WHERE o.owner=a.id) AS private_login,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('id',s.id,'provider',s.provider,'url',s.url,'label',s.label,'summary',CASE WHEN s.provider='linkedin_archive' THEN '' ELSE s.summary END,'projects',s.projects,'refresh_status',s.refresh_status,'last_checked_at',s.last_checked_at,'last_success_at',s.last_success_at,'next_refresh_at',s.next_refresh_at,'github_authorized_at',s.github_authorized_at)
       ORDER BY s.created_at,s.id) FROM profile_sources s WHERE s.owner=a.id AND s.provider IN ('github','linkedin','website','linkedin_archive')),'[]') AS sources FROM accounts a WHERE a.id=$1`,[owner]);
   const account=rows[0];
   if(!account)throw problem(404,'Account not found.');
   const draft_about=[...new Set(account.sources.filter(source=>providers.includes(source.provider as Provider)).map(source=>source.summary).filter(Boolean))].join(' ').slice(0,320);
-  return {step:account.onboarding_step,sources:account.sources,draft_about,github_oauth:Boolean(githubSettings(config))};
+  return {step:account.onboarding_step,sources:account.sources,draft_about,github_oauth:Boolean(githubSettings(config)),github_private_login:account.private_login};
 }
 
 export async function advanceProfileSetup(db:Pool,p:Principal,value:unknown,config:BeforehiConfig) {
@@ -307,6 +308,8 @@ export async function finishGithubProfile(db:Pool,config:BeforehiConfig,query:{s
   await transaction(db,async c=>{
     await lockPrincipal(c,{account:state.owner,sessionHash:state.session_hash,channel:'telegram'});
     await saveSource(c,state.owner,source);
+    await c.query(`UPDATE profile_sources SET github_authorized_at=now()
+      WHERE owner=$1 AND provider='github' AND url=$2`,[state.owner,source.url]);
   });
   return true;
 }

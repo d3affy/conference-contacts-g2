@@ -1,4 +1,5 @@
 @import './tokens.css';
+@import './disclosure.css';
 
 @font-face {
   font-family: Unbounded;
@@ -208,6 +209,22 @@ small { display: block; color: var(--hint); line-height: 1.25; margin-top: 4px; 
 .source-paste { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:stretch; gap:8px; }
 .source-paste input { min-width:0; width:100%; }
 .source-paste .button { min-width:65px; font-family:inherit; }
+.github-source, .github-account, .github-add, .github-private { display:grid; gap:12px; min-width:0; }
+.github-account { gap:8px; }
+.github-account + .github-account { padding-block-start:12px; border-block-start:1px solid var(--stroke); }
+.github-account-header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.github-account-header > div { min-width:0; }
+.github-account-header .link { display:inline-block; padding:4px 0; }
+.github-account-header small { display:block; margin:0; color:var(--hint); }
+.github-button { display:flex; align-items:center; justify-content:center; gap:8px; min-height:44px; }
+.github-button > span:last-child { min-width:0; }
+.github-alternative > summary { padding:10px 0; color:var(--link); cursor:pointer; font-weight:600; }
+.github-alternative > summary::before { order:1; margin-inline-start:auto; }
+.github-private p { margin:0; }
+.github-repo-list { display:grid; }
+.github-repo { display:flex; align-items:center; gap:10px; min-height:44px; overflow-wrap:anywhere; }
+.github-repo input { flex:none; }
+.github-repo small { display:block; color:var(--hint); }
 .source-event-row { display:flex; align-items:center; }
 .source-event-row + .source-event-row { border-top:1px solid var(--stroke); }
 .source-event-row .row { flex:1; min-width:0; padding-inline:0 8px; }
@@ -582,6 +599,7 @@ small { display: block; color: var(--hint); line-height: 1.25; margin-top: 4px; 
 .topic-section-heading button { min-height:36px; padding:6px 4px 6px 8px; font-size:.8rem; white-space:nowrap; }
 .recommendation-list { display:grid; list-style:none; padding:0; margin:0; }
 .recommendation-list li { border-bottom:1px solid var(--stroke); }
+.recommendation-preview .recommendation-list li:nth-child(n+3) { display:none; }
 .recommendation-row { display:flex; align-items:center; gap:12px; min-height:44px;
   width:100%; padding:8px 4px; border:0; border-radius:var(--border-radius); background:transparent; color:var(--ink); text-align:left; overflow-wrap:anywhere; }
 .recommendation-copy { display:grid; gap:3px; }
@@ -743,7 +761,7 @@ textarea, select { width: 100%; min-width: 0; color: var(--ink); background: var
 .composer { --recording-red:#b42b3a; position:relative; align-items:end; }
 .composer textarea, .voice-feedback { grid-area:1 / 1 / 2 / 4; }
 .composer textarea {
-  resize:none; min-height:44px; max-height:108px; field-sizing:content;
+  resize:none; min-height:44px; max-height:108px; field-sizing:content; caret-color:var(--link);
 }
 .composer textarea::placeholder { color: var(--hint); }
 .composer-action {

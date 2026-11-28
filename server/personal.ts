@@ -133,7 +133,7 @@ export async function listBookmarks(db: Pool, owner: string, limit: number, valu
   return transaction(db, async c => {
     await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     const revision = (await c.query<{bookmark_revision: string}>('SELECT bookmark_revision FROM accounts WHERE id=$1', [owner])).rows[0].bookmark_revision;
-    if (cursor && cursor.revision !== revision) throw problem(409, 'Saved cards changed. Reload the first page.');
+    if (cursor && cursor.revision !== revision) throw problem(409, 'Saved briefs changed. Reload the first page.');
     if (cursor && typeof cursor.pinned !== 'boolean') throw problem(400, 'Invalid page cursor.');
     const r = await c.query(`SELECT b.id,b.brief_id,b.pinned,b.upcoming,b.version,b.saved_at,b.saved_at::text AS precise_at,e.info AS event
       FROM bookmarks b LEFT JOIN events e ON e.id=b.event_id
@@ -168,8 +168,8 @@ export async function updateBookmark(db: Pool, p: Principal, id: string, change:
       LEFT JOIN events e ON e.id=b.event_id LEFT JOIN connections c ON c.id=r.connection_id
       WHERE b.owner=$1 AND b.id=$2 FOR UPDATE OF b`, [p.account, id]);
     const bookmark = found.rows[0];
-    if (!bookmark) throw problem(404, 'Saved card not found.');
-    if (bookmark.version !== version) throw problem(412, 'Saved card changed. Refresh and try again.');
+    if (!bookmark) throw problem(404, 'Saved brief not found.');
+    if (bookmark.version !== version) throw problem(412, 'Saved brief changed. Refresh and try again.');
     const pinned=change.pinned ?? bookmark.pinned;
     const upcoming=change.upcoming ?? bookmark.upcoming;
     if (bookmark.pinned===pinned && bookmark.upcoming===upcoming)return {id,pinned,upcoming,version};
@@ -186,7 +186,7 @@ export async function deleteBookmark(db: Pool, p: Principal, id: string) {
   await transaction(db, async c => {
     await lockPrincipal(c, p);
     const r = await c.query('DELETE FROM bookmarks WHERE owner=$1 AND id=$2', [p.account, id]);
-    if (!r.rowCount) throw problem(404, 'Saved card not found.');
+    if (!r.rowCount) throw problem(404, 'Saved brief not found.');
     await c.query('UPDATE accounts SET bookmark_revision=bookmark_revision+1 WHERE id=$1', [p.account]);
   });
 }

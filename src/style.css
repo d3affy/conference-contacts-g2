@@ -1,4 +1,5 @@
 @import './tokens.css';
+@import './disclosure.css';
 
 body { margin: 0; }
 button, select { font-family: inherit; }

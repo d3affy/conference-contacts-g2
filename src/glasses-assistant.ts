@@ -65,10 +65,10 @@ export class GlassesAssistant {
       this.workflow.loadRecentChat().catch(()=>null)]);
     if(this.linked!==session.linked)this.workflow.resetSession();
     this.linked=session.linked;
-    this.update({title:'BeforeHi',info:this.linked?'Linked to Telegram':'Link Telegram to bring your meetings and saved cards here.',
+    this.update({title:'BeforeHi',info:this.linked?'Linked to Telegram':'Link Telegram to bring your meetings and saved briefs here.',
       brief:undefined,saved:false,pairing:undefined,rows:[
         ...upcoming.items.slice(0,3).map(meeting=>({id:'meeting:'+meeting.id,label:meeting.title})),
-        {id:'saved',label:'Saved cards'},...(recent?.thread_id?[{id:'chat:'+recent.thread_id,label:'Latest conversation'}]:[]),
+        {id:'saved',label:'Saved briefs'},...(recent?.thread_id?[{id:'chat:'+recent.thread_id,label:'Latest conversation'}]:[]),
         {id:'pair',label:this.linked?'Device pairing':'Link Telegram'},
       ]});
   }
@@ -76,8 +76,8 @@ export class GlassesAssistant {
   private async pinScreen() {
     this.page='saved';
     const result=await this.workflow.loadCards({limit:8});
-    this.update({title:'Saved cards',rows:result.items.map(item=>({id:'card:'+item.brief_id,label:item.brief.title})),
-      brief:undefined,pairing:undefined,info:result.items.length?'Open a card to read its source.':'Save a brief here or from your Telegram Mini App.'});
+    this.update({title:'Saved briefs',rows:result.items.map(item=>({id:'card:'+item.brief_id,label:item.brief.title})),
+      brief:undefined,pairing:undefined,info:result.items.length?'Open a brief to read its source.':'Save a brief here or from your Telegram Mini App.'});
   }
 
   private stopPairing() {
@@ -107,7 +107,7 @@ export class GlassesAssistant {
         this.update({pairing:undefined,rows:[{id:'pair',label:'Get a new code'}],info:'Link code expired.'});
       } else if(result.snapshot) {
         this.update({pairing:{...this.work.pairing,...result},title:'Move saved work?',
-          info:result.snapshot.bookmarks+' cards · '+result.snapshot.conversations+' conversations',
+          info:result.snapshot.bookmarks+' briefs · '+result.snapshot.conversations+' conversations',
           rows:[{id:'transfer',label:'Transfer to Telegram'},{id:'keep',label:'Keep separate'}]});
       }
     } catch { /* The next poll retries a temporary network error. */ }

@@ -61,11 +61,11 @@ export type Preferences = {about:string;goal:string;source_about?:string;runtime
 export type ProfileProvider='github'|'linkedin'|'website';
 export type ProfileSource={id:string;provider:ProfileProvider;url:string;label:string;summary:string;
   projects:Array<{name:string;description:string;url:string}>};
-export type ProfileSetup={step:'calendar'|'profile'|'goal'|'done';sources:ProfileSourceStatus[];draft_about:string;github_oauth:boolean;github_private?:boolean};
+export type ProfileSetup={step:'calendar'|'profile'|'goal'|'done';sources:ProfileSourceStatus[];draft_about:string;github_oauth:boolean;github_private?:boolean;github_private_login?:string|null};
 export type ProfileMemory={id:string;kind:string;text:string;source:string;confidence?:string;date?:string;checkedAt?:string;historical?:boolean};
 export type ProfileMemoryPage={items:ProfileMemory[];next:number|null};
-export type ProfileSourceStatus=Omit<ProfileSource,'provider'> & {provider:ProfileProvider|'linkedin_archive';last_success_at?:string;last_checked_at?:string;refresh_status?:string};
-export type GithubPrivateRepos={connected:boolean;install_url:string;repositories:Array<{id:number;full_name:string;selected:boolean;source_id?:string;last_success_at?:string;refresh_status?:string}>};
+export type ProfileSourceStatus=Omit<ProfileSource,'provider'> & {provider:ProfileProvider|'linkedin_archive';last_success_at?:string;last_checked_at?:string;refresh_status?:string;github_authorized_at?:string|null};
+export type GithubPrivateRepos={connected:boolean;login?:string;install_url:string;repositories:Array<{id:number;full_name:string;selected:boolean;source_id?:string;last_success_at?:string;refresh_status?:string}>};
 export type Pairing = {pairing_id:string;status?:string;code?:string;expires_at?:string;
   snapshot?:{briefs:number;bookmarks:number;conversations:number;jobs:number;busy:boolean;revision:string}};
 export type Page<T> = {items:T[];next_cursor?:string|null};

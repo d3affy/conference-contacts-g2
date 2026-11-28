@@ -15,11 +15,11 @@ export function registerGithubPrivatePublic(app:FastifyInstance,db:Pool,c:Before
     if(typeof state!=='string'||!/^[-\w]{43}$/u.test(state))throw problem(400,'Invalid authorization.');
     const {rows:[record]}=await db.query(`DELETE FROM oauth_states o USING telegram_sessions s WHERE o.hash=$1
       AND o.provider='github_private' AND o.expires_at>now() AND s.token_hash=o.session_hash AND s.account_id=o.owner
-      AND s.expires_at>now() RETURNING o.owner,o.session_hash,o.verifier`,[digest(state)]);
+      AND s.expires_at>now() RETURNING o.owner,o.session_hash,o.verifier,o.github_login`,[digest(state)]);
     if(!record)throw problem(400,'This authorization has expired.');
     if(!error){
       const tokens=await exchangeGithubToken(c,{code:field(code,2048,'GitHub authorization'),code_verifier:record.verifier,redirect_uri:c.githubAppRedirectUri!});
-      await storeGithubAuthorization(db,record.owner,c,tokens,record.session_hash);
+      await storeGithubAuthorization(db,record.owner,c,tokens,record.session_hash,record.github_login||undefined);
     }
     return reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer').type('text/html; charset=utf-8')
       .send('<meta name="viewport" content="width=device-width"><title>BeforeHi · GitHub</title><p>'+
@@ -62,15 +62,19 @@ export function registerGithubPrivateApi(api:FastifyInstance,db:Pool,c:BeforehiC
   api.post('/profile/github-private/connect',async req=>{
     const p=owner(req);
     if(!await allowUsage(db,'github-private:connect:'+p.account,12))throw problem(429,'Try again later.');
+    const body=fields(req.body??{});
+    const login=typeof body.login==='string'&&/^[a-z0-9][a-z0-9-]{0,38}$/i.test(body.login)?body.login:undefined;
+    if(body.login!==undefined&&!login)throw problem(400,'Invalid GitHub login.');
     const state=newToken(),verifier=newToken();
     await transaction(db,async tx=>{
       await lockPrincipal(tx,p);
       await tx.query("DELETE FROM oauth_states WHERE expires_at<=now() OR (session_hash=$1 AND provider='github_private')",[p.sessionHash]);
-      await tx.query(`INSERT INTO oauth_states(hash,owner,session_hash,verifier,expires_at,provider)
-        VALUES($1,$2,$3,$4,now()+interval '10 minutes','github_private')`,[digest(state),p.account,p.sessionHash,verifier]);
+      await tx.query(`INSERT INTO oauth_states(hash,owner,session_hash,verifier,expires_at,provider,github_login)
+        VALUES($1,$2,$3,$4,now()+interval '10 minutes','github_private',$5)`,[digest(state),p.account,p.sessionHash,verifier,login?.toLowerCase()??null]);
     });
     const query=new URLSearchParams({client_id:c.githubAppClientId!,redirect_uri:c.githubAppRedirectUri!,state,
       code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'});
+    if(login)query.set('login',login);
     return {authorization_url:'https://github.com/login/oauth/authorize?'+query};
   });
   api.get('/profile/github-private/repos',req=>listPrivateRepos(db,owner(req).account,c));

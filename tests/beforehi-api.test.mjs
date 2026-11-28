@@ -220,6 +220,12 @@ test('GitHub onboarding OAuth reads public projects and consumes state once',ena
         {name:'upstream',description:'Another team’s work',fork:true,private:false}]);
     }});
   try {
+    const headers={authorization:'Bearer '+token};
+    const imported=await fixtures.inject({method:'POST',url:prefix+'/profile/sources',headers,
+      payload:{provider:'github',url:'https://github.com/clearframe'}});
+    assert.equal(imported.statusCode,201,imported.body);
+    const before=(await request('GET','/profile/setup',token)).json().sources;
+    assert.equal(before[0].github_authorized_at,null);
     const auth=await fixtures.inject({method:'POST',url:prefix+'/profile/github/connect',headers:{authorization:'Bearer '+token}});
     assert.equal(auth.statusCode,200,auth.body);
     const url=new URL(auth.json().authorization_url);
@@ -230,6 +236,9 @@ test('GitHub onboarding OAuth reads public projects and consumes state once',ena
     assert.equal((await fixtures.inject(callback)).statusCode,200);
     assert.equal((await fixtures.inject(callback)).statusCode,400);
     const {sources}= (await request('GET','/profile/setup',token)).json();
+    assert.equal(sources.length,1);
+    assert.equal(sources[0].id,before[0].id);
+    assert.ok(Date.parse(sources[0].github_authorized_at));
     assert.equal(sources[0].provider,'github');
     assert.equal(sources[0].projects.length,1);
     assert.equal(sources[0].url,'https://github.com/clearframe');
@@ -240,6 +249,37 @@ test('GitHub onboarding OAuth reads public projects and consumes state once',ena
     assert.ok(items.some(f=>f.kind==='commit'&&f.date==='2026-11-21T00:00:00Z'));
     assert.ok(!items.some(f=>/collaborator|Someone else change|internal-secret/.test(f.text)));
   } finally {await fixtures.close();}
+});
+
+test('private GitHub authorization follows the selected account before repository installation',enabled,async()=>{
+  const token=await telegram(8095104);
+  const headers={authorization:'Bearer '+token};
+  const redirect=config.origin+prefix+'/profile/github-private/callback';
+  const fixture=await buildApi(db,async()=>'',{...config,githubAppSlug:'beforehi-test',githubAppClientId:'client',
+    githubAppClientSecret:'secret',githubAppRedirectUri:redirect,fetcher:async input=>{
+      switch(new URL(input).pathname) {
+        case '/login/oauth/access_token':return Response.json({access_token:'fixture'});
+        case '/user':return Response.json({login:'Octocat',id:42});
+        case '/user/installations':return Response.json({installations:[]});
+        default:throw Error('Unexpected GitHub request');
+      }
+    }});
+  const connect=payload=>fixture.inject({method:'POST',url:prefix+'/profile/github-private/connect',headers,payload});
+  try {
+    assert.equal((await connect()).statusCode,200);
+    const authorized=await connect({login:'octocat'});
+    assert.equal(authorized.statusCode,200,authorized.body);
+    const url=new URL(authorized.json().authorization_url);
+    assert.equal(url.searchParams.get('login'),'octocat');
+    const callback=prefix+'/profile/github-private/callback?code=fixture&state='+url.searchParams.get('state');
+    assert.equal((await fixture.inject(callback)).statusCode,200);
+    assert.equal((await fixture.inject(callback)).statusCode,400);
+    const setup=await fixture.inject({url:prefix+'/profile/setup',headers});
+    assert.equal(setup.json().github_private_login,'Octocat');
+    const list=await fixture.inject({url:prefix+'/profile/github-private/repos',headers});
+    assert.equal(list.statusCode,200,list.body);
+    assert.deepEqual(list.json(),{connected:true,login:'Octocat',repositories:[],install_url:'https://github.com/apps/beforehi-test/installations/new'});
+  } finally {await fixture.close();}
 });
 
 const request = (method, path, token, payload, headers = {}) => api.inject({
