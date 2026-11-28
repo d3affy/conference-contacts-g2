@@ -52,8 +52,9 @@ export async function startCalendar(db: Pool, p: Principal, config: BeforehiConf
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   await transaction(db, async c => {
     await lockPrincipal(c,p);
-    await c.query('DELETE FROM oauth_states WHERE expires_at<=now() OR session_hash=$1', [p.sessionHash]);
-    await c.query("INSERT INTO oauth_states VALUES($1,$2,$3,$4,now()+interval '10 minutes')", [digest(state), p.account, p.sessionHash, verifier]);
+    await c.query("DELETE FROM oauth_states WHERE expires_at<=now() OR (session_hash=$1 AND provider='calendar')", [p.sessionHash]);
+    await c.query("INSERT INTO oauth_states(hash,owner,session_hash,verifier,expires_at) VALUES($1,$2,$3,$4,now()+interval '10 minutes')",
+      [digest(state), p.account, p.sessionHash, verifier]);
   });
   const authorize = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   authorize.search = new URLSearchParams({ client_id, redirect_uri, response_type: 'code', scope: calendarScope, state,
@@ -65,7 +66,8 @@ export async function finishCalendar(db: Pool, config: BeforehiConfig, query: { 
   const conf = settings(config);
   if (typeof query.state !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(query.state)) throw problem(400, 'Calendar authorization expired. Try connecting again.');
   const state = (await db.query<{owner: string; verifier: string; session_hash: string}>(`DELETE FROM oauth_states o
-    USING telegram_sessions s WHERE o.hash=$1 AND o.expires_at>now() AND s.token_hash=o.session_hash AND s.expires_at>now()
+    USING telegram_sessions s WHERE o.hash=$1 AND o.provider='calendar' AND o.expires_at>now()
+      AND s.token_hash=o.session_hash AND s.expires_at>now()
     RETURNING o.owner,o.verifier,o.session_hash`, [digest(query.state)])).rows[0];
   if (!state) throw problem(400, 'Calendar authorization expired. Try connecting again.');
   if (query.error) return false;
@@ -92,6 +94,7 @@ export async function finishCalendar(db: Pool, config: BeforehiConfig, query: { 
     } else {
       await c.query("INSERT INTO connections(id,owner,provider,credential) VALUES($1,$2,'google_calendar',$3)", [id, state.owner, credential]);
     }
+    await c.query("UPDATE accounts SET onboarding_step='profile' WHERE id=$1 AND onboarding_step='calendar'",[state.owner]);
     await c.query(`INSERT INTO work_jobs(id,owner,connection_id,kind,input_key,input)
       VALUES($1,$2,$3::uuid,'calendar',$3::uuid::text,'{}') ON CONFLICT(owner,kind,input_key) DO UPDATE SET
       state='queued',stage='Queued',run_after=now(),attempts=0,lease=NULL,lease_until=NULL,result=NULL`, [randomUUID(), state.owner, id]);

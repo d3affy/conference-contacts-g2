@@ -13,6 +13,9 @@ import calendarIcon from '@phosphor-icons/core/assets/regular/calendar-blank.svg
 import lumaIcon from '@phosphor-icons/core/assets/regular/calendar-dot.svg?raw';
 import googleCalendarLogo from './assets/brand/google-calendar.svg?raw';
 import lumaLogo from './assets/brand/luma.svg?raw';
+import githubIcon from '@phosphor-icons/core/assets/regular/github-logo.svg?raw';
+import linkedinIcon from '@phosphor-icons/core/assets/regular/linkedin-logo.svg?raw';
+import websiteIcon from '@phosphor-icons/core/assets/regular/globe-simple.svg?raw';
 import fileIcon from '@phosphor-icons/core/assets/regular/file-text.svg?raw';
 import closeIcon from '@phosphor-icons/core/assets/regular/x.svg?raw';
 import rightIcon from '@phosphor-icons/core/assets/regular/caret-right.svg?raw';
@@ -27,7 +30,7 @@ import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
 import caretDownIcon from '@phosphor-icons/core/assets/regular/caret-down.svg?raw';
 import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
 import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
-import type { Bookmark,BookmarkState,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProgrammeItem,Started,OpenTopic,TopicRef } from './beforehi-client';
+import type { Bookmark,BookmarkState,Brief,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProgrammeItem,Started,OpenTopic,TopicRef } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
@@ -41,6 +44,7 @@ import type { Followup } from '../server/chat-followups';
 import type { HomeCard } from './chat-home';
 import { createPhoneVoice } from './phone-voice';
 import { dictationCancelProgress,dictationZone } from './dictation-gesture';
+import { describeProfileNote,firstProfileQuestion } from './onboarding';
 
 type Telegram = TelegramAppearance & {
   initData:string;themeParams?:Theme;ready():void;expand():void;
@@ -64,7 +68,6 @@ const bot = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? '');
 const botLink = /^[a-z0-9_]{5,32}$/i.test(bot) ? 'https://t.me/' + bot : '';
 const sessionKey = 'beforehi:telegram-session';
 const activeChatKey = 'beforehi:active-chat';
-const launchKey = 'beforehi:telegram-launch';
 const themeKey = 'beforehi:appearance';
 let themeMode:ThemeMode='telegram';
 try {themeMode=parseThemeMode(localStorage.getItem(themeKey));} catch {}
@@ -97,6 +100,16 @@ let tabLoadedAt:Partial<Record<Tab,number>>={};
 const tabFreshForMs=5000;
 let token = '';
 let setup = false;
+let setupStep:'calendar'|'profile'='calendar';
+let profileSetup:ProfileSetup|undefined;
+let profileNoteOpen=false;
+let profileNote='';
+let profileNoteBase='';
+let suggestedGoal='';
+let firstWelcome=false;
+let providerReturn:{provider:'calendar'|'github';expiresAt:number;previousGithub:string}|undefined;
+let providerTimer:number|undefined;
+let returning:Promise<void>|undefined;
 let signed = false;
 let ready = false;
 let notice = '';
@@ -193,7 +206,13 @@ const phoneVoice=createPhoneVoice(async (wav,signal)=>{
     voiceLocked=false;
   }
   syncComposer();
-},text=>putChatDraft(text,undefined,false));
+},text=>{
+  if(setup&&profileNoteOpen) {
+    const field=screen.querySelector<HTMLTextAreaElement>('#chat-message');
+    if(field)field.value=profileNote=text.slice(0,field.maxLength);
+    syncComposer();
+  } else putChatDraft(text,undefined,false);
+});
 
 function clearHeldDictation() {
   window.clearTimeout(heldDictation?.timer);
@@ -274,14 +293,54 @@ function link(text:string,url:string) {
 }
 
 function currentConnection(provider:string) { return connections.find(connection=>connection.provider===provider); }
+const profileSources={
+  github:{label:'GitHub',icon:githubIcon,description:'Import your public projects',placeholder:'https://github.com/your-name'},
+  linkedin:{label:'LinkedIn',icon:linkedinIcon,description:'Add your professional profile',placeholder:'https://linkedin.com/in/your-name'},
+  website:{label:'Website or portfolio',icon:websiteIcon,description:'Add a site or project page',placeholder:'https://your-project.com'},
+};
+
+function setupOption(label:string,description:string,name:string,iconSource:string,id='') {
+  return '<button class="setup-option" type="button" data-action="'+name+'" data-id="'+e(id)+'"'+(busy?' disabled':'')+'>'+icon(iconSource)+
+    '<span><strong>'+e(label)+'</strong><small>'+e(description)+'</small></span>'+icon(rightIcon)+'</button>';
+}
+
+function profileOptions() {
+  return (Object.keys(profileSources) as ProfileProvider[]).map(provider=>{
+    const item=profileSources[provider];
+    const sources=profileSetup?.sources.filter(source=>source.provider===provider)??[];
+    const count=sources.reduce((total,source)=>total+source.projects.length,0);
+    const pending=provider==='github'&&providerReturn?.provider==='github';
+    const status=sources.length?(count?count+' '+(count===1?'project':'projects')+' found':sources.some(source=>source.summary)?
+      'Profile added':'Link saved · details unavailable'):pending?'Continue connecting or paste a profile':item.description;
+    const label=sources.length?item.label+' added':provider==='github'&&profileSetup?.github_oauth?'Connect GitHub':
+      provider==='website'?'Add website or portfolio':'Add '+item.label;
+    return setupOption(label,status,'profile-source',item.icon,provider);
+  }).join('');
+}
+
 function setupView() {
-  return pageHeading('Make the next hello count.','Prepare for a meeting or find the right person at an event.') +
-    structure('Connect your sources',
-      '<div class="setting"><div><strong>Google Calendar</strong><small>Read upcoming meetings</small></div>' +
-      action(currentConnection('google_calendar')?'Connected':'Connect','calendar') + '</div>' +
-      '<div class="setting"><div><strong>Luma</strong><small>Use a public event programme</small></div>' +
-      action(currentConnection('luma')?'Connected':'Add event','setup-luma') + '</div>') +
-    action(connections.length ? 'Continue' : 'Continue without connecting','finish-setup','','primary wide');
+  if(setupStep==='calendar')return '<section class="onboarding">'+pageHeading('Start with your calendar',
+    'Bring in your next meetings so BeforeHi can help you prepare.')+'<div class="setup-options">'+
+    setupOption(currentConnection('google_calendar')?'Continue':'Connect Google Calendar',
+      currentConnection('google_calendar')?'Google Calendar connected':'Read-only access to upcoming meetings',
+      currentConnection('google_calendar')?'setup-next':'calendar',googleCalendarLogo)+
+    setupOption('Add a Luma event','Paste a public event link','setup-luma',lumaLogo)+'</div>'+
+    action('Skip for now','setup-next','','quiet wide')+'</section>';
+  const about=preference?.about||profileSetup?.draft_about||'';
+  const goal=suggestedGoal||preference?.goal||'';
+  const hasInfo=Boolean(about||goal||profileSetup?.sources.length||profileNote.trim());
+  const summary=about||goal?'<div class="setup-summary"><div><strong>Your profile</strong>'+(about?'<p>'+e(about)+'</p>':'')+
+    (goal?'<p>'+e(goal)+'</p>':'')+'</div>'+action('Edit','setup-note','','quiet')+'</div>':'';
+  const goals=about&&!goal?'<div class="setup-goals" aria-label="Current goal"><p>Who would you like to meet?</p><div>'+
+    [['Find customers','I’m looking for customers'],['Find partners','I’m looking for partners'],['Meet investors','I’m looking for investors']]
+      .map(([label,value])=>action(label,'setup-goal',value)).join('')+'</div></div>':'';
+  return '<section class="onboarding">'+pageHeading('Tell us about your work','Add a source or a short description to get a better first question.')+
+    (currentConnection('google_calendar')?.coverage==='pending'?'<p class="setup-sync" role="status">Importing your calendar in the background…</p>':'')+
+    '<div class="setup-options">'+profileOptions()+setupOption('Tell us in your own words','Type or dictate a short description','setup-note',microphoneIcon)+'</div>'+
+    (profileNoteOpen?'<div class="setup-note"><p>What are you working on, and who would you like to meet?</p>'+
+      renderComposer('','I’m building … and looking for …',false,'profile-note')+'</div>':'')+summary+goals+
+    '<div class="setup-footer">'+(hasInfo||profileNoteOpen?action('Continue to chat','finish-setup','','primary wide'):
+      action('Skip for now','finish-setup','','quiet wide'))+'</div></section>';
 }
 
 const homeContext = () => chatHome(meetings,homeEvents,homeHistory);
@@ -396,20 +455,32 @@ function home() {
   const welcome=homeSourceHint(cards.length>0)+(cards.length?'<section class="home-context" aria-label="Upcoming events" tabindex="0">'+
     listEntries(cards.map(eventRow))+'</section>':'')+
     '<div class="chat-welcome">'+pageHeading('Who are you meeting?','Ask about a person, an upcoming meeting, or a public event.')+'</div>';
-  const prompts=emptyChat?'<div class="chat-suggestions" aria-label="Suggested questions">'+suggestions.map(item=>
-    '<button type="button" data-action="home-suggestion" data-id="'+item.id+'"'+(busy?' disabled':'')+'>'+
-    icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join('')+'</div>':renderFollowups();
+  const first=emptyChat&&firstWelcome&&profileStarter();
+  const prompts=emptyChat?'<div class="chat-suggestions" aria-label="Suggested questions">'+(first?
+    '<button type="button" data-action="profile-starter"'+(busy?' disabled':'')+'>'+icon(chatIcon)+'<span>'+e(first.text)+'</span></button>':
+    suggestions.map(item=>'<button type="button" data-action="home-suggestion" data-id="'+item.id+'"'+(busy?' disabled':'')+'>'+
+      icon(contextIcons[item.id])+'<span>'+e(item.label)+'</span></button>').join(''))+'</div>':renderFollowups();
   return (emptyChat?'':'<div class="chat-head">'+pageHeading(chatTitle||'Chat')+action('New chat','new-chat','','quiet')+'</div>')+
     (emptyChat?'<div class="chat-start">'+welcome+'</div>':'<div class="chat-feed">'+
       (chatCursor?action('Earlier messages','earlier-chat','','quiet'):'')+turns.map(turn=>renderChatTurn(turn,{eventCard,eventChoices})).join('')+'</div>')+
     renderComposer(prompts,'Ask BeforeHi');
 }
 
-function renderComposer(prompts:string,placeholder:string,waiting=false) {
+function profileStarter() {
+  const event=homeContext().cards[0];
+  const profile={about:preference?.about ?? '',goal:preference?.goal ?? '',source_about:profileSetup?.draft_about ?? preference?.source_about};
+  const starter=firstProfileQuestion(profile,event,navigator.language);
+  return starter&&{...starter,eventTitle:event?.title};
+}
+
+function renderComposer(prompts:string,placeholder:string,waiting=false,formMode:'chat'|'profile-note'='chat') {
+  const isNote=formMode==='profile-note';
   return '<div class="chat-controls">'+(prompts?'<div class="chat-prompt-list">'+prompts+'</div>':'')+
     '<div class="voice-notice" role="status" hidden></div>'+
-    '<form class="composer" data-form="chat" data-waiting="'+waiting+'"><label class="sr-only" for="chat-message">Message BeforeHi</label>'+
-    '<textarea id="chat-message" name="message" rows="1" maxlength="800" placeholder="'+e(placeholder)+'" required>'+e(chatDraft)+'</textarea>'+
+    '<form class="composer" data-form="'+formMode+'" data-waiting="'+waiting+'"><label class="sr-only" for="chat-message">'+
+      (isNote?'Describe your work':'Message BeforeHi')+'</label>'+
+    '<textarea id="chat-message" name="message" rows="1" maxlength="'+(isNote?640:800)+'" placeholder="'+e(placeholder)+'" required>'+
+      e(isNote?profileNote:chatDraft)+'</textarea>'+
     '<div class="voice-feedback" inert><span class="voice-dot" aria-hidden="true"></span>'+
     '<span class="voice-timer" aria-hidden="true"></span><span class="voice-status" role="status"></span>'+
     '<button class="button quiet voice-cancel" type="button" data-action="voice-cancel" aria-label="Cancel dictation">Cancel</button></div>'+
@@ -436,9 +507,10 @@ function syncComposer() {
   const notice=controls.querySelector<HTMLElement>('.voice-notice')!;
   const {phase,seconds,error:voiceError}=phoneVoice.state();
   const active=phase!=='idle';
-  const hasDraft=Boolean(chatDraft.trim());
+  const isNote=form.dataset.form==='profile-note';
+  const hasDraft=Boolean(field.value.trim());
   const mode=phase==='recording'?(voiceLocked?'locked':'holding'):active?phase:hasDraft?'send':'microphone';
-  const buttonLabels={send:'Send',microphone:'Hold to dictate',opening:'Opening microphone…',
+  const buttonLabels={send:isNote?'Save description':'Send',microphone:'Hold to dictate',opening:'Opening microphone…',
     holding:'Recording',locked:'Stop recording',transcribing:'Transcribing…'};
   const cancelZone=heldDictation?.zone==='cancel';
   if(button.dataset.mode!==mode) {
@@ -449,8 +521,8 @@ function syncComposer() {
     if(mode==='microphone'||mode==='locked')button.dataset.action=mode==='microphone'?'voice-start':'voice-stop';
     else delete button.dataset.action;
   }
-  button.disabled=form.dataset.waiting==='true'||sending||mode==='transcribing'||
-    (mode==='send'&&turns.some(pendingTurn));
+  button.disabled=form.dataset.waiting==='true'||mode==='transcribing'||
+    (isNote?Boolean(busy):sending||mode==='send'&&turns.some(pendingTurn));
   field.inert=active;
   field.readOnly=active;
   if(prompts)prompts.inert=field.value.length>0;
@@ -541,7 +613,7 @@ function syncBottomSheet() {
     if(!signed||bottomSheet.dataset.topic!==JSON.stringify(topicRef))bottomSheet.close();
     return;
   }
-  if(!ready||!signed||setup||tab!==bottomSheet.dataset.tab||topic) {bottomSheet.close();return;}
+  if(!ready||!signed||(setup?setupStep:'')!==bottomSheet.dataset.setup||tab!==bottomSheet.dataset.tab||topic) {bottomSheet.close();return;}
   const events=bottomSheet.querySelector<HTMLElement>('.source-events');
   if(events)events.innerHTML=sourceEvents();
   for(const control of bottomSheet.querySelectorAll<HTMLButtonElement|HTMLInputElement>('button,input'))control.disabled=Boolean(busy);
@@ -553,6 +625,7 @@ function syncBottomSheet() {
 function showBottomSheet(title:string,content:string,topicKey='') {
   bottomSheet.dataset.topic=topicKey;
   bottomSheet.dataset.tab=tab;
+  bottomSheet.dataset.setup=setup?setupStep:'';
   bottomSheet.innerHTML='<div class="bottom-sheet-content"><div class="bottom-sheet-handle" aria-hidden="true"></div>'+
     '<div class="bottom-sheet-header"><h2 id="bottom-sheet-title">'+e(title)+'</h2>'+
     '<button type="button" class="list-entry-action" data-action="sheet-close" aria-label="Close" autofocus>'+icon(closeIcon)+'</button></div>'+
@@ -578,6 +651,25 @@ function openSourceSheet(view:'add'|'events') {
   syncBottomSheet();
 }
 
+function openProfileSourceSheet(provider:ProfileProvider) {
+  const item=profileSources[provider];
+  const sources=profileSetup?.sources.filter(source=>source.provider===provider)??[];
+  const saved=sources.map(source=>'<div class="setting"><div><strong>'+e(source.label)+'</strong>'+
+    (link('View source',source.url))+'</div>'+action('Remove','profile-remove',source.id,'quiet danger')+'</div>').join('');
+  const external=provider==='linkedin'?
+    '<a class="button secondary" href="https://www.linkedin.com/in/me/" data-external target="_blank" rel="noopener noreferrer">Open LinkedIn</a>':
+    provider==='github'&&profileSetup?.github_oauth&&!sources.length?action('Connect GitHub','profile-github','','secondary',githubIcon):'';
+  const guidance=provider==='linkedin'?'Open your profile in LinkedIn, copy the public profile link and paste it here.':
+    provider==='github'?'Paste your public GitHub profile to import projects.':'Paste the address of your site, portfolio or project.';
+  showBottomSheet(item.label,saved+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+
+    form('profile-source','<input type="hidden" name="provider" value="'+provider+'">'+
+      '<label for="profile-source-url">Public link</label><div class="source-paste">'+
+      '<input id="profile-source-url" name="url" type="url" inputmode="url" autocomplete="off" spellcheck="false" maxlength="500" placeholder="'+
+      e(item.placeholder)+'" required>'+action('Paste','profile-paste')+'</div>','Add source')+
+    '<p class="bottom-sheet-status" role="status"></p>');
+  syncBottomSheet();
+}
+
 function settings() {
   const historySettings=structure('History','<div class="setting"><div><strong>Delete question history</strong><small>Saved cards stay available.</small></div>' +
     action('Clear','clear-history','','quiet danger') + '</div>');
@@ -600,7 +692,7 @@ function settings() {
       structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
         action('Open','plugin-events','','quiet')+'</div>')+historySettings+demoSettings;
   }
-  return heading + appearance + sourcesSettings() +
+  return heading + appearance + sourcesSettings() + structure('Project sources','<div class="setup-options">'+profileOptions()+'</div>') +
     structure('Profile & research',form('preferences',
       '<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
       '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
@@ -857,8 +949,9 @@ function render() {
   root.classList.toggle('chat-shell',inChat);
   root.classList.toggle('chat-home-shell',inChat&&!topic&&!turns.length);
   root.classList.toggle('topic-shell',Boolean(topic));
+  root.classList.toggle('setup-shell',setup);
   screen.innerHTML = body;
-  animateNavigation(setup?'setup':topic?`topic:${JSON.stringify(topicRef)}`:tab==='home'&&turns.length?'conversation':tab);
+  animateNavigation(setup?'setup:'+setupStep:topic?`topic:${JSON.stringify(topicRef)}`:tab==='home'&&turns.length?'conversation':tab);
   syncComposer();
   const topicContent=screen.querySelector<HTMLElement>('.topic-content');
   const chatFeed=keyboardChatFeed();
@@ -899,15 +992,81 @@ function render() {
 }
 
 async function refresh(apply=()=>true) {
-  const [source,upcoming,session,prefs] = await Promise.all([request<Page<Connection>>('/connections'),request<Page<Meeting>>('/meetings'),
-    request<{devices:number;linked?:boolean}>('/session'),request<Preferences>('/preferences')]);
+  const [source,upcoming,session,prefs,profile] = await Promise.all([request<Page<Connection>>('/connections'),request<Page<Meeting>>('/meetings'),
+    request<{devices:number;linked?:boolean}>('/session'),request<Preferences>('/preferences'),
+    plugin?undefined:request<ProfileSetup>('/profile/setup')]);
   if(!apply())return;
   connections=source.items;
   meetings=upcoming.items;
   devices=session.devices;
   if(plugin)pluginLinked=session.linked===true;
   preference=prefs;
+  profileSetup=profile;
+  if(setup&&profile?.step==='profile'&&setupStep==='calendar')setupStep='profile';
+  if(setup&&profile?.step==='done') {setup=false;firstWelcome=!turns.length;}
   tabLoadedAt.settings=Date.now();
+}
+
+async function advanceSetup(step:'profile'|'done') {
+  profileSetup=await request<ProfileSetup>('/profile/setup','PATCH',{step});
+  if(profileSetup.step==='done') {
+    setup=false;
+    firstWelcome=!turns.length;
+    tab='home';
+  } else setupStep='profile';
+}
+
+async function saveSetupNote() {
+  const edited=profileNoteOpen&&profileNote.trim()!==profileNoteBase.trim();
+  const note=edited?describeProfileNote(profileNote):undefined;
+  if(note||suggestedGoal)preference=await request<Preferences>('/preferences','PATCH',{
+    about:note?.about,goal:note?.goal||suggestedGoal||undefined,
+  });
+  profileNoteOpen=false;
+  profileNote=profileNoteBase=suggestedGoal='';
+}
+
+const githubSources=()=>profileSetup?.sources.filter(source=>source.provider==='github').map(source=>source.id).join(',')??'';
+
+function scheduleProviderRefresh() {
+  window.clearTimeout(providerTimer);
+  if(!providerReturn)return;
+  if(Date.now()>=providerReturn.expiresAt) {providerReturn=undefined;return;}
+  providerTimer=window.setTimeout(()=>{
+    const next=document.visibilityState==='visible'?refreshAfterProvider():undefined;
+    void Promise.resolve(next).finally(scheduleProviderRefresh);
+  },1500);
+}
+
+function refreshAfterProvider() {
+  if(returning||!signed||busy)return returning;
+  const approver=providerReturn;
+  const session=token;
+  const current=()=>signed&&token===session;
+  returning=Promise.all([refresh(current),tab==='home'||tab==='cards'?loadHomeContext(current):undefined]).then(()=>{
+    if(!current())return;
+    if(approver&&providerReturn===approver) {
+      const connection=currentConnection('google_calendar');
+      if(approver.provider==='calendar'&&connection&&connection.coverage!=='pending') {
+        notice='';providerReturn=undefined;
+      } else if(approver.provider==='github'&&githubSources()!==approver.previousGithub) {
+        notice='';providerReturn=undefined;
+        if(bottomSheet.open&&bottomSheet.querySelector('[data-form="profile-source"]'))bottomSheet.close();
+      }
+    }
+    render();
+  }).catch(()=>{}).finally(()=>{returning=undefined;});
+  return returning;
+}
+
+function openProvider(url:string,origin:string,provider:'calendar'|'github') {
+  const authorization=new URL(url);
+  if(authorization.origin!==origin)throw Error('Unexpected authorization link.');
+  providerReturn={provider,expiresAt:Date.now()+120_000,previousGithub:githubSources()};
+  if(telegram?.openLink)telegram.openLink(authorization.href);
+  else window.open(authorization.href,'_blank','noopener,noreferrer');
+  notice='Finish connecting, then return to BeforeHi.';
+  scheduleProviderRefresh();
 }
 async function loadCards(more=false,apply=()=>true) {
   const page=await workflow.loadCards({cursor:more ? bookCursor ?? undefined : undefined});
@@ -1092,6 +1251,8 @@ function loseSession() {
   workflow.resetSession();
   ++homeContextRevision;
   homeEvents=[];homeHistory=[];homeScrollTop=0;
+  profileSetup=undefined;profileNoteOpen=false;profileNote=profileNoteBase=suggestedGoal='';
+  firstWelcome=false;providerReturn=undefined;window.clearTimeout(providerTimer);
   eventBookmarks.clear();
   sessionStorage.removeItem(sessionKey);
   sessionStorage.removeItem(activeChatKey);
@@ -1191,7 +1352,8 @@ async function sendChat(message:string,context?:ChatContext) {
   if(!topic)tab='home';
   sending=true;error='';notice='';render();
   try {
-    const start=await workflow.sendQuestion({message:text,context:topicThread?undefined:context,threadId:topicThread||chatId});
+    const start=await workflow.sendQuestion({message:text,context:topicThread?undefined:context,threadId:topicThread||chatId,
+      timezone:Intl.DateTimeFormat().resolvedOptions().timeZone});
     if(topicThread&&topicDrafts.get(topicThread)?.trim()===text)topicDrafts.delete(topicThread);
     if(revision!==chatRevision)return;
     chatId=start.thread_id;
@@ -1200,6 +1362,7 @@ async function sendChat(message:string,context?:ChatContext) {
     if(plugin)phoneQuestionId=start.job_id;
     delete tabLoadedAt.history;
     if(!turns.some(item=>item.id===start.job_id))turns.push({id:start.job_id,question:text,state:'queued',stage:'Starting your search'});
+    firstWelcome=false;
     chatDraft='';chatDraftContext=undefined;scrollChat=true;
     void pollChat(chatId);
   } catch(err) {
@@ -1225,7 +1388,8 @@ async function operation(name:string,fn:()=>Promise<void>) {
 root.addEventListener('input',event=>{
   tabRevision++;
   if(event.target instanceof HTMLTextAreaElement&&event.target.id==='chat-message') {
-    chatDraft=event.target.value;
+    if(setup&&profileNoteOpen)profileNote=event.target.value;
+    else chatDraft=event.target.value;
     cancelDictation();
   } else if(error&&event.target instanceof HTMLInputElement&&bottomSheet.contains(event.target)) {
     error='';syncBottomSheet();renderFeedback();
@@ -1251,12 +1415,32 @@ root.addEventListener('submit', event => {
     const context=chatDraftContext&&chatDraft.includes(chatDraftContext.text) ? chatDraftContext.context : undefined;
     void sendChat(chatDraft,context);return;
   }
+  if(mode==='profile-note') {
+    profileNote=String(values.get('message') ?? '');
+    void operation('Saving…',saveSetupNote);return;
+  }
   void operation('Preparing…',async()=>{
     if (mode==='luma') {
       const url=String(values.get('url') ?? '').trim();
       if(!/^https:\/\/(?:luma\.com|lu\.ma)\/[\w-]+\/?(?:[?#]\S*)?$/i.test(url))throw Error('Enter a public Luma event link.');
-      await runStarted(await request<Started>('/imports','POST',{source:'luma_public',url,goal:'Show the programme',client_request_id:crypto.randomUUID()}));
+      const started=await request<Started>('/imports','POST',{source:'luma_public',url,goal:'Show the programme',client_request_id:crypto.randomUUID()});
+      if(setup) {
+        await advanceSetup('profile');
+        bottomSheet.close();
+        const session=token;
+        const current=()=>signed&&token===session;
+        void workflow.waitForJob(started.job_id).then(()=>loadHomeContext(current)).then(()=>{if(current())render();}).catch(()=>{});
+        return;
+      }
+      await runStarted(started);
       await Promise.all([refresh(),loadHomeContext()]);
+    } else if(mode==='profile-source') {
+      const result=await request<{summary:string;projects:unknown[]}>('/profile/sources','POST',{
+        provider:values.get('provider'),url:String(values.get('url') ?? '').trim(),
+      });
+      await refresh();
+      bottomSheet.close();
+      notice=result.summary||result.projects.length?'Source added.':'Link saved. You can describe your work in your own words.';
     } else if(mode==='preferences') {
       preference=await request<Preferences>('/preferences','PATCH',{about:values.get('about'),goal:values.get('goal'),runtime:values.get('runtime')});
       notice='Preferences saved.';
@@ -1276,17 +1460,18 @@ root.addEventListener('submit', event => {
         confirmed:values.get('confirmed')==='on',client_request_id:crypto.randomUUID()});
       await refresh();
       bottomSheet.close();
+      if(setup)await advanceSetup('profile');
       notice='File imported.';
     }
   });
 });
 
-function putChatDraft(text:string,context?:ChatContext,focus=true) {
+function putChatDraft(text:string,context?:ChatContext,focus=true,anchor?:string) {
   const field=root.querySelector<HTMLTextAreaElement>('#chat-message');
   if(!field)return;
   cancelDictation();
   chatDraft=field.value=text.slice(0,field.maxLength);
-  chatDraftContext=context ? {text:chatDraft,context} : undefined;
+  chatDraftContext=context ? {text:anchor||chatDraft,context} : undefined;
   syncComposer();
   if(focus) {
     field.focus({preventScroll:true});
@@ -1419,10 +1604,39 @@ root.addEventListener('click',event=>{
   }
   if(kind==='voice-stop') {phoneVoice.stop();return;}
   if(kind==='voice-cancel') {cancelDictation();return;}
-  if (kind==='finish-setup' || kind==='setup-luma') {
-    if(kind==='setup-luma')stopChatWatch();
-    setup=false;localStorage.setItem(launchKey,'done');tab=kind==='setup-luma'?'settings':'home';render();
-    if(kind==='setup-luma')openSourceSheet('add');
+  if(kind==='setup-next') {void operation('Loading…',()=>advanceSetup('profile'));return;}
+  if(kind==='setup-luma') {openSourceSheet('add');return;}
+  if(kind==='finish-setup') {
+    cancelDictation();
+    void operation('Saving…',async()=>{await saveSetupNote();await advanceSetup('done');});
+    return;
+  }
+  if(kind==='setup-note') {
+    if(!profileNoteOpen) {
+      profileNote=profileNoteBase=[preference?.about||profileSetup?.draft_about,suggestedGoal||preference?.goal].filter(Boolean).join('. ');
+      profileNoteOpen=true;
+      render();
+      if(profileNote)screen.querySelector<HTMLTextAreaElement>('#chat-message')?.focus({preventScroll:true});
+    }
+    return;
+  }
+  if(kind==='setup-goal') {suggestedGoal=id;render();return;}
+  if(kind==='profile-source'&&(id==='github'||id==='linkedin'||id==='website')) {
+    if(id==='github'&&profileSetup?.github_oauth&&!githubSources()&&providerReturn?.provider!=='github') {
+      void operation('Connecting…',async()=>{
+        const auth=await request<{authorization_url:string}>('/profile/github/connect','POST');
+        openProvider(auth.authorization_url,'https://github.com','github');
+      });
+    } else openProfileSourceSheet(id);
+    return;
+  }
+  if(kind==='profile-paste') {
+    const field=bottomSheet.querySelector<HTMLInputElement>('#profile-source-url');
+    if(!field)return;
+    field.focus();
+    void (async()=>{
+      try {const clipboard=await navigator.clipboard?.readText();if(clipboard)field.value=clipboard.trim().slice(0,field.maxLength);} catch {}
+    })();
     return;
   }
   if(kind==='source-add'||kind==='source-events') {openSourceSheet(kind==='source-add'?'add':'events');return;}
@@ -1495,6 +1709,11 @@ root.addEventListener('click',event=>{
     if(item)putChatDraft(item.draft.text,item.draft.context);
     return;
   }
+  if(kind==='profile-starter') {
+    const draft=profileStarter();
+    if(draft)putChatDraft(draft.text,draft.context,true,draft.eventTitle);
+    return;
+  }
   if(kind==='home-event') {
     const item=homeContext().upcoming.find(value=>value.id===id);
     if(item) {
@@ -1539,11 +1758,15 @@ root.addEventListener('click',event=>{
   void operation('Loading…',async()=>{
     if (kind==='calendar') {
       const auth=await request<{authorization_url:string}>('/calendar/connect');
-      const google=new URL(auth.authorization_url);
-      if (google.origin!=='https://accounts.google.com') throw new Error('Unexpected Calendar authorization link.');
-      if (telegram?.openLink) telegram.openLink(google.href);
-      else window.open(google.href,'_blank','noopener,noreferrer');
-      notice='Finish in your browser, then return here.';
+      openProvider(auth.authorization_url,'https://accounts.google.com','calendar');
+    } else if(kind==='profile-github') {
+      const auth=await request<{authorization_url:string}>('/profile/github/connect','POST');
+      openProvider(auth.authorization_url,'https://github.com','github');
+    } else if(kind==='profile-remove') {
+      await request('/profile/sources/'+encodeURIComponent(id),'DELETE');
+      await refresh();
+      bottomSheet.close();
+      notice='Source removed.';
     } else if (kind==='disconnect') {
       await request('/connections/'+encodeURIComponent(id),'DELETE');
       await Promise.all([refresh(),loadHomeContext()]);notice='Source disconnected.';
@@ -1654,9 +1877,9 @@ updateViewport();
 
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden')cancelDictation();
-  if (document.visibilityState==='visible' && signed && !busy)
-    void Promise.all([refresh(),tab==='home'||tab==='cards'?loadHomeContext():undefined]).then(render).catch(()=>{});
+  if(document.visibilityState==='visible')void refreshAfterProvider();
 });
+window.addEventListener('focus',()=>{if(providerReturn)void refreshAfterProvider();});
 window.addEventListener('pagehide',()=>cancelDictation());
 
 async function followGlasses(route:GlassesRoute) {
@@ -1707,8 +1930,9 @@ async function boot() {
       }
     }
     signed=true;
-    setup=!plugin&&localStorage.getItem(launchKey)!=='done';
     await Promise.all([refresh(),loadCards(),loadHomeContext()]);
+    setup=!plugin&&Boolean(profileSetup&&profileSetup.step!=='done');
+    setupStep=profileSetup?.step==='profile'?'profile':'calendar';
     const activeChat=!plugin&&!setup?sessionStorage.getItem(activeChatKey):null;
     if(activeChat) {
       try {await loadChat(activeChat);}
@@ -1717,9 +1941,10 @@ async function boot() {
         sessionStorage.removeItem(activeChatKey);
       }
     }
-    if(!chatId) {
+    if(!chatId&&!setup) {
       const recent=await workflow.loadRecentChat();
       if(recent.thread_id)await loadChat(recent.thread_id,false,true);
+      else firstWelcome=!plugin;
     }
     const saved=new URLSearchParams(location.search).get('saved');
     const matching=saved && bookmarks.find(item=>item.id===saved);

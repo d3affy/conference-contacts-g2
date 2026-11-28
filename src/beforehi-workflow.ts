@@ -2,7 +2,7 @@ import { BeforehiError } from './beforehi-client.ts';
 import type { BookmarkPage, Brief, ChatContext, ChatThread, Job, OpenTopic, Started, TopicRef } from './beforehi-client.ts';
 
 type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
-type Question = { message: string; threadId?: string; context?: ChatContext };
+type Question = { message: string; threadId?: string; context?: ChatContext; timezone?: string };
 type ChatStarted = Started & { thread_id: string };
 type BriefResult = NonNullable<Job['result']> & { brief: Brief };
 type SaveReceipt = { bookmark_id: string; saved_at: string };
@@ -92,12 +92,12 @@ export function createBeforehiWorkflow(request: Request) {
   }
 
   return {
-    async sendQuestion({ message, threadId, context }: Question): Promise<ChatStarted> {
+    async sendQuestion({ message, threadId, context, timezone }: Question): Promise<ChatStarted> {
       const text = message.trim();
-      const scope = JSON.stringify([text, threadId, context?.brief_id, context?.meeting_id, context?.event_id]);
+      const scope = JSON.stringify([text, threadId, context?.brief_id, context?.meeting_id, context?.event_id, timezone]);
       return withReceipt(questions, scope, async key => {
         const result = await request<Started>('/chat/turns', 'POST', {
-          message: text, context, thread_id: threadId, client_request_id: key,
+          message: text, context, timezone, thread_id: threadId, client_request_id: key,
         });
         if (!result.thread_id) throw new Error('Could not open this conversation.');
         return { ...result, thread_id: result.thread_id };

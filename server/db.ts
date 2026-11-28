@@ -66,6 +66,24 @@ export async function migrate(db: Pool) {
     `);
     const chatTitleMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (7) ON CONFLICT DO NOTHING RETURNING version');
     if (chatTitleMigration.rowCount) await c.query('ALTER TABLE threads ADD COLUMN title text');
+    const onboardingMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (8) ON CONFLICT DO NOTHING RETURNING version');
+    if(onboardingMigration.rowCount)await c.query(`
+      ALTER TABLE accounts ADD COLUMN onboarding_step text NOT NULL DEFAULT 'done'
+        CHECK (onboarding_step IN ('calendar','profile','done'));
+      ALTER TABLE accounts ALTER COLUMN onboarding_step SET DEFAULT 'calendar';
+      ALTER TABLE oauth_states ADD COLUMN provider text NOT NULL DEFAULT 'calendar';
+      CREATE TABLE profile_sources (
+        id uuid PRIMARY KEY,
+        owner uuid NOT NULL REFERENCES accounts ON DELETE CASCADE,
+        provider text NOT NULL CHECK (provider IN ('github','linkedin','website')),
+        url text NOT NULL,
+        label text NOT NULL,
+        summary text NOT NULL DEFAULT '',
+        projects jsonb NOT NULL DEFAULT '[]',
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (owner,provider,url)
+      );
+    `);
   });
 }
 

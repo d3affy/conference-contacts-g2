@@ -7,6 +7,7 @@ import { idField, problem } from './input.ts';
 import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
 import { eventPageUrl } from './event-links.ts';
 import type { EventInfo } from './types.ts';
+import type { ChatFocus } from './chat-context.ts';
 
 type Queryable = Pool | PoolClient;
 export type Evidence = { id: string; claim_id: string; url: string; label: string; observed_at: string; excerpt?: string };
@@ -27,6 +28,7 @@ export type Answer = {
   events?:Array<EventInfo & {brief_id:string}>;
   event_links?:Array<{url:string;label:string}>;
   event_choices?:EventInfo[];
+  focus?:ChatFocus;
   topic_context?: {kind:'person'|'talk'; source?:string};
 };
 export type Brief = { id: string; subject: string; title: string; answer: Answer; created_at: Date; thread_id?:string };

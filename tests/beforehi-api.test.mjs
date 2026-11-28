@@ -78,6 +78,65 @@ function signedInit(user, age = 0) {
   return params.toString();
 }
 
+test('onboarding progress and public project sources follow the Telegram account', enabled, async () => {
+  const owner=await telegram(8095101), other=await telegram(8095102);
+  assert.equal((await request('GET','/profile/setup',owner)).json().step,'calendar');
+  assert.equal((await request('PATCH','/profile/setup',owner,{step:'profile'})).json().step,'profile');
+  const fixture=await buildApi(db,async()=>'',{...config,fetcher:async input=>{
+    assert.equal(new URL(input).href,'https://project.example.com/editor');
+    return new Response('<title>ClearFrame</title><meta name="description" content="A visual editor for design teams.">',{
+      headers:{'content-type':'text/html'},
+    });
+  }});
+  try {
+    const added=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+      payload:{provider:'website',url:'https://project.example.com/editor?utm_source=share'}});
+    assert.equal(added.statusCode,201,added.body);
+    const {id}=added.json();
+    assert.match((await request('GET','/profile/setup',owner)).json().draft_about,/visual editor/);
+    assert.match((await request('GET','/preferences',owner)).json().source_about,/ClearFrame/);
+    assert.deepEqual((await request('GET','/profile/setup',other)).json().sources,[]);
+    assert.equal((await request('DELETE','/profile/sources/'+id,other)).statusCode,404);
+    assert.equal((await request('PATCH','/profile/setup',owner,{step:'done'})).json().step,'done');
+    assert.equal((await request('PATCH','/profile/setup',owner,{step:'profile'})).json().step,'done');
+    assert.equal((await request('DELETE','/profile/sources/'+id,owner)).statusCode,204);
+    assert.equal((await request('GET','/preferences',owner)).json().source_about,'');
+  } finally {await fixture.close();}
+});
+
+test('GitHub onboarding OAuth reads public projects and consumes state once',enabled,async()=>{
+  const token=await telegram(8095103);
+  const fixtures=await buildApi(db,async()=>'',{...config,githubClientId:'github-test',githubClientSecret:'github-secret',
+    githubRedirectUri:'https://app.example.test/api/v1/profile/github/callback',fetcher:async (input,options)=>{
+      const url=new URL(input);
+      if(url.pathname==='/login/oauth/access_token') {
+        assert.equal(new URLSearchParams(options.body).get('code_verifier')?.length,43);
+        return Response.json({access_token:'github-fixture-token',scope:''});
+      }
+      if(url.pathname==='/user')return Response.json({login:'clearframe',name:'Clearframe Studio'});
+      assert.equal(url.pathname,'/users/clearframe/repos');
+      return Response.json([{name:'visual-editor',description:'A visual editor for design teams.',fork:false,private:false},
+        {name:'internal-secret',description:'Private work',fork:false,private:true},
+        {name:'upstream',description:'Another team’s work',fork:true,private:false}]);
+    }});
+  try {
+    const auth=await fixtures.inject({method:'POST',url:prefix+'/profile/github/connect',headers:{authorization:'Bearer '+token}});
+    assert.equal(auth.statusCode,200,auth.body);
+    const url=new URL(auth.json().authorization_url);
+    assert.equal(url.origin,'https://github.com');
+    assert.equal(url.searchParams.get('code_challenge_method'),'S256');
+    assert.equal(url.searchParams.get('scope'),'');
+    const callback=prefix+'/profile/github/callback?state='+url.searchParams.get('state')+'&code=test';
+    assert.equal((await fixtures.inject(callback)).statusCode,200);
+    assert.equal((await fixtures.inject(callback)).statusCode,400);
+    const {sources}= (await request('GET','/profile/setup',token)).json();
+    assert.equal(sources[0].provider,'github');
+    assert.equal(sources[0].projects.length,1);
+    assert.equal(sources[0].url,'https://github.com/clearframe');
+    assert.ok(!JSON.stringify(sources).includes('github-fixture-token'));
+  } finally {await fixtures.close();}
+});
+
 const request = (method, path, token, payload, headers = {}) => api.inject({
   method, url: prefix + path, headers: token ? { ...headers, authorization: 'Bearer ' + token } : headers, payload,
 });
@@ -436,6 +495,444 @@ test('Berlin discovery ranks verified results using profile, other chats and act
   ]));
 });
 
+test('the agent routes informal requests to verified event cards with Save', enabled, async t => {
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-28T12:00:00+01:00')});
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',EXA_API_KEY:'event-tool-exa',OPENAI_API_KEY:'event-tool-model'})) {
+    const previous=process.env[key];
+    process.env[key]=value;
+    t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
+  }
+  const crypto='Crypto Pitch Night with Seed Investors', ai='Berlin AI Builders Meetup', founders='Founder Coffee with Investors';
+  const requests=[
+    {question:'найди евенты в берлине мне, хочу инвесторов найти для крипто-стартапа своего',
+      args:{city:'Berlin',format:'event',goal:'crypto Web3 investor startup pitch'},first:crypto},
+    {question:'куда в берлине зарулить на след неделе, хочется затусить с теми кто пилит ai',
+      args:{city:'Berlin',format:'meetup',topic:'AI',period:'nextWeek'},first:ai,only:true},
+    {question:'берлин, во вторник вечером бы повидаться с фаундерами и инвесторами, чё есть?',
+      args:{city:'Berlin',format:'event',from:'2026-12-01',after:'17:00',goal:'founders investors'},first:founders,only:true},
+    {question:'anywhere in Berlin next week to hang with people shipping AI stuff?',
+      args:{city:'Berlin',format:'meetup',topic:'AI',period:'nextWeek'},first:ai,only:true},
+  ];
+  const rows=[
+    {name:founders,start:'2026-12-01T18:00:00+01:00',city:'Berlin',description:'Meet startup founders and investors.'},
+    {name:'Founder Breakfast with Investors',start:'2026-12-01T09:00:00+01:00',city:'Berlin',description:'Breakfast with founders and investors.'},
+    {name:crypto,start:'2026-12-02T18:00:00+01:00',city:'Berlin',description:'Web3 startup pitches and networking with venture capital investors.',
+      venue:'Crypto Hub',organizer:'Berlin Web3 Community'},
+    {name:ai,start:'2026-12-03T18:00:00+01:00',city:'Berlin',description:'Build AI tools with engineers at this meetup.'},
+    {name:'Hamburg AI Meetup',start:'2026-12-03T18:00:00+01:00',city:'Hamburg',description:'AI builders and crypto startup investors.'},
+    {name:'Berlin AI Meetup Last Month',start:'2026-10-31T18:00:00+01:00',city:'Berlin',description:'AI meetup.'},
+  ];
+  const pages=new Map(rows.map((event,index)=>['https://www.meetup.com/berlin-tech/events/'+(211000+index)+'/',event]));
+  const duplicate='https://www.eventbrite.de/e/crypto-pitch-night-tickets-987654321';
+  pages.set(duplicate,{...rows[2],venue:'Crypto Hub, Main Hall',organizer:'Berlin Tech Incubator'});
+  const verifiedComment='Я бы начал с Crypto Pitch Night with Seed Investors. В программе заявлены питчи Web3-стартапов и знакомство с венчурными инвесторами.';
+  const unsupportedComment='Инвесторы гарантированно профинансируют твой стартап.';
+  const token=await telegram(7995448);
+  await request('PATCH','/preferences',token,{runtime:'responses',goal:'Private profile signal quantum hardware'});
+  for(const [index,scenario] of requests.entries()) {
+    let modelCalls=0;
+    const publicQueries=[];
+    const fetcher=async (input,options)=>{
+      const url=new URL(input);
+      if(url.hostname==='api.openai.com') {
+        const body=JSON.parse(options.body);
+        if(body.text.format.name==='event_search_comment') {
+          assert.equal(modelCalls,2);
+          assert.ok(!body.tools);
+          const input=JSON.parse(body.input);
+          assert.equal(input.events[0].name,scenario.first);
+          assert.ok(input.events.every(event=>!event.name.includes('Hamburg')));
+          assert.ok(!body.input.includes('Private profile signal'));
+          const result=index===0?{comment:verifiedComment,evidence:[{event:1,quote:rows[2].description}]}:
+            {comment:unsupportedComment,evidence:[{event:1,quote:'Any founder is promised funding overnight.'}]};
+          return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{type:'message',content:[{
+            type:'output_text',text:JSON.stringify(result),
+          }]}]});
+        }
+        modelCalls++;
+        const searchResult=body.input.find(item=>item.type==='function_call_output'&&item.call_id==='event-call');
+        if(searchResult) {
+          const {status,items}=JSON.parse(searchResult.output);
+          assert.equal(status,'ok');
+          assert.equal(items[0].title,scenario.first);
+          assert.match(items[0].source,/^S\d+$/);
+          assert.ok(items.every(item=>item.city==='Berlin'&&item.start&&item.url));
+          return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{type:'message',content:[{
+            type:'output_text',text:JSON.stringify({answer_type:'event_cards'}),
+          }]}]});
+        }
+        if(!body.tools?.some(tool=>tool.name==='search_events'))return Response.json({status:'completed',output:[]});
+        assert.equal(JSON.parse(body.input[0].content).question,scenario.question);
+        return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{
+          type:'function_call',name:'search_events',call_id:'event-call',arguments:JSON.stringify(scenario.args),
+        }]});
+      }
+      if(url.hostname==='api.exa.ai') {
+        assert.equal(modelCalls,1);
+        const {query,includeDomains}=JSON.parse(options.body);
+        publicQueries.push(query);
+        const candidates=includeDomains?.includes('meetup.com')?[...pages].slice(0,5):
+          includeDomains?.includes('eventbrite.de')?[[duplicate,pages.get(duplicate)]]:[];
+        return Response.json({results:candidates.map(([url,event])=>({url,title:event.name})),costDollars:{total:0}});
+      }
+      const event=pages.get(url.href);
+      assert.ok(event,url.href);
+      return new Response('<script type="application/ld+json">'+JSON.stringify({'@type':'Event',name:event.name,
+        startDate:event.start,description:event.description,location:{name:event.venue,address:{addressLocality:event.city}},
+        organizer:event.organizer&&{name:event.organizer}})+'</script>');
+    };
+    const turn=await request('POST','/chat/turns',token,{message:scenario.question,client_request_id:'agent-event-'+index});
+    assert.equal(turn.statusCode,202,turn.body);
+    await runBeforehiOne(db,{...config,fetcher});
+    const job=(await request('GET','/jobs/'+turn.json().job_id,token)).json();
+    const cards=job.result?.brief?.answer?.events ?? [];
+    assert.equal(cards[0]?.name,scenario.first,JSON.stringify(job.result?.brief?.answer));
+    if(index===0) {
+      assert.equal(cards.filter(card=>card.name===crypto).length,1);
+      assert.ok(!cards.some(card=>card.name===ai));
+      assert.ok(job.result.brief.answer.detail.includes(verifiedComment));
+      const thread=(await request('GET','/chat/threads/'+turn.json().thread_id,token)).json();
+      assert.ok(thread.items[0].brief.answer.detail.includes(verifiedComment));
+    }
+    assert.ok(!job.result.brief.answer.detail.includes(unsupportedComment));
+    if(scenario.only)assert.equal(cards.length,1);
+    assert.ok(cards.every(card=>card.city==='Berlin'&&Date.parse(card.start)>=Date.parse('2026-11-28T00:00:00+01:00')));
+    assert.ok(job.result.tools.includes('search_events'));
+    assert.equal(modelCalls,2);
+    assert.ok(publicQueries.length>0&&publicQueries.every(query=>!/quantum hardware/i.test(query)));
+    const saved=await request('POST','/bookmarks',token,{brief_id:cards[0].brief_id,client_action_id:'agent-event-save-'+index});
+    assert.equal(saved.statusCode,201,saved.body);
+    const {items}=(await request('GET','/bookmarks',token)).json();
+    assert.equal(items.find(item=>item.id===saved.json().bookmark_id)?.event.name,scenario.first);
+  }
+
+  const personQuestion='а кто вообще такая Рина Уэстбрук из Fixture Robotics?';
+  const personTurn=await request('POST','/chat/turns',token,{message:personQuestion,client_request_id:'agent-chooses-person-search'});
+  assert.equal(personTurn.statusCode,202,personTurn.body);
+  const personQuote='Rina Westbrook leads engineering at Fixture Robotics, where she builds tools for warehouse robots.';
+  const personSource='https://fixture-robotics.example.com/team/rina';
+  let personCalls=0;
+  await runBeforehiOne(db,{...config,fetcher:async(input,options)=>{
+    const url=new URL(input),body=JSON.parse(options.body);
+    if(url.hostname==='api.exa.ai') {
+      assert.equal(personCalls,1);
+      assert.equal(body.query,'Rina Westbrook Fixture Robotics');
+      assert.equal(body.includeDomains,undefined);
+      return Response.json({results:[{url:personSource,title:'Rina Westbrook · Fixture Robotics',text:personQuote}],costDollars:{total:0}});
+    }
+    assert.equal(url.hostname,'api.openai.com');
+    if(++personCalls===1)return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{
+      type:'function_call',name:'search_exa',call_id:'person-call',arguments:JSON.stringify({query:'Rina Westbrook Fixture Robotics'}),
+    }]});
+    const used=body.input.find(item=>item.type==='function_call_output');
+    const source=JSON.parse(used.output).items[0].id;
+    return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{type:'message',content:[{
+      type:'output_text',text:JSON.stringify({title:'Рина Уэстбрук',person:'Rina Westbrook',organization:'Fixture Robotics',
+        facts:[{kind:'role',source,quote:personQuote}]}),
+    }]}]});
+  }});
+  const person=(await request('GET','/jobs/'+personTurn.json().job_id,token)).json().result;
+  assert.equal(person.brief.answer.outcome,'supported');
+  assert.equal(person.brief.answer.evidence[0].url,personSource);
+  assert.equal(person.brief.answer.events,undefined);
+  assert.deepEqual(person.tools,['search_exa']);
+});
+
+test('the agent can resolve a pitch night and recommend people after either event search',enabled,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-28T12:00:00+01:00')});
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',EXA_API_KEY:'pitch-test-exa',OPENAI_API_KEY:'pitch-test-model'})) {
+    const previous=process.env[key];
+    process.env[key]=value;
+    t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
+  }
+  const question='иду на питчнайт в берлине на днях,  есть там с кем мне поболтать стоит?';
+  const url='https://www.eventbrite.de/e/berlin-pitch-night-tickets-994527';
+  const redirect='https://www.eventbrite.de/e/pitch-night-redirect-tickets-994527';
+  const title='Berlin Startup Pitch Night';
+  const description='Startup pitches and networking with founders at Berlin Startup Pitch Night.';
+  const people=[
+    {quote:'Hana Cole, a founder and pitch coach, will judge the startup pitches at Berlin Startup Pitch Night.',
+      explanation:'Поговори с Hana Cole: она судит питчи. Спроси, что помогает объяснить идею инвестору за одну минуту.'},
+    {quote:'Niko Reed, who runs a founder community, will host the networking session after the pitches.',
+      explanation:'Niko Reed ведёт нетворкинг после питчей. Спроси, где в Берлине общаются фаундеры твоей отрасли.'},
+  ];
+  const programme=people.map(person=>person.quote).join(' ');
+  const token=await telegram(7995449);
+  await request('PATCH','/preferences',token,{runtime:'responses'});
+  const complete=output=>Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output});
+  const tool=(name,call_id,args)=>complete([{type:'function_call',name,call_id,arguments:JSON.stringify(args)}]);
+  for(const initialTool of ['search_programmes','search_events']) {
+    const lead=initialTool==='search_events'?redirect:url;
+    const calls=[];
+    const turn=await request('POST','/chat/turns',token,{message:question,client_request_id:'pitch-people-'+initialTool});
+    assert.equal(turn.statusCode,202,turn.body);
+    await runBeforehiOne(db,{...config,fetcher:async(input,options)=>{
+      const endpoint=new URL(input);
+      if(endpoint.hostname==='api.openai.com') {
+        const body=JSON.parse(options.body);
+        calls.push(body.text.format.name);
+        if(body.text.format.name==='event_search_comment')return complete([]);
+        const prompt=JSON.parse(body.input[0].content);
+        assert.equal(prompt.question,question);
+        assert.equal(prompt.publicAnchor,undefined);
+        const outputs=body.input.filter(item=>item.type==='function_call_output');
+        if(!outputs.length)return tool(initialTool,'find-event',initialTool==='search_events'?
+          {city:'Berlin',format:'event',goal:'pitch night startup networking'}:{query:'Pitch Night Berlin December 2026'});
+        const found=JSON.parse(outputs[0].output).items[0];
+        assert.equal(found.url,url);
+        if(outputs.length===1)return tool('read_source','read-people',{source:found.source ?? found.id});
+        const source=JSON.parse(outputs[1].output).items[0];
+        assert.equal(source.text,programme);
+        return complete([{type:'message',content:[{type:'output_text',text:JSON.stringify({answer_type:'research',
+          event_sources:[found.source ?? found.id],title,
+          facts:people.map(({quote})=>({kind:'attendance',source:source.id,quote})),
+          reply:people.map(({explanation})=>({text:explanation,kind:'fact',sources:[source.id]})),covered:['people'],
+        })}]}]);
+      }
+      if(endpoint.hostname==='api.exa.ai') {
+        const body=JSON.parse(options.body);
+        if(endpoint.pathname==='/contents')assert.deepEqual(body.urls,[lead]);
+        const reading=endpoint.pathname==='/contents';
+        const available=reading||(!body.includeDomains&&!body.excludeDomains)||body.includeDomains?.includes('eventbrite.de');
+        return Response.json({costDollars:{total:0},results:available?[{url:lead,title,text:reading?programme:description}]:[]});
+      }
+      if(endpoint.href===redirect)return Response.redirect(url,301);
+      assert.equal(endpoint.href,url);
+      return new Response('<script type="application/ld+json">'+JSON.stringify({'@type':'Event',name:title,
+        startDate:'2026-12-03T18:00:00+01:00',description,location:{address:{addressLocality:'Berlin'}}})+'</script>');
+    }});
+    const job=(await request('GET','/jobs/'+turn.json().job_id,token)).json();
+    const answer=job.result?.brief?.answer;
+    assert.equal(answer?.outcome,'supported',JSON.stringify(answer));
+    assert.equal(answer.event?.name,title);
+    assert.equal(answer.events,undefined);
+    assert.deepEqual(answer.reply.map(block=>block.text),people.map(person=>person.explanation));
+    for(const [index,person] of people.entries()) {
+      const evidence=answer.evidence.find(item=>item.url===lead&&item.excerpt===person.quote);
+      assert.ok(evidence?.id&&answer.reply[index].evidence_ids.includes(evidence.id));
+    }
+    assert.deepEqual(calls,Array(3).fill('networking_brief'));
+  }
+});
+
+test('follow-ups preserve card order, event focus, historical people and research uncertainty',enabled,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-28T00:30:00+01:00')});
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',OPENAI_API_KEY:'context-test-model',EXA_API_KEY:'context-test-search'})) {
+    const old=process.env[key];
+    process.env[key]=value;
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const {putBrief}=await import('../server/briefs.ts');
+  const {ingestObservation}=await import('../server/evidence.ts');
+  const {transaction}=await import('../server/db.ts');
+  const token=await telegram(7995450);
+  const owner=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[7995450])).rows[0].id;
+  await request('PATCH','/preferences',token,{runtime:'responses'});
+  const investor='Ferdinand Mühlhäuser';
+  const other='Daria Investor';
+  const first={id:'fixture-pitchathon',name:'Berlin Pitchathon',url:'https://www.pitchlounge.net/berlin-pitchathon',
+    city:'Berlin',timezone:'Europe/Berlin',detail:'Berlin',venue:'KERB Berlin, Potsdamer Straße 2',
+    start:'2026-12-02T17:00:00Z',end:'2026-12-02T20:00:00Z',brief_id:randomUUID()};
+  const second={...first,id:'fixture-other-pitch',name:'Deep Tech Nexus',url:'https://motionlab.berlin/events/fixture',
+    venue:'Bouchéstraße 12',brief_id:randomUUID()};
+  const personUrl='https://fi.co/mentors/fixture-berlin';
+  const roster=investor+' is an organizer listed for Berlin Pitchathon.';
+  const makeThread=async(client,subject,title,answer,question,when)=>{
+    const id=randomUUID();
+    await putBrief(client,owner,null,subject,title,answer);
+    await client.query('INSERT INTO threads(id,owner,subject,title) VALUES($1,$2,$3,$4)',[id,owner,subject,title]);
+    await client.query('INSERT INTO turns(id,thread_id,brief_id,question,channel,created_at) VALUES($1,$2,$3,$4,$5,$6)',
+      [randomUUID(),id,answer.answer_id,question,'telegram',when]);
+    return id;
+  };
+  const seedList=(detail,firstCard=first)=>transaction(db,c=>makeThread(c,'','Поиск событий',
+    {answer_id:randomUUID(),outcome:'supported',hud:detail,detail,missing:[],evidence:[],events:[firstCard,second]},
+    'Найди события в Берлине','2026-11-27T23:20:00Z'));
+  const seedPerson=(person,when)=>transaction(db,async c=>{
+    const quote='Business angel and startup mentor at Founder Institute.';
+    const {evidence}=await ingestObservation({owner},{url:personUrl,issuer:'Founder Institute',excerpt:quote,observedAt:when},
+      [{subject:person,predicate:'public_statement',value:quote}],c);
+    return makeThread(c,person,person,{answer_id:randomUUID(),outcome:'supported',hud:person,detail:quote,missing:[],evidence},
+      'Кто такой '+person+'?',when);
+  });
+  await seedPerson(investor,'2026-11-26T23:12:00Z'); // Friday morning in Berlin, still Thursday in UTC.
+  await seedPerson(other,'2026-11-27T23:10:00Z'); // Saturday in Berlin.
+  const reply=fields=>Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output:[{type:'message',content:[{
+    type:'output_text',text:JSON.stringify(fields),
+  }]}]});
+  async function ask(id,thread_id,message,respond) {
+    const turn=await request('POST','/chat/turns',token,{message,thread_id,timezone:'Europe/Berlin',client_request_id:id});
+    assert.equal(turn.statusCode,202,turn.body);
+    await runBeforehiOne(db,{...config,fetcher:async(input,options)=>{
+      assert.equal(new URL(input).hostname,'api.openai.com');
+      const prompt=JSON.parse(JSON.parse(options.body).input[0].content);
+      return reply(respond(prompt));
+    }});
+    return (await request('GET','/jobs/'+turn.json().job_id,token)).json().result.brief.answer;
+  }
+  const expectFirst=prompt=>{
+    assert.deepEqual(prompt.eventContext.list.map(item=>item.title),[first.name,second.name]);
+    const source=prompt.eventContext.focus;
+    assert.equal(source.title,first.name);
+    return source.source;
+  };
+  for(const [i,detail] of ['Нашёл события.','Начните с Deep Tech Nexus.'].entries()) {
+    const thread=await seedList(detail,{...first,timezone:''});
+    const answer=await ask('fixed-ordinal-'+i,thread,'а во сколько первый евент будет проходить?',prompt=>{
+      const source=expectFirst(prompt);
+      const evidence=prompt.availableSources.find(item=>item.id===source);
+      return {answer_type:'research',event_sources:[source],facts:[{kind:'other',source,quote:evidence.text}],
+        reply:[{kind:'fact',text:'Berlin Pitchathon начнётся в 18:00.',sources:[source]}]};
+    });
+    assert.match(answer.detail,/18:00/);
+    assert.equal(answer.focus.event.id,first.id);
+  }
+  const thread=await seedList('Начните с Deep Tech Nexus.');
+  const street=await ask('ordinal-street',thread,'а на какой улице будет первый евент проходить?',prompt=>{
+    const source=expectFirst(prompt);
+    return {answer_type:'research',event_sources:[source],facts:[{kind:'other',source,quote:first.venue}],
+      reply:[{kind:'fact',text:'Он пройдёт на Potsdamer Straße 2.',sources:[source]}]};
+  });
+  assert.match(street.detail,/Potsdamer Straße 2/);
+  const networking=await ask('published-networking-time',thread,'Первый ивент. What time does networking start? Can I make it if I arrive at 20:00?',prompt=>{
+    const source=expectFirst(prompt);
+    const evidence=prompt.availableSources.find(item=>item.id===source);
+    assert.match(evidence.text,/18:00/);
+    return {answer_type:'research',event_sources:[source],facts:[{kind:'other',source,quote:evidence.text}],
+      reply:[{kind:'fact',text:'The event ends at 21:00. If you arrive at 20:00, you should make it.',sources:[source]}]};
+  });
+  assert.match(networking.detail,/20:00/);
+  const people=await ask('ordinal-people',thread,'ну вот этот первый заебись, а че с кем там познакомиться можно?',prompt=>{
+    const source=expectFirst(prompt);
+    return {answer_type:'research',event_sources:[source],reply:[{kind:'unconfirmed',text:'Список гостей пока не подтверждён.',sources:[]}]};
+  });
+  assert.equal(people.focus.event.id,first.id);
+  const mark=await ask('same-event-mark',thread,'а на этом евенте будет Марк Гусев?',prompt=>{
+    assert.equal(prompt.eventContext.focus.title,first.name);
+    return {answer_type:'research',reply:[{kind:'unconfirmed',text:'Участие Марка Гусева пока не подтверждено.',sources:[]}]};
+  });
+  assert.equal(mark.detail,'Участие Марка Гусева пока не подтверждено.');
+  const past=await ask('yesterday-person',thread,'а на этом евенте будет инвестор крутой которого мы вчера обсуждали весь день?',prompt=>{
+    assert.equal(prompt.publicAnchor,investor);
+    assert.equal(prompt.eventContext.focus.title,first.name);
+    return {answer_type:'research',person:investor,reply:[{kind:'unconfirmed',text:'Участие инвестора пока не подтверждено.',sources:[]}]};
+  });
+  assert.equal(past.focus.person.name,investor);
+  const crypto=await ask('same-investor-crypto',thread,'а какой у этого инвестора опыт в инвестировании в криптопроекты?',prompt=>{
+    assert.equal(prompt.publicAnchor,investor);
+    return {answer_type:'research',person:investor,reply:[{kind:'unconfirmed',text:'Инвестиции в криптопроекты публично не подтвердились.',sources:[]}]};
+  });
+  assert.match(crypto.detail,/криптопроекты/);
+  const ambiguous=await ask('ambiguous-investor',await seedList('События.'),'а какой опыт у этого инвестора?',prompt=>{
+    assert.equal(prompt.publicAnchor,undefined);
+    assert.ok(prompt.historyPeople.some(candidate=>candidate.name===investor));
+    assert.ok(prompt.historyPeople.some(candidate=>candidate.name===other));
+    return {answer_type:'clarification',clarification:'Ты имеешь в виду Ferdinand Mühlhäuser или Daria Investor?'};
+  });
+  assert.match(ambiguous.detail,/Ferdinand Mühlhäuser или Daria Investor/);
+  const comparison=await ask('compare-not-ambiguous',await seedList('Два события.'),'Сравни Berlin Pitchathon и Deep Tech Nexus.',prompt=>{
+    const sources=prompt.eventContext.list.map(item=>item.source);
+    return {answer_type:'comparison',event_sources:sources,facts:sources.map(source=>({kind:'other',source,
+      quote:prompt.availableSources.find(item=>item.id===source).text})),
+      reply:[{kind:'fact',text:'Berlin Pitchathon и Deep Tech Nexus проходят на разных площадках.',sources}]};
+  });
+  assert.equal(comparison.outcome,'supported');
+  assert.equal(comparison.event_choices,undefined);
+  assert.match(comparison.detail,/Berlin Pitchathon и Deep Tech Nexus/);
+  const unknown=await ask('unavailable-history',undefined,'а какой опыт у инвестора, которого мы обсуждали 2026-10-01?',prompt=>{
+    assert.equal(prompt.historyPeople,undefined);
+    assert.equal(prompt.publicAnchor,undefined);
+    return {answer_type:'clarification',clarification:'Можешь назвать инвестора?'};
+  });
+  assert.equal(unknown.detail,'Можешь назвать инвестора?');
+});
+
+test('two-city discovery enforces provider, price and mode, and can keep research with cards',enabled,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-28T12:00:00+01:00')});
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',OPENAI_API_KEY:'strict-test-model',EXA_API_KEY:'strict-test-search'})) {
+    const old=process.env[key];process.env[key]=value;
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const token=await telegram(7995451);
+  await request('PATCH','/preferences',token,{runtime:'responses'});
+  const cards=[
+    ['Berlin AI Meetup','Berlin','OfflineEventAttendanceMode',0,'https://www.meetup.com/fixture-ai/events/319901/'],
+    ['Hamburg AI Meetup','Hamburg','OfflineEventAttendanceMode',0,'https://www.meetup.com/fixture-ai/events/319902/'],
+    ['Berlin Paid AI Meetup','Berlin','OfflineEventAttendanceMode',8,'https://www.meetup.com/fixture-ai/events/319903/'],
+    ['Berlin Hybrid AI Meetup','Berlin','MixedEventAttendanceMode',0,'https://www.meetup.com/fixture-ai/events/319904/'],
+    ['Berlin Unknown AI Meetup','Berlin','OfflineEventAttendanceMode',null,'https://www.meetup.com/fixture-ai/events/319905/'],
+    ['Berlin AI Demo Meetup','Berlin','OfflineEventAttendanceMode',0,'https://www.eventbrite.com/e/fixture-tickets-319906'],
+  ];
+  const quote='Mira Reed runs a hands-on session on evaluating AI assistants.';
+  const probes=[];
+  const wire=output=>Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},output});
+  const final=body=>wire([{type:'message',content:[{type:'output_text',text:JSON.stringify(body)}]}]);
+  const call=(name,call_id,args)=>wire([{type:'function_call',name,call_id,arguments:JSON.stringify(args)}]);
+  const started=await request('POST','/chat/turns',token,{message:'Найди в Берлине или Гамбурге бесплатные очные AI-митапы, только Meetup, и назови спикера.',client_request_id:'strict-cities'});
+  assert.equal(started.statusCode,202);
+  await runBeforehiOne(db,{...config,fetcher:async(input,options)=>{
+    const url=new URL(input);
+    if(url.hostname==='api.exa.ai') {
+      const body=JSON.parse(options.body);
+      probes.push(body.query);
+      assert.ok(body.includeDomains?.includes('meetup.com'));
+      const city=/hamburg/i.test(body.query)?'Hamburg':'Berlin';
+      return Response.json({costDollars:{total:0},results:cards.filter(item=>item[1]===city).map(item=>({url:item[4],title:item[0]}))});
+    }
+    if(url.hostname==='api.openai.com') {
+      const body=JSON.parse(options.body);
+      if(body.text.format.name==='event_search_comment')return final({comment:'',evidence:[]});
+      const outputs=body.input.filter(item=>item.type==='function_call_output').map(item=>JSON.parse(item.output));
+      if(!outputs.length)return call('search_events','search',{cities:['Berlin','Hamburg'],format:'meetup',topic:'AI',provider:'meetup',free:true,
+        attendance_mode:'in_person',period:'nextWeek',limit:2});
+      assert.deepEqual(outputs[0].coverage.map(item=>[item.city,item.status]),[['Berlin','found'],['Hamburg','found']]);
+      assert.deepEqual(outputs[0].items.map(item=>item.title),[cards[0][0],cards[1][0]]);
+      if(outputs.length===1)return call('read_source','read',{source:outputs[0].items[0].source,sections:['speakers']});
+      const source=outputs[1].items.find(item=>item.text.includes(quote)).id;
+      return final({answer_type:'combined',event_sources:[outputs[0].items[0].source],facts:[{source,quote,kind:'other'}],
+        reply:[{kind:'fact',text:'В Берлине выступит Mira Reed. Спроси её, как выбирать метрики для AI-ассистентов.',sources:[source]}]});
+    }
+    const item=cards.find(item=>item[4]===url.href);
+    assert.ok(item,url.href);
+    const [name,city,mode,price]=item;
+    return new Response('<script type="application/ld+json">'+JSON.stringify({'@type':'Event',name,
+      startDate:'2026-12-02T18:30:00+01:00',description:'AI meetup for local software developers.',eventAttendanceMode:'https://schema.org/'+mode,
+      offers:price===null?undefined:{'@type':'Offer',price},location:{'@type':'Place',address:{addressLocality:city}}})+
+      '</script><main><h2>Speakers</h2><p>'+quote+'</p></main>',{headers:{'content-type':'text/html'}});
+  }});
+  const result=(await request('GET','/jobs/'+started.json().job_id,token)).json().result.brief.answer;
+  assert.deepEqual(result.events.map(event=>event.name),[cards[0][0],cards[1][0]]);
+  assert.match(result.detail,/Mira Reed/);
+  assert.ok(result.event_links.some(link=>link.label===cards[4][0]));
+  assert.ok(probes.some(query=>/berlin/i.test(query))&&probes.some(query=>/hamburg/i.test(query)));
+  for(const event of result.events) {
+    const saved=await request('POST','/bookmarks',token,{brief_id:event.brief_id,client_action_id:'strict-save-'+event.id});
+    assert.equal(saved.statusCode,201,saved.body);
+  }
+  const [organizer,meetup]=['https://www.berlin.de/en/events/fixture-ai-meetup/','https://www.meetup.com/fixture-ai/events/319908/'];
+  const sourceOnly=await request('POST','/chat/turns',token,{message:'Find the event directly from the organizer in Berlin.',
+    client_request_id:'organizer-only'});
+  await runBeforehiOne(db,{...config,fetcher:async(input,options)=>{
+    const url=new URL(input);
+    if(url.hostname==='api.exa.ai') {
+      assert.ok(JSON.parse(options.body).excludeDomains.includes('meetup.com'));
+      return Response.json({costDollars:{total:0},results:[organizer,meetup].map(url=>({url,title:'AI builders meetup'}))});
+    }
+    if(url.hostname==='api.openai.com') {
+      const body=JSON.parse(options.body);
+      if(body.text.format.name==='event_search_comment')return final({comment:'',evidence:[]});
+      if(body.input.some(item=>item.type==='function_call_output'))return final({answer_type:'event_cards'});
+      return call('search_events','organizer',{city:'Berlin',format:'meetup',provider:'organizer',period:'nextWeek'});
+    }
+    assert.equal(url.href,organizer);
+    return new Response('<script type="application/ld+json">'+JSON.stringify({'@type':'Event',name:'AI builders meetup',
+      startDate:'2026-12-02T18:30:00+01:00',description:'AI meetup for local developers.',
+      location:{'@type':'Place',address:{addressLocality:'Berlin'}}})+'</script>');
+  }});
+  const organizerAnswer=(await request('GET','/jobs/'+sourceOnly.json().job_id,token)).json().result.brief.answer;
+  assert.deepEqual(organizerAnswer.events.map(event=>event.url),[organizer]);
+});
+
 test('chat queues a complete new-name question, tolerates retries and isolates pending turns', enabled, async () => {
   const signed = async user => {
     const response = await request('POST','/auth/telegram',undefined,{initData:signedInit(user)});
@@ -641,7 +1138,8 @@ test('published programme goes through the worker to a saved brief and an owner-
 });
 
 test('ledger reserves before work in one transaction and preserves uncertain spend after rotation',enabled,async()=>{
-  const limits={total:300000,development:300000,judging:0};
+  const {committed}=(await db.query('SELECT COALESCE(sum(coalesce(actual,reserved_max)),0)::int AS committed FROM spend_entries')).rows[0];
+  const limits={total:committed+300000,development:committed+300000,judging:0};
   const results=await Promise.all(['key-old','key-next'].map(key=>reserve(db,'billing-test','development','exa',key,200000,'test',limits)));
   assert.equal(results.filter(Boolean).length,1);
   const admitted=results[0]?'key-old':'key-next';

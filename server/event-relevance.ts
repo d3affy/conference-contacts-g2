@@ -33,6 +33,7 @@ function features(value:string) {
   const facets=extractFacets(value);
   for(const facet of [...facets.topics,...facets.roles,...facets.stages])result.set(facet,1);
   for(const [topic,pattern] of Object.entries(topics))if(pattern.test(value))result.set(topic,1);
+  if(result.has('llm')||result.has('agents')||result.has('rag'))result.set('ai',1);
   for(const word of value.normalize('NFKC').toLowerCase().match(/[\p{L}][\p{L}\p{N}+#-]{3,}/gu) ?? []) {
     if(commonWords.has(word)||result.has(word)||extractFacets(word).geographies.length)continue;
     result.set(word,.35);
@@ -78,10 +79,13 @@ async function historySignals(db:Pool,owner:string) {
 }
 
 export async function rankEventSearch<T extends EventPage>(db:Pool,owner:string,topic:string,
-  profile:{about:string;goal:string},pages:T[]) {
+  profile:{about:string;goal:string;source_about?:string},pages:T[],currentGoal='') {
   const chronological=(a:T,b:T)=>Date.parse(a.event.start)-Date.parse(b.event.start);
-  if(pages.length<2)return pages;
+  if(!pages.length||pages.length===1&&!currentGoal)return pages;
   const required=features(topic);
+  const goalSignals=[...features(currentGoal)].flatMap(([feature,specificity])=>
+    specificity===1&&feature!=='networking'?[feature]:[]);
+  const requested=features(currentGoal);
   const explicit=new Map<string,number>();
   const learned=new Map<string,number>();
   const add=(target:Map<string,number>,text:string,strength:number,negatable:boolean)=>{
@@ -95,7 +99,9 @@ export async function rankEventSearch<T extends EventPage>(db:Pool,owner:string,
     }
   };
   add(explicit,permittedChatText(profile.about),5,true);
+  add(explicit,permittedChatText(profile.source_about??''),3,true);
   add(explicit,permittedChatText(profile.goal),9,true);
+  add(explicit,permittedChatText(currentGoal),16,true);
 
   const seen=new Set<string>();
   const now=Date.now();
@@ -111,18 +117,24 @@ export async function rankEventSearch<T extends EventPage>(db:Pool,owner:string,
     add(learned,subject,weights[row.kind]*recency,row.kind==='chat');
   }
 
-  const scored=pages.map(page=>{
+  const scored=pages.flatMap(page=>{
     const title=features(page.event.name);
     const programme=[...(page.recommendations?.meetings ?? []),...(page.recommendations?.talks ?? [])]
       .map(item=>[item.title,item.subtitle,item.excerpt].filter(Boolean).join(' '));
-    const terms=features([page.event.name,page.description,...programme].join(' '));
+    const publicDescription=[page.event.name,page.description,...programme].join(' ');
+    const terms=features(publicDescription);
+    if(goalSignals.length&&!goalSignals.some(feature=>terms.has(feature)))return [];
+    const currentScore=[...terms].reduce((sum,[feature,specificity])=>sum+specificity*(requested.get(feature)??0),0);
+    const investorsBound=goalSignals.includes('investor')&&
+      /\b(?:pitch(?:es|ing)? (?:in front of|to|before)|network(?:ing)? with|meet)\b.{0,55}\b(?:investors|business angels?|venture capitalists)\b|\b(?:investors|business angels?)\b.{0,40}\b(?:will (?:attend|join|judge|speak)|panel|jury)\b|(?:питч|выступ)\p{L}*.{0,35}перед инвестор|нетворкинг с инвестор/iu.test(publicDescription);
     const matches=[...terms].map(([feature,specificity])=>{
       const weight=(explicit.get(feature) ?? 0)+Math.min(6,Math.max(-6,learned.get(feature) ?? 0));
       return weight*Math.sqrt(specificity)*(title.has(feature)?1.2:1);
     });
     const contribution=(sign:number)=>matches.map(weight=>weight*sign).filter(weight=>weight>0)
       .sort((a,b)=>b-a).slice(0,5).reduce((score,weight,index)=>score+weight/(1+.5*index),0);
-    return {page,score:contribution(1)-contribution(-1)};
+    return [{page,currentScore,investorsBound,score:contribution(1)-contribution(-1)}];
   });
-  return scored.sort((a,b)=>b.score-a.score||chronological(a.page,b.page)).map(item=>item.page);
+  return scored.sort((a,b)=>Number(b.investorsBound)-Number(a.investorsBound)||b.currentScore-a.currentScore||
+    b.score-a.score||chronological(a.page,b.page)).map(item=>item.page);
 }

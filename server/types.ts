@@ -27,6 +27,8 @@ export interface EventInfo {
   venue?: string;
   source?: EventSource;
   source_urls?: string[];
+  price?: 'free'|'paid';
+  attendance_mode?: 'in_person'|'online'|'hybrid';
 }
 export interface Evidence { url: string; label: string; quote: string; retrievedAt?:string; publishedAt?:string }
 export interface Candidate {

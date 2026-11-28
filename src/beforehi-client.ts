@@ -48,7 +48,11 @@ export type TopicSummary = {
 };
 export type TopicOverview = {job_id:string;state:string;stage?:string};
 export type OpenTopic = {thread_id:string;topic:TopicSummary;brief?:Brief;overview?:TopicOverview};
-export type Preferences = {about:string;goal:string;runtime:'default'|'codex'|'responses';available:{codex:boolean;responses:boolean;default:'codex'|'responses'}};
+export type Preferences = {about:string;goal:string;source_about?:string;runtime:'default'|'codex'|'responses';available:{codex:boolean;responses:boolean;default:'codex'|'responses'}};
+export type ProfileProvider='github'|'linkedin'|'website';
+export type ProfileSource={id:string;provider:ProfileProvider;url:string;label:string;summary:string;
+  projects:Array<{name:string;description:string;url:string}>};
+export type ProfileSetup={step:'calendar'|'profile'|'done';sources:ProfileSource[];draft_about:string;github_oauth:boolean};
 export type Pairing = {pairing_id:string;status?:string;code?:string;expires_at?:string;
   snapshot?:{briefs:number;bookmarks:number;conversations:number;jobs:number;busy:boolean;revision:string}};
 export type Page<T> = {items:T[];next_cursor?:string|null};

@@ -76,7 +76,7 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
       (brief?options(brief,turn.id):'')+(brief?.answer.event_choices?.length&&eventChoices?eventChoices(turn):'')+retry+
       (events?.length&&eventCard?'<div class="event-result-list">'+events.map(event=>eventCard(event,event.brief_id)).join('')+'</div>':'')+
       (suggestedLinks.length?'<details class="chat-sources"><summary>'+(/\p{Script=Cyrillic}/u.test(turn.question)?
-        'Ссылки для проверки даты или места':'Check the date or location')+'</summary><ul>'+suggestedLinks.join('')+'</ul></details>':'')+
+        'Ссылки для проверки условий':'Links to check event details')+'</summary><ul>'+suggestedLinks.join('')+'</ul></details>':'')+
       (showBrief&&brief?.answer.event&&eventCard?eventCard(brief.answer.event,brief.id):view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
         '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
 }

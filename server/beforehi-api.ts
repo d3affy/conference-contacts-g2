@@ -16,9 +16,16 @@ import { directorySearch, selectCandidate, startBrief, viewJob } from './briefs.
 import { chatTurns,readPreferences,recentChat,savePreferences,startChat } from './chat.ts';
 import { listHomeEvents } from './home-events.ts';
 import { openTopic } from './topics.ts';
+import { addProfileSource,advanceProfileSetup,deleteProfileSource,finishGithubProfile,readProfileSetup,startGithubProfile } from './profile-sources.ts';
 
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
+
+function providerReturnPage(provider:string,message:string,username='') {
+  const back=/^[a-z0-9_]{5,32}$/i.test(username)?'<p><a href="https://t.me/'+username+'?startapp=onboarding">Open BeforeHi in Telegram</a></p>':'';
+  return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'+
+    '<title>BeforeHi · '+provider+'</title><p>'+message+'</p>'+back+'</html>';
+}
 
 export async function beforehiApi(app: FastifyInstance, db: Pool, config: BeforehiConfig,
   transcribe:(audio:unknown,account:string)=>Promise<{text:string}>) {
@@ -41,10 +48,17 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
   });
   app.get<{Querystring: {state?: string; code?: string; error?: string}}>('/calendar/callback', async (req, reply) => {
     const connected = await finishCalendar(db, config, req.query);
-    return reply.header('Referrer-Policy','no-referrer').header('Content-Security-Policy',"default-src 'none'; base-uri 'none'")
-      .type('text/html; charset=utf-8').send('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>BeforeHi Calendar</title><p>' +
-        (connected ? 'Calendar connected. Return to BeforeHi in Telegram to prepare for your next meeting.'
-          : 'Calendar connection cancelled. You can continue in BeforeHi.') + '</p></html>');
+    return reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer')
+      .header('Content-Security-Policy',"default-src 'none'; base-uri 'none'").type('text/html; charset=utf-8')
+      .send(providerReturnPage('Calendar',connected?'Calendar connected. Return to BeforeHi to continue.':
+        'Calendar connection cancelled. You can continue in BeforeHi.',config.botUsername));
+  });
+  app.get<{Querystring:{state?:string;code?:string;error?:string}}>('/profile/github/callback',async(req,reply)=>{
+    const connected=await finishGithubProfile(db,config,req.query);
+    return reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer')
+      .header('Content-Security-Policy',"default-src 'none'; base-uri 'none'").type('text/html; charset=utf-8')
+      .send(providerReturnPage('GitHub',connected?'GitHub projects imported. Return to BeforeHi to continue.':
+        'GitHub connection cancelled. You can continue in BeforeHi.',config.botUsername));
   });
 
   await app.register(async api => {
@@ -126,6 +140,22 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.get<Id>('/briefs/:id', req => briefView(db, principal(req).account, idField(req.params.id)));
     api.get('/preferences', req => readPreferences(db, principal(req).account));
     api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
+    api.get('/profile/setup',req=>readProfileSetup(db,principal(req).account,config));
+    api.patch('/profile/setup',{bodyLimit:1024},req=>advanceProfileSetup(db,principal(req),req.body,config));
+    api.post('/profile/sources',{bodyLimit:2048},async(req,reply)=>{
+      const p=principal(req);
+      await limit('profile:source:'+p.account,20);
+      return reply.code(201).send(await addProfileSource(db,p,req.body,config));
+    });
+    api.delete<Id>('/profile/sources/:id',async(req,reply)=>{
+      await deleteProfileSource(db,principal(req),idField(req.params.id));
+      return reply.code(204).send();
+    });
+    api.post('/profile/github/connect',async req=>{
+      const p=principal(req);
+      await limit('profile:github:'+p.account,12);
+      return startGithubProfile(db,p,config);
+    });
     api.get('/chat/recent',req=>recentChat(db,principal(req).account));
     api.post('/chat/topics/open',{bodyLimit:4096},async (req,reply)=>{
       const p=principal(req); await limit('topic:'+p.account,60);

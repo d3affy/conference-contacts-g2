@@ -11,7 +11,8 @@ import { rankPeople } from './ranking.ts';
 import { programmeTalks } from './luma-programs.ts';
 import type { Answer } from './personal.ts';
 import type { EventInfo } from './types.ts';
-import { readPublicEventPage } from './public-event-pages.ts';
+import { eventSectionExcerpts,eventSections,readPublicEventPage,readPublicEventSections } from './public-event-pages.ts';
+import type { EventSection } from './public-event-pages.ts';
 
 const sourceId={type:'string',description:'An S-number returned by an approved tool in this turn.'};
 const query={type:'string',description:'Public professional search terms. For X use an exact person or event name, without query operators.'};
@@ -23,12 +24,35 @@ const eventProviders=['luma','meetup','eventbrite','web'] as const;
 function tool(name:string,description:string,properties:Record<string,unknown>={},required=Object.keys(properties)):ResearchTool {
   return {name,description,inputSchema:{type:'object',properties,required,additionalProperties:false}};
 }
+const toolText=(description:string)=>({type:'string',description});
+export const eventSearchTool=tool('search_events',
+  'Find and verify public events when the user wants suggestions for which events to attend. Returns dated event listings with source IDs for further reading. Use search_programmes for a particular event the user already refers to, including when its name is approximate and they ask who to meet there. Use only public constraints and the goal expressly stated in the request. Never include private profile, contacts or calendar information in these arguments.',{
+    city:toolText('City name, without a country or neighbourhood. Use a conventional spelling, such as Berlin.'),
+    cities:{type:'array',items:{type:'string'},minItems:1,maxItems:2,description:'Use instead of city for a request spanning two cities.'},
+    format:{type:'string',enum:['event','meetup','conference','workshop','hackathon'],
+      description:'Use event for any format unless the user specifically asks for a narrower category.'},
+    topic:toolText('Short English topic required for the event itself, e.g. AI. Omit if there is no strict topic requirement.'),
+    goal:toolText('Short public English search terms for the user’s stated goal, e.g. crypto web3 startup investor pitch. A goal helps rank results. It is not a strict topic filter.'),
+    period:{type:'string',enum:['today','tomorrow','thisWeek','nextWeek','weekend'],
+      description:'Relative calendar period. Omit if no date is given or using from and through.'},
+    from:toolText('First date inclusive, YYYY-MM-DD. Use supplied todayUtc to resolve a specific weekday or other range.'),
+    through:toolText('Last date inclusive, YYYY-MM-DD. Omit for a single day.'),
+    after:toolText('Earliest local start time inclusive as HH:mm. For evening use 17:00.'),
+    before:toolText('Latest local start time inclusive as HH:mm.'),
+    provider:{type:'string',enum:['luma','meetup','eventbrite','organizer'],description:'Strict listing provider when requested.'},
+    free:{type:'boolean',description:'True when entry must be free.'},
+    attendance_mode:{type:'string',enum:['in_person','online','hybrid'],description:'Strict attendance mode when requested.'},
+    limit:{type:'integer',minimum:1,maximum:5,description:'Maximum number of distinct cards when the user specifies a count.'},
+    chat_title:toolText('When nameChat is true, give a 2 to 6 word title in the user’s language, under 64 characters.'),
+  },['format']);
 export const researchTools=[
   tool('search_web','Search live public sources using OpenAI Web Search. Returns public source IDs. Useful for a cold person, company, or a new event.',{query}),
   tool('search_exa','Search public professional and organizer pages with Exa. Prefer an exact name plus one public qualifier.',{query}),
-  tool('search_programmes','Find public event pages by name, topic, place or date. Luma is the default provider.',
+  tool('search_programmes','Locate the public programme or official listing for a particular event. Preserve the likely original full title when the user gives it translated or phonetically, then use the city and any date constraints. Keep the user’s networking goal and profile out of the query that identifies the event. Searches across public sites by default; set a provider to find a registration listing. Open the matching page to verify the edition and its published speakers, jury or organizers.',
     {query,provider:{type:'string',enum:eventProviders}},['query']),
-  tool('read_source','Read an observed public source. Use this to verify leads with actual text before citing them.',{source:sourceId}),
+  tool('read_source','Read an observed public source by ID. For an event question specify sections to read the relevant part of the programme. If a ticket listing lacks the answer, read the organizer’s programme next.',{
+    source:sourceId,sections:{type:'array',items:{type:'string',enum:eventSections},minItems:1,maxItems:3},
+  },['source']),
   tool('read_programme','Read a public Luma programme. Return named public speakers or featured guests with their source basis.',{source:sourceId}),
   tool('search_x','Search public X posts for the exact event or person, optionally narrowing to a known public handle. Original first-person posts can support attendance.',{query,handle:{type:'string'}},['query']),
   tool('read_x_post','Read an observed public X post or an X post URL explicitly supplied by the user.',{source:sourceId}),
@@ -37,6 +61,7 @@ export const researchTools=[
 
 export type ChatSource = ProviderHit & {
   id:string; channel:'web'|'x'|'luma'|'local'|'profile';
+  metadata?:boolean;
   lead?:boolean; author?:string; postKind?:XPost['kind']; attendance?:string;
 };
 type Result={status:'ok'|'empty'|'unavailable'|'policy_blocked';items:ChatSource[]};
@@ -104,12 +129,12 @@ export class ChatTools {
   mark(item:Omit<ChatSource,'id'>,separate=false) {
     const url=sourceUrl(item.url);
     if(!url) return;
-    const old=[...this.sources.values()].find(source=>source.url===url&&(!separate||source.text===item.text));
+    const old=[...this.sources.values()].find(source=>source.url===url&&source.metadata===item.metadata&&(!separate||source.text===item.text));
     if(old) {
       if (!item.lead && item.text && (old.lead || item.text.length>old.text.length)) Object.assign(old,item,{url});
       return old;
     }
-    if(this.sources.size>=32) return;
+    if(this.sources.size>=48) return;
     const source:ChatSource={...item,url,id:'S'+this.nextSource++};
     this.sources.set(source.id,source);
     return source;
@@ -125,20 +150,24 @@ export class ChatTools {
   invoke(name:string,value:unknown):Promise<Result> {
     if (!value||typeof value!=='object'||Array.isArray(value)||!this.catalog().some(entry=>entry.name===name)) return Promise.resolve(result('policy_blocked'));
     const args=value as Record<string,unknown>;
-    if(Object.keys(args).some(key=>!['query','source','handle'].includes(key)&&!(name==='search_programmes'&&key==='provider')))
+    if(Object.keys(args).some(key=>!['query','source','handle'].includes(key)&&!(name==='search_programmes'&&key==='provider')&&
+      !(name==='read_source'&&key==='sections')))
       return Promise.resolve(result('policy_blocked'));
-    const provider=args.provider===undefined?'luma':eventProviders.find(value=>value===args.provider);
-    if(!provider)return Promise.resolve(result('policy_blocked'));
+    const sections=Array.isArray(args.sections)?args.sections.filter((item):item is EventSection=>eventSections.includes(item)):[];
+    if(args.sections!==undefined&&(!Array.isArray(args.sections)||!sections.length||sections.length>3||args.sections.length!==sections.length))
+      return Promise.resolve(result('policy_blocked'));
+    const provider=eventProviders.find(value=>value===args.provider);
+    if(args.provider!==undefined&&!provider)return Promise.resolve(result('policy_blocked'));
     const q=publicQuery(args.query);
     const id=typeof args.source==='string' && /^S\d{1,2}$/.test(args.source)?args.source:'';
     const handle=typeof args.handle==='string' && /^@?[A-Za-z\d_]{1,15}$/.test(args.handle)?args.handle.replace(/^@/,''):'';
     if(!name.startsWith('search_')&&!this.sources.has(id)) return Promise.resolve(result('policy_blocked'));
-    const key=JSON.stringify([name,normalized(q),id,handle.toLowerCase(),provider]);
+    const key=JSON.stringify([name,normalized(q),id,handle.toLowerCase(),provider,sections]);
     const prior=this.cache.get(key);
     if(prior) return prior;
     if(this.cache.size>=8)return Promise.resolve(result('unavailable'));
     this.used.add(name);
-    const pending=this.execute(name,q,id,handle,provider).catch(()=>result('unavailable')).then(output=>{
+    const pending=this.execute(name,q,id,handle,provider,sections).catch(()=>result('unavailable')).then(output=>{
       if (output.status==='unavailable') this.unavailable.add(name);
       return output;
     });
@@ -146,7 +175,7 @@ export class ChatTools {
     return pending;
   }
 
-  private async execute(name:string,q:string,id:string,handle:string,provider:EventProvider):Promise<Result> {
+  private async execute(name:string,q:string,id:string,handle:string,provider:EventProvider|undefined,sections:EventSection[]):Promise<Result> {
     const source=this.sources.get(id);
     if(name==='search_web') {
       if(!q||!this.keys.openai)return result('unavailable');
@@ -174,6 +203,18 @@ export class ChatTools {
       return result(rows.length?'ok':'empty',rows);
     }
     if(!source)return result('policy_blocked');
+    if(name==='read_source'&&sections.length&&source.channel==='web') {
+      const luma=lumaUrl(source.url);
+      const signal=AbortSignal.timeout(Math.max(1,Math.min(7000,this.budget.deadline-Date.now())));
+      const selected=luma?await fetchLuma(luma,this.fetcher).then(page=>({url:luma,
+        excerpts:eventSectionExcerpts(page.description.map(line=>line.text),sections)})).catch(()=>undefined):
+        await readPublicEventSections(source.url,sections,signal,this.fetcher).catch(()=>undefined);
+      if(selected?.excerpts.length) {
+        const items=selected.excerpts.flatMap(text=>this.mark({url:selected.url,title:source.title,text,channel:'web'},true)??[]);
+        if(items.length)return result('ok',items);
+      }
+      return this.exa('',source,undefined,sections);
+    }
     if(name==='read_programme' || (name==='read_source'&&lumaUrl(source.url)))return this.programme(source);
     if(name==='lookup_professional_profile')return this.profile(source);
     if(name==='read_x_post') {
@@ -190,11 +231,11 @@ export class ChatTools {
     return fetched.items.length||!source.text?fetched:result('ok',[source]);
   }
 
-  private async exa(q:string,requested?:ChatSource,provider?:EventProvider) {
+  private async exa(q:string,requested?:ChatSource,provider?:EventProvider,sections:EventSection[]=[]) {
     if(!this.keys.exa)return result('unavailable');
     const read=!!requested;
     const response=await this.budget.call('exa',read?30_000:60_000,'exa-chat-public',async signal=>{
-      const wire=read?{urls:[requested.url],text:{maxCharacters:2800},highlights:true}:
+      const wire=read?{urls:[requested.url],text:{maxCharacters:sections.length?14000:2800},highlights:true}:
         {query:q,numResults:5,includeDomains:provider&&provider!=='web'?eventDomains[provider]:undefined,
           excludeDomains:provider==='web'?Object.values(eventDomains).flat():undefined,contents:{text:{maxCharacters:1800},highlights:true}};
       const res=await this.fetcher('https://api.exa.ai/'+(read?'contents':'search'),{method:'POST',redirect:'error',signal,
@@ -207,6 +248,10 @@ export class ChatTools {
       if(!url||requested&&new URL(url).origin!==new URL(requested.url).origin)return [];
       const highlight=Array.isArray(row.highlights)?row.highlights.find(value=>typeof value==='string'&&value.length>=65):undefined;
       const body=typeof row.text==='string'&&row.text.trim()?row.text:undefined;
+      if(read&&sections.length&&body) {
+        const excerpts=eventSectionExcerpts(body.split(/\n+/u).map(line=>tidy(line,1400)).filter(Boolean),sections);
+        if(excerpts.length)return excerpts.flatMap(text=>this.mark({url,title:requested.title,text,channel:'web'},true)??[]);
+      }
       const text=tidy(read?(body ?? highlight):(highlight ?? body),read?1850:750);
       const date=typeof row.publishedDate==='string'&&Number.isFinite(Date.parse(row.publishedDate))?row.publishedDate:undefined;
       return this.mark({url,title:tidy(row.title,170)||requested?.title||new URL(url).hostname,text,channel:'web',date,lead:!text})??[];
@@ -219,7 +264,7 @@ export class ChatTools {
     const url=lumaUrl(source.url);
     if(url) {
       this.used.add('read_programme');
-      await this.programme(source);
+      await this.programme(source,false);
       const event=this.programmes.get(url);
       return event?[{event,description:this.programmeDescriptions.get(url) ?? '',recommendations:this.recommendations.get(url)}]:[];
     }
@@ -228,7 +273,7 @@ export class ChatTools {
     return (await readPublicEventPage(source.url,zone,deadline,this.fetcher)).map(item=>({...item,recommendations:undefined}));
   }
 
-  private async programme(source:ChatSource) {
+  private async programme(source:ChatSource,returnSources=true) {
     const url=lumaUrl(source.url);
     if(!url)return result('policy_blocked');
     const page=await fetchLuma(url,this.fetcher);
@@ -248,6 +293,7 @@ export class ChatTools {
         excerpt:reference?.quote};
     });
     if(meetings.length||talks.length)this.recommendations.set(url,{meetings,talks});
+    if(!returnSources)return result('ok');
     const rows=selected.flatMap(person=>{
       const reference=person.sources.find(item=>lumaUrl(item.url)===url);
       const text=tidy(reference?.quote || [person.name,person.role,person.company].filter(Boolean).join(' · '),480);

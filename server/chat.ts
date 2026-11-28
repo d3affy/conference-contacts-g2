@@ -8,12 +8,13 @@ import { field,fields,idField,problem } from './input.ts';
 import { splitLookup } from './identity.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import { firstChatTitle } from './chat-title.ts';
+import { validTimezone } from './chat-context.ts';
 
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
 type Preferences = { about:string; goal:string; runtime:RuntimePreference };
 export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string; event_url?:string };
-export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean };
+export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean; timezone?:string };
 
 export function runtimeStatus() {
   const socket=process.env.BEFOREHI_CODEX_SOCKET;
@@ -25,8 +26,12 @@ export function runtimeStatus() {
 }
 
 export async function readPreferences(db:Queryable,owner:string) {
-  const row=(await db.query<Preferences>('SELECT about,goal,runtime FROM chat_preferences WHERE owner=$1',[owner])).rows[0];
-  return {...(row ?? {about:'',goal:'',runtime:'default'}),available:runtimeStatus()};
+  const {rows:[row]}=await db.query<Preferences&{source_about:string}>(`
+    SELECT COALESCE(p.about,'') AS about,COALESCE(p.goal,'') AS goal,COALESCE(p.runtime,'default') AS runtime,
+      COALESCE((SELECT left(string_agg(summary,' ' ORDER BY created_at,id),320)
+        FROM profile_sources WHERE owner=a.id AND summary<>''),'') AS source_about
+    FROM accounts a LEFT JOIN chat_preferences p ON p.owner=a.id WHERE a.id=$1`,[owner]);
+  return {...(row ?? {about:'',goal:'',runtime:'default' as const,source_about:''}),available:runtimeStatus()};
 }
 
 export async function savePreferences(db:Pool,p:Principal,value:unknown) {
@@ -43,7 +48,7 @@ export async function savePreferences(db:Pool,p:Principal,value:unknown) {
     if (!about&&!goal&&runtime==='default') await c.query('DELETE FROM chat_preferences WHERE owner=$1',[p.account]);
     else await c.query(`INSERT INTO chat_preferences(owner,about,goal,runtime) VALUES($1,$2,$3,$4)
       ON CONFLICT(owner) DO UPDATE SET about=excluded.about,goal=excluded.goal,runtime=excluded.runtime`,[p.account,about,goal,runtime]);
-    return {about,goal,runtime,available:old.available};
+    return {about,goal,runtime,source_about:old.source_about,available:old.available};
   });
 }
 
@@ -51,6 +56,8 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
   const body=fields(request);
   const message=field(body.message,800,'message');
   const key=field(body.client_request_id,100,'request key');
+  const timezone=validTimezone(body.timezone);
+  if(body.timezone!==undefined&&!timezone)throw problem(400,'Invalid time zone.');
   const thread=body.thread_id===undefined?undefined:idField(body.thread_id);
   const scope=fields(body.context ?? {});
   const requestedContext:ChatContext={
@@ -61,7 +68,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
   if (Object.values(requestedContext).filter(Boolean).length>1) throw problem(400,'Select one context for this turn.');
   return transaction(db,async c=>{
     await lockPrincipal(c,p);
-    return receipt(c,p.account,'chat',key,{thread,message,context:requestedContext},async()=>{
+    return receipt(c,p.account,'chat',key,{thread,message,context:requestedContext,timezone},async()=>{
       const threadId=thread ?? randomUUID();
       const inFlight=(await c.query<{count:number}>(`SELECT count(*)::int AS count FROM work_jobs
         WHERE owner=$1 AND kind='brief' AND input ? 'chat' AND input->>'topic_overview' IS DISTINCT FROM 'true'
@@ -112,7 +119,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
       }
       const id=randomUUID();
       const preference=(await readPreferences(c,p.account)).runtime as RuntimePreference;
-      const chat:ChatInput={message,context,runtime:preference,name_chat:!thread&&!connection||undefined};
+      const chat:ChatInput={message,context,runtime:preference,timezone,name_chat:!thread&&!connection||undefined};
       await c.query("INSERT INTO work_jobs(id,owner,connection_id,kind,input_key,input) VALUES($1,$2,$3,'brief',$4,$5)",
         [id,p.account,connection,'chat:'+key,{chat,name,organization,question:message,thread_id:threadId,channel:p.channel,external:true}]);
       return {thread_id:threadId,job_id:id,thread_title:title};

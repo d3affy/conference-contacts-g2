@@ -222,11 +222,12 @@ async function discoveredEventCards(c:PoolClient,job:WorkItem,search:NonNullable
         OR left(info->>'start',10) BETWEEN to_char($3::date-1,'YYYY-MM-DD') AND to_char($3::date+1,'YYYY-MM-DD')
         ORDER BY (id=$1) DESC,collected_at DESC NULLS LAST,id`,[observed.id,aliases,observed.start.slice(0,10)]);
     const same=seen.rows.find(row=>sameEventListing(row.info,observed));
-    const event=same?{...combineEventListings(same.id===observed.id?observed:same.info,
+    const stored=same?{...combineEventListings(same.id===observed.id?observed:same.info,
       same.id===observed.id?same.info:observed),id:same.id}:observed;
+    const event={...combineEventListings(observed,stored),id:stored.id};
     if(cards.some(card=>card.id===event.id))continue;
     await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
-      ON CONFLICT(id) DO UPDATE SET info=EXCLUDED.info`,[event.id,event]);
+      ON CONFLICT(id) DO UPDATE SET info=EXCLUDED.info`,[stored.id,stored]);
     const briefId=randomUUID();
     const detail=description.slice(0,420)||[event.name,event.detail,event.venue].filter(Boolean).join(' · ');
     const source=await ingestObservation({owner:job.owner},{url:observed.url,
@@ -244,7 +245,14 @@ async function discoveredEventCards(c:PoolClient,job:WorkItem,search:NonNullable
 function eventSearchDetail(search:NonNullable<ChatResearch['eventSearch']>,reason:string,russian:boolean) {
   const dates=new Intl.DateTimeFormat(russian?'ru':'en',{month:'long',day:'numeric',timeZone:'UTC'})
     .formatRange(new Date(search.from+'T00:00:00Z'),new Date(search.through+'T00:00:00Z'));
-  if(search.events.length)return russian?'Нашёл события на '+dates+'.':'I found these events for '+dates+'.';
+  const coverage=search.coverage&&search.coverage.length>1?search.coverage.map(item=>item.city+' — '+(russian?
+    {found:'есть подходящие события',no_match:'совпадений не подтверждено',unavailable:'поиск недоступен'}[item.status]:
+    {found:'matching events found',no_match:'no matches confirmed',unavailable:'search unavailable'}[item.status])).join('. ')+'.':'';
+  if(coverage)return [coverage,search.comment].filter(Boolean).join('\n\n');
+  if(search.events.length) {
+    const range=russian?'Нашёл события на '+dates+'.':'I found these events for '+dates+'.';
+    return search.comment?range+'\n\n'+search.comment:range;
+  }
   if(reason==='no_matching_events')return russian?'Не удалось подтвердить подходящие события на '+dates+'.':
     'I couldn’t verify any matching events for '+dates+'.';
   return russian?'Поиск событий сейчас недоступен. Попробуй ещё раз чуть позже.':'Event search is unavailable right now. Try again in a moment.';
@@ -264,7 +272,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const subject=[research.person,research.organization].filter(Boolean).join(' | ');
     const safeSubject=subject || research.title;
     const evidence:Evidence[]=[];
-    const evidenceBySource=new Map<string,string>();
+    const evidenceBySource=new Map<string,Set<string>>();
     const facts: NonNullable<Answer['facts']>=[];
     for(const item of research.facts) {
       const {source,quote,kind}=item;
@@ -274,15 +282,17 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       const predicate:Predicate=kind==='role'?'role_at':kind==='organization'?'organization_description':kind==='attendance'?'public_program':'public_statement';
       const ref=item.evidence ?? (await ingestObservation(scope,{url:source.url,issuer:label,excerpt:quote,observedAt,publishedOn:date},
         [{subject:safeSubject,predicate,value:quote,effectiveOn:date}],c)).evidence[0];
-      evidenceBySource.set(source.id,ref.id);
+      const citations=evidenceBySource.get(source.id) ?? new Set<string>();
+      citations.add(ref.id);
+      evidenceBySource.set(source.id,citations);
       if(evidence.some(old=>old.id===ref.id))continue;
       evidence.push(ref);
       facts.push({text:quote,evidence_id:ref.id,kind,date});
     }
     const clarifications={
       ambiguity:russian?'Кого ты имеешь в виду? Выбери человека из списка.':'Which person did you mean? Choose a match below.',
-      eventAmbiguity:russian?'Нашёл несколько событий с таким названием. Какое ты имеешь в виду?':
-        'I found multiple events with that name. Which one did you mean?',
+      eventAmbiguity:russian?'Под описание подходят несколько мероприятий. Какое ты имеешь в виду?':
+        'I found a few events that fit. Which one did you mean?',
       searchUnavailable:russian?'Внешний поиск сейчас недоступен для этого аккаунта. Можно открыть опубликованную программу или уточнить известный контекст.':
         'Public search is currently unavailable for this account. You can open a published programme or add known context.',
       provider:russian?'Источники сейчас не отвечают. Есть публичная ссылка, которую можно проверить?':
@@ -298,16 +308,21 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const events=research.eventSearch?await discoveredEventCards(c,job,research.eventSearch):undefined;
     const supported=research.reason==='observed'&&(facts.length>0||Boolean(events?.length));
     const reply=research.reply?.flatMap(({sources,...block})=>{
-      if(block.kind==='clarification'&&!sources.length)return [{...block,evidence_ids:[]}];
-      const ids=[...new Set(sources.map(source=>evidenceBySource.get(source)))];
-      return ids.length&&ids.every((item):item is string=>Boolean(item))?[{...block,evidence_ids:ids}]:[];
+      if((block.kind==='clarification'||block.kind==='unconfirmed')&&!sources.length)return [{...block,evidence_ids:[]}];
+      if(!sources.length||sources.some(source=>!evidenceBySource.has(source)))return [];
+      const ids=new Set(sources.flatMap(source=>[...(evidenceBySource.get(source) ?? [])]));
+      return [{...block,evidence_ids:[...ids]}];
     }) ?? [];
-    const detail=research.eventSearch?eventSearchDetail(research.eventSearch,research.reason,russian):
-      ambiguousEvent?clarifications.eventAmbiguity:ambiguous?clarifications.ambiguity:facts.length?(reply.length?reply:facts).map(f=>f.text).join('\n\n'):
+    if(reply.length&&research.eventSearch?.coverage&&research.eventSearch.coverage.length>1)
+      reply.push({kind:'clarification',text:eventSearchDetail({...research.eventSearch,comment:undefined},research.reason,russian),evidence_ids:[]});
+    const clarification=research.clarification&&/\p{Script=Cyrillic}/u.test(research.clarification)===russian?research.clarification:'';
+    const detail=ambiguousEvent?clarification||clarifications.eventAmbiguity:ambiguous?clarifications.ambiguity:
+      reply.length?reply.map(f=>f.text).join('\n\n'):research.eventSearch?eventSearchDetail(research.eventSearch,research.reason,russian):
+      facts.length?facts.map(f=>f.text).join('\n\n'):
       research.reason==='external_search_unavailable'?clarifications.searchUnavailable:
       research.reason==='scope_required'?clarifications.scope:
       research.reason==='identity_hint_needed'?clarifications.identity:
-      research.reason==='provider_unavailable'?clarifications.provider:clarifications.unknown;
+      clarification||(research.reason==='provider_unavailable'?clarifications.provider:clarifications.unknown);
     const title=ambiguous?(russian?'Уточни человека':'Choose a person'):research.title;
     const event=ambiguous?undefined:research.event;
     if(event)await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
@@ -316,8 +331,10 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const answer:Answer={answer_id:id,outcome:ambiguous||ambiguousEvent?'ambiguous':supported?'supported':'partial',
       hud:(reply[0]?.text ?? facts[0]?.text ?? detail).replace(/\s+/g,' ').slice(0,100),
       detail,evidence,missing:ambiguous?['identity']:supported?[]:[research.reason],
-      reply:events?.length?undefined:facts.length?reply:[{kind:'clarification',text:detail,evidence_ids:[]}],
+      reply:reply.length?reply:events?.length?undefined:[{kind:'clarification',text:detail,evidence_ids:[]}],
       followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,events,
+      focus:research.focus?{event:research.focus.event,person:research.focus.person?{
+        ...research.focus.person,brief_id:research.focus.person.brief_id??id}:undefined}:undefined,
       event_links:research.eventSearch?.links,event_choices:research.eventChoices,
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,contact:research.contact,

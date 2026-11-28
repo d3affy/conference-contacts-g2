@@ -1,7 +1,7 @@
 export const followupIntents=['overview','conversation','current_work','projects','fit','intro','people','talks','logistics','details'] as const;
 export type FollowupIntent=typeof followupIntents[number];
 export type Followup={text:string;intent:FollowupIntent};
-export type ChatReply={kind:'fact'|'advice'|'clarification';text:string;evidence_ids:string[]};
+export type ChatReply={kind:'fact'|'advice'|'clarification'|'unconfirmed';text:string;evidence_ids:string[]};
 
 const intentPatterns:readonly [FollowupIntent,RegExp][]=[
   ['conversation',/\b(?:what (?:should|could|can) (?:i|we) ask|what to ask|conversation starters?|break the ice|what (?:should|could|can) (?:i|we) talk about|questions? (?:to ask|for the speaker))\b|о ч[её]м (?:его |её |их |с ним |с ней )?(?:спросить|поговорить)|что (?:мне )?(?:спросить|узнать у)|с чего начать разговор|вопросы для разговора|какие вопросы задать/iu],

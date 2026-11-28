@@ -163,6 +163,34 @@ small { display: block; color: var(--hint); line-height: 1.25; margin-top: 4px; 
 .bottom-sheet .form small { margin:0; }
 .bottom-sheet-status { margin:0; color:var(--hint); font-size:.875rem; overflow-wrap:anywhere; }
 .bottom-sheet-error { color:var(--error); }
+.setup-shell { padding-block-end:max(16px, env(safe-area-inset-bottom)); }
+.onboarding { display:grid; gap:12px; padding-block-start:clamp(12px,4vh,34px); }
+.onboarding .page-heading { margin-block-end:6px; }
+.setup-options { display:grid; gap:8px; }
+.panel > .setup-options { padding:8px; }
+.setup-option { display:grid; grid-template-columns:22px minmax(0,1fr) 16px; align-items:center; gap:12px;
+  min-height:58px; width:100%; padding:9px 13px; border:1px solid var(--stroke); border-radius:13px;
+  background:var(--panel); color:var(--ink); text-align:start; }
+.setup-option strong, .setup-option small { display:block; line-height:1.25; overflow-wrap:anywhere; }
+.setup-option small { margin-block-start:4px; color:var(--hint); font-size:.81rem; }
+.setup-option > .inline-icon { color:var(--link); }
+.setup-option > .inline-icon:last-child { width:16px; color:var(--hint); }
+.setup-option:active { background:color-mix(in srgb,var(--accent) 8%,var(--panel)); }
+.setup-summary { display:flex; justify-content:space-between; align-items:start; gap:8px; padding:12px;
+  border-radius:13px; background:var(--panel); }
+.setup-summary > div { min-width:0; }
+.setup-summary p, .setup-goals p, .setup-note p, .setup-sync, .source-paste-hint { margin:0; color:var(--hint); font-size:.85rem; }
+.setup-summary p { margin-block-start:5px; overflow-wrap:anywhere; }
+.setup-goals > div { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; margin-block-start:5px; }
+.setup-goals .button { font-family:inherit; font-size:.78rem; min-height:44px; padding-inline:4px; }
+.setup-note { display:grid; gap:6px; }
+.setup-note .chat-controls { position:relative; z-index:0; inset:auto; transform:none; width:100%; padding:0; }
+.setup-note .composer-action { width:auto; }
+.setup-footer { position:sticky; z-index:1; inset-block-end:0; padding-block:6px max(6px,env(safe-area-inset-bottom)); background:var(--body); }
+.setup-footer .button { min-height:48px; }
+.source-paste { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:stretch; gap:8px; }
+.source-paste input { min-width:0; width:100%; }
+.source-paste .button { min-width:65px; font-family:inherit; }
 .source-event-row { display:flex; align-items:center; }
 .source-event-row + .source-event-row { border-top:1px solid var(--stroke); }
 .source-event-row .row { flex:1; min-width:0; padding-inline:0 8px; }

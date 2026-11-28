@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { load } from 'cheerio';
 import type { Candidate, EventInfo } from './types.ts';
 import { lumaUrl } from './event-links.ts';
+import { publishedAttendanceMode,publishedEventPrice } from './event-attributes.ts';
 export { lumaUrl } from './event-links.ts';
 
 export const cleanText = (value: unknown) => typeof value === 'string' ? value.replace(/\u200b/g,'').replace(/\s+/g,' ').trim() : '';
@@ -88,8 +89,12 @@ export function parseLumaPage(html: string, url: string) {
   const organizer=cleanText(Array.isArray(d.hosts)?d.hosts[0]?.name:undefined);
   const geo=e.geo_address_info;
   const venue=e.geo_address_visibility==='public'?cleanText(geo?.place_name||geo?.short_address||geo?.address):'';
+  const summary=cleanText(e.description);
+  const tickets:Array<{price?:{cents?:unknown};price_cents?:unknown}|null>=Array.isArray(d.ticket_types)?d.ticket_types:[];
   const event: EventInfo = {id:e.api_id,name:cleanText(e.name),url:lumaUrl(url),start,end:cleanText(e.end_at),city,timezone,
-    detail:[day,city].filter(Boolean).join(' · '),organizer:organizer||undefined,venue:venue||undefined,source:'luma'};
+    detail:[day,city].filter(Boolean).join(' · '),organizer:organizer||undefined,venue:venue||undefined,source:'luma',
+    price:publishedEventPrice(e.is_free,tickets.map(ticket=>ticket?.price?.cents??ticket?.price_cents),summary),
+    attendance_mode:publishedAttendanceMode(cleanText(e.location_type??e.event_type),Boolean(city),Boolean(e.virtual_info?.platform),summary)};
   const people = new Map<string,Candidate>();
   for (const [list,attendance] of [[d.hosts,'host'],[d.featured_guests,'featured']] as const) {
     for (const p of (Array.isArray(list) ? list : []) as Profile[]) {
@@ -114,6 +119,9 @@ export function parseLumaPage(html: string, url: string) {
     });
   const enriched = enrichListedProfiles([...people.values()], description, event.url);
   const lines = description.map(line => line.text);
+  event.price??=publishedEventPrice(e.is_free,[],lines.join(' '));
+  event.attendance_mode=publishedAttendanceMode(cleanText(e.location_type??e.event_type),Boolean(city),
+    Boolean(e.virtual_info?.platform),lines.join(' '))??event.attendance_mode;
   let group = '', slot = '';
   for (const line of lines) {
     if (enriched.has(line)) continue;
