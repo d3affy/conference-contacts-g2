@@ -1297,15 +1297,18 @@ test('Telegram rejects expiry, tampering and replay, and does not cache an authe
   assert.equal((await request('POST', '/auth/telegram', null, { initData: valid })).statusCode, 401);
 });
 
-test('pairing is atomically claimed, bookmarks are idempotent, and a second tenant cannot read them', enabled, async () => {
+test('pairing returns a link token, is atomically claimed, and protects tenant data', enabled, async () => {
   const [a, b, installed] = await Promise.all([telegram(201), telegram(202), api.inject({ method: 'POST', url: '/api/sessions' })]);
   const g2 = installed.json().token;
   const started = await request('POST', '/pairings', g2);
   assert.equal(started.statusCode, 201, started.body);
-  const { code, pairing_id } = started.json();
-  const results = await Promise.all([a, b].map(token => request('POST', '/pairings/confirm', token, { code })));
+  const { code, link_token, pairing_id } = started.json();
+  assert.match(link_token, /^[A-Za-z0-9_-]{20,}$/);
+  assert.match(code, /^\d{8}$/);
+  const results = await Promise.all([request('POST','/pairings/confirm',a,{link_token}),request('POST','/pairings/confirm',b,{code})]);
   assert.deepEqual(results.map(r => r.statusCode).sort(), [200, 409]);
   const [, owner, other] = results[0].statusCode === 200 ? [0, a, b] : [1, b, a];
+  assert.equal((await request('POST', '/pairings/confirm', owner, { link_token })).statusCode, 200);
   assert.equal((await request('GET', '/pairings/' + pairing_id, g2)).json().status, 'linked');
 
   const account = (await db.query('SELECT account_id FROM telegram_sessions WHERE token_hash=$1', [digest(owner)])).rows[0].account_id;
@@ -1322,6 +1325,47 @@ test('pairing is atomically claimed, bookmarks are idempotent, and a second tena
   assert.equal(pinned.statusCode, 200);
   assert.equal((await request('PATCH', '/bookmarks/' + saved.json().bookmark_id, g2, { pinned: false }, { 'if-match': '"1"' })).statusCode, 412);
   assert.equal((await request('GET', '/bookmarks', g2)).json().items[0].pinned, true);
+});
+
+test('pairing rejects invalid, expired, and superseded link tokens', enabled, async () => {
+  const owner = await telegram(203);
+  const installed = (await api.inject({ method: 'POST', url: '/api/sessions' })).json();
+  const first = await request('POST', '/pairings', installed.token);
+  assert.equal(first.statusCode, 201, first.body);
+  const firstPair = first.json();
+  const resumed=await request('POST','/pairings',installed.token,{resume:true});
+  assert.equal(resumed.json().link_token,firstPair.link_token);
+  assert.equal(resumed.json().code,firstPair.code);
+  assert.equal((await request('POST', '/pairings/confirm', owner, { link_token: 'not-a-real-token' })).statusCode, 400);
+  const forged=firstPair.link_token.slice(0,33)+'_'.repeat(22);
+  assert.equal((await request('POST', '/pairings/confirm', owner, {link_token:forged})).statusCode,400);
+
+  const second = await request('POST', '/pairings', installed.token);
+  assert.equal(second.statusCode, 201, second.body);
+  assert.equal((await request('POST', '/pairings/confirm', owner, { link_token: firstPair.link_token })).statusCode, 404);
+  await db.query('UPDATE pairings SET expires_at=now()-interval \'1 second\' WHERE id=$1', [second.json().pairing_id]);
+  const expired = await request('POST', '/pairings/confirm', owner, { link_token: second.json().link_token });
+  assert.equal(expired.statusCode, 410, expired.body);
+});
+
+test('pairing requires legacy selection when the installation already has work', enabled, async () => {
+  const owner = await telegram(204);
+  const installed = (await api.inject({ method: 'POST', url: '/api/sessions' })).json();
+  await request('GET','/session',installed.token);
+  const existing=(await db.query('SELECT account_id FROM account_installations ai JOIN installations i ON i.id=ai.installation_id WHERE i.token_hash=$1',[digest(installed.token)])).rows[0].account_id;
+  const brief = randomUUID();
+  await db.query("INSERT INTO briefs(id,owner,subject,title,answer) VALUES($1,$2,'legacy','Legacy',$3)", [brief, existing,
+    { answer_id: brief, outcome: 'partial', hud: 'Legacy', detail: 'Existing work', evidence: [], missing: [] }]);
+
+  const started = await request('POST', '/pairings', installed.token);
+  assert.equal(started.statusCode, 201, started.body);
+  const confirmed = await request('POST', '/pairings/confirm', owner, { link_token: started.json().link_token });
+  assert.equal(confirmed.statusCode, 409, confirmed.body);
+  assert.equal(confirmed.json().status, 'legacy_selection_required');
+  assert.ok(confirmed.json().snapshot.briefs >= 1);
+  const resumed=await request('POST','/pairings',installed.token,{resume:true});
+  assert.equal(resumed.json().status,'legacy_selection_required');
+  assert.equal(resumed.json().snapshot.revision,confirmed.json().snapshot.revision);
 });
 
 test('webhook accepts only the secret and sends one start button to the test owner', enabled, async () => {

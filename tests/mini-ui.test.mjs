@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyTheme,keyboardLayout } from '../src/mini-ui.ts';
+import { launchTicket,pairingLink } from '../src/telegram-pairing.ts';
+
+test('a pairing link round-trips the complete ticket through Telegram startapp',()=>{
+  const ticket='0123456789abcdef'.repeat(2)+'_'+'_-'.repeat(11);
+  const link='https://t.me/BeforeHiBot?startapp=pair_'+ticket;
+  assert.equal(pairingLink({link_token:ticket,telegram_url:link},''),link);
+  assert.equal(pairingLink({link_token:ticket,telegram_url:'https://example.com/?startapp=pair_'+ticket},'@BeforeHiBot'),link);
+  assert.equal(launchTicket(new URLSearchParams({start_param:new URL(link).searchParams.get('startapp')}).toString()),ticket);
+  assert.equal(launchTicket('start_param=settings_glasses'),'');
+  assert.equal(launchTicket('start_param=pair_12345678'),'');
+});
 
 test('the keyboard is detected whether it covers the page or resizes the WebView', () => {
   assert.deepEqual(keyboardLayout(720,720,{height:390,offsetTop:22,scale:1},true),

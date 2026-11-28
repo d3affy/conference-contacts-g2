@@ -16,13 +16,8 @@ const externalAllocation = 9_000_000;
 
 export async function paidOwner(db:Pool,owner:string) {
   if(process.env.BEFOREHI_PAID!=='1')return false;
-  return Boolean((await db.query('SELECT 1 FROM accounts WHERE id=$1 AND telegram_user_id IS NOT NULL',[owner])).rowCount);
-}
-
-export async function paidInstallation(db:Pool,installation:string) {
-  if(process.env.BEFOREHI_PAID!=='1')return false;
-  return Boolean((await db.query(`SELECT 1 FROM account_installations i JOIN accounts a ON a.id=i.account_id
-    WHERE i.installation_id=$1 AND a.telegram_user_id IS NOT NULL`,[installation])).rowCount);
+  return Boolean((await db.query(`SELECT 1 FROM accounts a WHERE a.id=$1 AND
+    (a.telegram_user_id IS NOT NULL OR EXISTS (SELECT 1 FROM account_installations i WHERE i.account_id=a.id))`,[owner])).rowCount);
 }
 
 export async function reserve(db: Pool, run: string, phase: Phase, provider: Provider, id: string, maximum: number, tariff: string,

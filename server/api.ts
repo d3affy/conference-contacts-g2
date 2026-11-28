@@ -10,7 +10,6 @@ import { beforehiConfig } from './config.ts';
 import type { BeforehiConfig } from './config.ts';
 import { structuredLog } from './logs.ts';
 import { serveBuild } from './static.ts';
-import { paidInstallation,paidOwner } from './budget.ts';
 
 const defaults = { saved:false, met:false, note:'', recipient:'' };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -55,10 +54,9 @@ export async function buildApi(db:Pool, stt=meteredStt(db), config: BeforehiConf
   });
   if (process.env.BEFOREHI_DIST) serveBuild(app,process.env.BEFOREHI_DIST);
   async function quota(key:string,limit:number) { if (!await allowUsage(db,key,limit)) throw problem(429,'Hourly limit reached. Try later.'); }
-  async function transcribe(body:unknown,scope:string,linked:()=>Promise<boolean>) {
+  async function transcribe(body:unknown,scope:string) {
     try {
       if (!Buffer.isBuffer(body)||!validWav(body)) throw problem(400,'Expected mono 16 kHz PCM WAV, up to one minute.');
-      if (process.env.BEFOREHI_PAID==='1'&&!await linked()) throw problem(403,'Link Telegram before using live voice.');
       await quota('voice:'+scope,30); await quota('all:voice',300);
       try { const text=await stt(body); if(!text.trim())throw Error(); return {text}; }
       catch { throw problem(503,'Transcription unavailable. Type or try again.'); }
@@ -66,7 +64,7 @@ export async function buildApi(db:Pool, stt=meteredStt(db), config: BeforehiConf
   }
   app.post('/api/sessions',async(req,reply)=>{ await quota('install:'+digest(req.ip),30); reply.code(201); return install(db); });
   await app.register(async v1 => beforehiApi(v1,db,config,
-    (audio,account)=>transcribe(audio,'account:'+account,()=>paidOwner(db,account))),{prefix:'/api/v1'});
+    (audio,account)=>transcribe(audio,'account:'+account)),{prefix:'/api/v1'});
   await app.register(async api=>{
     api.decorateRequest('owner','');
     const owner=(r:unknown)=>(r as {owner:string}).owner;
@@ -79,7 +77,7 @@ export async function buildApi(db:Pool, stt=meteredStt(db), config: BeforehiConf
     });
     api.get('/profile',async(req)=>({text:(await db.query('SELECT profile FROM installations WHERE id=$1',[owner(req)])).rows[0].profile}));
     api.put('/profile',async(req)=>{const text=textBody(req.body,1600); await db.query('UPDATE installations SET profile=$2 WHERE id=$1',[owner(req),text]); return {text};});
-    api.post('/transcriptions',req=>transcribe(req.body,owner(req),()=>paidInstallation(db,owner(req))));
+    api.post('/transcriptions',req=>transcribe(req.body,owner(req)));
     api.post('/searches',async(req,reply)=>{
       const options = req.body as { eventId?: unknown; mode?: unknown } | null;
       const mode = options?.mode ?? 'match';

@@ -24,7 +24,7 @@ For a pilot, set `BEFOREHI_MEMORY_ACCOUNTS` to comma-separated test account UUID
 
 ## Mini App research
 
-Set `BEFOREHI_ORIGIN` to the public HTTPS origin and configure the Telegram bot token, webhook secret and Mini App menu. Build with the public `VITE_API_BASE_URL` and `VITE_TELEGRAM_BOT_USERNAME`. With PostgreSQL migrated, the worker can research free-form messages for linked Telegram accounts when `BEFOREHI_PAID=1`. Configure `OPENAI_API_KEY` for Terra 6.1 and hosted Web Search, `EXA_API_KEY` for public searches and source excerpts, and `GETXAPI_API_KEY` for public X. The licensed People Data Labs lookup also requires `PDL_API_KEY` and the contracted cost per match in `BEFOREHI_PDL_MICRO_USD`.
+Set `BEFOREHI_ORIGIN` to the public HTTPS origin and configure the Telegram bot token, webhook secret and Mini App menu. Build with the public `VITE_API_BASE_URL` and `VITE_TELEGRAM_BOT_USERNAME`. With PostgreSQL migrated, the worker can research free-form messages for authenticated Telegram users and G2 installations when `BEFOREHI_PAID=1`. Configure `OPENAI_API_KEY` for Terra 6.1 and hosted Web Search, `EXA_API_KEY` for public searches and source excerpts, and `GETXAPI_API_KEY` for public X. The licensed People Data Labs lookup also requires `PDL_API_KEY` and the contracted cost per match in `BEFOREHI_PDL_MICRO_USD`.
 
 `BEFOREHI_RESEARCH_RUNTIME=responses` defaults to the direct Responses loop. For Codex, set it to `codex` and set `BEFOREHI_CODEX_SOCKET=/run/beforehi-agent/runner.sock`. Both use the application tool registry, the same validation and one spend ledger. The Mini App setting overrides the deployment default. Codex may hand the turn to Responses when its runner fails. The chat shows the runtime that answered.
 

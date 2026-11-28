@@ -151,6 +151,29 @@ test('the native hold-release gesture opens the microphone only on the live home
   assert.deepEqual(control,[true,false]);assert.equal(actions.at(-1)[0],'events');
 });
 
+test('BeforeHi on the lenses selects the tapped result and receives hold-to-speak while the directory is open',async()=>{
+  let event,redraw,page;
+  const control=[],actions=[];
+  const view={demo:false,mode:'people',person:{id:'directory-contact',socials:{}},beforehi:{active:true,title:'Berlin meetups',
+    info:'Two matches for your goal.',busy:'',error:'',badge:'',voice:'',
+    rows:[{id:'first',label:'Pitch night'},{id:'second',label:'Meetup'}]}};
+  redraw=await connectHud({
+    audioControl:async open=>{control.push(open);return true;},
+    createStartUpPageContainer:async p=>{page=p;return 0;},rebuildPageContainer:async()=>true,onEvenHubEvent:cb=>{event=cb;},
+  },()=>view,(action,id,value)=>{
+    actions.push([action,id,value]);
+    if(action==='bh-voice'){view.beforehi.voice=value;void redraw?.();}
+  },()=>{},async wav=>{assert.ok(validWav(Buffer.from(wav)));return 'Сохрани первый';});
+  assert.deepEqual(page.listObject[0].itemContainer.itemName,['Pitch night','Meetup']);
+  assert.ok(page.textObject.some(row=>row.content.includes('Two matches')));
+  event({listEvent:{eventType:G.CLICK_EVENT,currentSelectItemIndex:1}});
+  assert.deepEqual(actions.at(-1).slice(0,2),['bh-select','second']);
+  event({sysEvent:{eventType:G.LONG_PRESS_EVENT}});await flush();
+  event({audioEvent:{audioPcm:new Uint8Array(3200)}});event({sysEvent:{eventType:G.LONG_PRESS_RELEASE_EVENT}});await flush();
+  assert.deepEqual(control,[true,false]);
+  assert.deepEqual(actions.at(-1),['bh-question',undefined,'Сохрани первый']);
+});
+
 test('the glasses submit the transcript as edited in the phone companion', async () => {
   let listener;
   let submitted;

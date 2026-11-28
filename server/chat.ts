@@ -38,8 +38,8 @@ export async function readPreferences(db:Queryable,owner:string) {
 }
 
 export async function savePreferences(db:Pool,p:Principal,value:unknown) {
-  telegramOnly(p);
   const body=fields(value);
+  if(body.runtime!==undefined)telegramOnly(p);
   const valueOrEmpty=(v:unknown,label:string) => typeof v==='string' && !v.trim() ? '' : field(v,320,label);
   return transaction(db,async c=>{
     await lockPrincipal(c,p);

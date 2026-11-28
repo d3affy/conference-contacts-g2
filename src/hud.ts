@@ -6,6 +6,7 @@ import {
 import { getTextWidth, pxTruncate } from '@evenrealities/pretext';
 import type { Act, PhoneView } from './view';
 import { createVoiceCapture } from './voice';
+import { lensTextPages } from './glasses-navigation.ts';
 import { attendanceLabel, contactEvidence, contactOpener, criterionLabel, meetingPlace } from './contact-context';
 import { cardArtwork, cardArtSize, renderCardArtwork, socialLabels, type CardArtwork } from './hud-card-art';
 
@@ -53,7 +54,7 @@ function homeRows(view: PhoneView) {
     return { id: event.id, label: hudCopy(event.name, 528 - suffix.length * 12) + suffix };
   });
   if (view.canResumeSearch) rows.unshift({ id: '', label: 'Resume search' });
-  if (view.beforehi) rows.unshift({id:'__beforehi',label:'BeforeHi · meetings & Telegram'});
+  if (view.beforehi) rows.unshift({id:'__beforehi',label:'BeforeHi · Chat, Saved & Upcoming'});
   return rows;
 }
 
@@ -75,17 +76,19 @@ function locationBox(label: string) {
   });
 }
 
-function listPage(title: string, labels: string[], hint: string): HudFrame {
+function listPage(title: string, labels: string[], hint: string, preview=''): HudFrame {
+  const top=preview?137:44;
   const list = new ListContainerProperty({
-    containerID: 2, containerName: 'choices', xPosition: 12, yPosition: 44,
-    width: 552, height: 198, isEventCapture: 1,
+    containerID: 2, containerName: 'choices', xPosition: 12, yPosition: top,
+    width: 552, height: 242-top, isEventCapture: 1,
     itemContainer: new ListItemContainerProperty({
       itemCount: labels.length, itemWidth: 540, itemName: labels, isItemSelectBorderEn: 1,
     }),
   });
   return { page: new CreateStartUpPageContainer({
-    containerTotalNum: 3, listObject: [list],
-    textObject: [line(1, 4, 39, hudCopy(title, 552)), line(3, 247, 37, hint, { textColor: brightness.secondary })],
+    containerTotalNum: preview?4:3, listObject: [list],
+    textObject: [line(1, 4, 39, hudCopy(title, 552)), ...(preview?[line(4,43,93,preview)]:[]),
+      line(3, 247, 37, hudCopy(hint,552), { textColor: brightness.secondary })],
   }) };
 }
 
@@ -95,8 +98,9 @@ function textPage(lines: TextContainerProperty[]): HudFrame {
 
 function actions(view: PhoneView) {
   return [
-    { id: 'meet', label: view.met ? 'Unmark as met' : 'Mark as met' },
-    { id: 'notes', label: 'Add a note' },
+    ...(view.beforehi?[{id:'shared-brief',label:'Open Brief & meeting status'},{id:'shared-notes',label:'Personal notes'},
+      ...(!view.saved?[{id:'save-contact',label:'Save directory contact'}]:[])]:[
+      {id:'meet',label:view.met?'Unmark as met':'Mark as met'},{id:'notes',label:'Add a note'}]),
     ...(view.person?.socials.telegram || (!view.demo && view.events.some(e=>e.id===view.eventId && e.shareUrl)) ? [{ id: 'telegram', label: 'Telegram draft' }] : []),
     ...(view.people?.length > 1 ? [{ id: 'browse', label: view.mode === 'saved' ? 'Browse saved contacts'
       : view.demo ? 'Browse attendees' : view.results?.mode === 'browse' ? 'Browse profiles' : 'Browse matches' }] : []),
@@ -146,10 +150,11 @@ function pageFor(view: PhoneView, screen: Screen, peoplePage = 0): HudFrame {
   const beforehi=view.beforehi;
   if(beforehi?.active) {
     if(!beforehi.busy&&!beforehi.error&&!beforehi.voice&&beforehi.rows.length) return listPage(beforehi.title,
-      beforehi.rows.map(row=>hudCopy(row.label,520)),beforehi.pairing?.code ? 'Double-tap to go back' : 'Tap to open · Double-tap to go back');
+      beforehi.rows.map(row=>hudCopy(row.label,520)),beforehi.badge||beforehi.hint||'Tap to select · Hold to speak · Double-tap back',
+      lensTextPages(beforehi.info)[0]);
     const copy=beforehi.busy||beforehi.voice||beforehi.error||beforehi.pairing?.code||beforehi.info;
-    const hint=beforehi.badge||(beforehi.brief&&!beforehi.saved&&beforehi.brief.answer.outcome!=='unavailable'
-      ? 'Tap to save · Hold to ask' : beforehi.pairing?.code ? 'Enter in Telegram · Settings' : 'Hold to ask · Double-tap to go back');
+    const hint=beforehi.error?'Tap to reload · Double-tap to go back':
+      beforehi.badge||beforehi.hint||'Hold to speak · Double-tap to go back';
     return textPage([line(1,15,48,hudCopy(beforehi.title,550),{isEventCapture:1}),
       line(2,74,118,hudCopy(copy,552,3)),line(3,225,52,hudCopy(hint,550,2),{textColor:brightness.secondary})]);
   }
@@ -275,7 +280,7 @@ function pageFor(view: PhoneView, screen: Screen, peoplePage = 0): HudFrame {
   const identity = [p.role, p.company].filter(Boolean).join(' at ');
   const location = place?.value || attendance;
   const identityWidth = location ? 326 : 548;
-  const tapHint = !view.saved ? 'Tap to save contact'
+  const tapHint = view.beforehi?'Tap for Brief & contact actions':!view.saved ? 'Tap to save contact'
     : status ? 'Tap for contact actions' : view.met ? 'Met · Tap for contact actions' : 'Saved · Tap for contact actions';
   const opener = hudCopy(contactOpener(p), 548, 2);
   const browseHint = view.mode === 'people' && view.results?.mode === 'browse';
@@ -344,7 +349,7 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
       while (pending) {
         pending = false;
         const view = getView();
-        if (view.mode!=='events' && capture.isActive()) cancelVoice();
+        if (!view.beforehi?.active && view.mode!=='events' && capture.isActive()) cancelVoice();
         if (Boolean(view.agendaOpen) !== showingAgenda) {
           showingAgenda = Boolean(view.agendaOpen);
           if (showingAgenda) peoplePage = 0;
@@ -423,9 +428,11 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
       if(gesture===Gesture.DOUBLE_CLICK_EVENT) {cancelVoice();act('bh-back');return;}
       if(gesture===Gesture.LONG_PRESS_EVENT&&!bh.busy&&transcribe) {++voiceSequence;capture.start();return;}
       if(gesture===Gesture.CLICK_EVENT&&!bh.busy) {
+        if(bh.error){act('bh-select','retry-screen');return;}
+        if(bh.voice)return;
+        if(!event.listEvent)return;
         const row=bh.rows[selectedIndex(event.listEvent,bh.rows.map(item=>hudCopy(item.label,520)))];
         if(row) act('bh-select',row.id);
-        else if(bh.brief&&!bh.saved&&bh.brief.answer.outcome!=='unavailable') act('bh-save');
       }
       return;
     }
@@ -514,6 +521,9 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
         return;
       }
       switch (actions(view)[index].id) {
+        case 'shared-brief': open('card'); act('bh-person',id,view.eventId); break;
+        case 'shared-notes': open('card'); act('bh-person-notes',id,view.eventId); break;
+        case 'save-contact': open('card'); act('save',id); break;
         case 'meet': open('card'); act(view.met ? 'unmeet' : 'meet', id); break;
         case 'notes': open('notes'); break;
         case 'telegram': open('card'); act('telegram', id); break;
@@ -545,7 +555,7 @@ export async function connectHud(bridge: EvenAppBridge, getView: () => PhoneView
         } else if (!view.person && view.mode === 'saved' && view.undoRemoval) {
           act('restore-saved', view.undoRemoval.id);
         } else if (view.person && !view.savingContact) {
-          if (view.saved) open('actions');
+          if (view.beforehi || view.saved) open('actions');
           else act('save', view.person.id);
         }
         break;

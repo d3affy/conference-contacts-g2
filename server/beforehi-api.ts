@@ -136,8 +136,11 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.post('/pairings', async (req, reply) => {
       const p = principal(req);
       await limit('pairing:start:' + p.account, 10);
-      const result = await startPairing(db, p, pairingSecret());
-      return reply.code(201).send(result);
+      const result = await startPairing(db, p, pairingSecret(),fields(req.body??{}).resume===true);
+      const username = (config.botUsername ?? '').replace(/^@/, '');
+      const telegram_url = /^[a-z0-9_]{5,32}$/i.test(username)
+        ? `https://t.me/${username}?startapp=pair_${result.link_token}` : undefined;
+      return reply.code(201).send(telegram_url ? {...result, telegram_url} : result);
     });
     api.post('/pairings/confirm', {bodyLimit: 1024}, async (req, reply) => {
       const p = principal(req);
@@ -145,7 +148,9 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       const bucket = Math.floor(Date.now() / 300_000);
       await limit('pairing:attempt:' + p.account + ':' + bucket, 5);
       await limit('pairing:attempt-ip:' + digest(req.ip) + ':' + bucket, 20);
-      const result = await confirmPairing(db, p, field(fields(req.body).code, 8, 'link code'), pairingSecret());
+      const body = fields(req.body);
+      const credential = typeof body.link_token === 'string' ? body.link_token : field(body.code, 8, 'link code');
+      const result = await confirmPairing(db, p, credential, pairingSecret(), typeof body.link_token === 'string' ? 'link_token' : 'code');
       return reply.code(result.status === 'linked' ? 200 : 409).send(result);
     });
     api.get<Id>('/pairings/:id', req => pairingStatus(db, principal(req), idField(req.params.id)));
@@ -159,6 +164,14 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     });
 
     api.get<Id>('/briefs/:id', req => briefView(db, principal(req).account, idField(req.params.id)));
+    api.get<Id>('/briefs/:id/bookmark', async req => {
+      const owner=principal(req).account;
+      const brief=await briefView(db,owner,idField(req.params.id));
+      const {rows}=await db.query(`SELECT id,brief_id,pinned,upcoming,version FROM bookmarks
+        WHERE owner=$1 AND (brief_id=$2 OR event_id=$3) ORDER BY (brief_id=$2) DESC LIMIT 1`,
+        [owner,brief.id,brief.answer.event?.id ?? null]);
+      return {bookmark:rows[0] ?? null};
+    });
     api.get('/preferences', req => readPreferences(db, principal(req).account));
     api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
     api.get('/profile/setup',async req=>({...await readProfileSetup(db,principal(req).account,config),github_private:githubPrivateEnabled(config)}));

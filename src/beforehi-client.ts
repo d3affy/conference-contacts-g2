@@ -46,6 +46,7 @@ export type ChatTurn = {id:string;question:string;state:string;stage:string;runt
 export type ChatThread = {thread_id:string;thread_title?:string;items:ChatTurn[];next_cursor?:string|null;personal?:TopicPersonal};
 export type ChatContext = {brief_id?:string;meeting_id?:string;event_id?:string};
 export type TopicRef =
+  | {kind:'directory_person';event_id:string;person_id:string}
   | {kind:'event';event_id?:string;url?:string}
   | {kind:'meeting';meeting_id:string}
   | {kind:'brief';brief_id:string;thread_id?:string}
@@ -66,7 +67,7 @@ export type ProfileMemory={id:string;kind:string;text:string;source:string;confi
 export type ProfileMemoryPage={items:ProfileMemory[];next:number|null};
 export type ProfileSourceStatus=Omit<ProfileSource,'provider'> & {provider:ProfileProvider|'linkedin_archive';last_success_at?:string;last_checked_at?:string;refresh_status?:string;github_authorized_at?:string|null};
 export type GithubPrivateRepos={connected:boolean;login?:string;install_url:string;repositories:Array<{id:number;full_name:string;selected:boolean;source_id?:string;last_success_at?:string;refresh_status?:string}>};
-export type Pairing = {pairing_id:string;status?:string;code?:string;expires_at?:string;
+export type Pairing = {pairing_id:string;status?:string;code?:string;expires_at?:string;link_token?:string;telegram_url?:string;
   snapshot?:{briefs:number;bookmarks:number;conversations:number;jobs:number;busy:boolean;revision:string}};
 export type Page<T> = {items:T[];next_cursor?:string|null};
 

@@ -111,6 +111,19 @@ export async function migrate(db: Pool) {
       ALTER TABLE oauth_states ADD COLUMN github_login text;
       ALTER TABLE profile_sources ADD COLUMN github_authorized_at timestamptz;
     `);
+    const glassesAccessMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (14) ON CONFLICT DO NOTHING RETURNING version');
+    if (glassesAccessMigration.rowCount) await c.query(`
+      DO $$ BEGIN
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_api') THEN
+          GRANT INSERT, UPDATE (observed_at, usable) ON source_observations TO beforehi_api;
+          GRANT INSERT, SELECT (id, scope_key, stable_key), UPDATE (stable_key) ON claims TO beforehi_api;
+          GRANT INSERT, UPDATE (claim_id) ON claim_evidence TO beforehi_api;
+        END IF;
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_worker') THEN
+          GRANT SELECT (account_id) ON account_installations TO beforehi_worker;
+        END IF;
+      END $$;
+    `);
   });
 }
 

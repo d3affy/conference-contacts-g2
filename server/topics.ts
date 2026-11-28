@@ -15,8 +15,11 @@ import type { Brief } from './personal.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import type { EventInfo } from './types.ts';
 import { readTopicPersonal } from './topic-personal.ts';
+import { personAnswer, writeSource } from './programme-brief.ts';
+import type { Candidate, Ranked } from './types.ts';
 
 type EventRef={kind:'event';event_id?:string;url?:string};
+type DirectoryPersonRef={kind:'directory_person';event_id:string;person_id:string};
 type MeetingRef={kind:'meeting';meeting_id:string};
 type BriefRef={kind:'brief';brief_id:string;thread_id?:string};
 type ThreadRef={kind:'thread';brief_id:string;thread_id:string};
@@ -26,8 +29,9 @@ type Descriptor={key:string;topic:Summary;context:ChatContext;brief?:Brief;threa
 type Binding={thread_id:string;topic_kind:Summary['kind'];topic_key:string;context:ChatContext;overview_job_id:string|null};
 type Overview={id:string;state:string;stage:string;result:{brief_id?:string}|null};
 
-function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|ThreadRef|RecommendationRef {
+function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|ThreadRef|RecommendationRef|DirectoryPersonRef {
   const ref=fields(value);
+  if(ref.kind==='directory_person')return {kind:ref.kind,event_id:field(ref.event_id,180,'event'),person_id:field(ref.person_id,180,'person')};
   if(ref.kind==='event') {
     const event_id=ref.event_id===undefined?undefined:field(ref.event_id,180,'event id');
     const url=ref.url===undefined?undefined:eventPageUrl(field(ref.url,1500,'event URL'));
@@ -143,6 +147,25 @@ async function briefTopic(c:PoolClient,owner:string,ref:BriefRef|ThreadRef):Prom
   return {key,topic:{kind,title:brief.title,source:brief.answer.topic_context?.source},context:{brief_id:brief.id},brief,thread:origin};
 }
 
+async function directoryPersonTopic(c:PoolClient,p:Principal,ref:DirectoryPersonRef):Promise<Descriptor> {
+  const {rows:[record]}=await c.query<{entry:Candidate;card:Ranked}>(`SELECT ep.entry,owned.card FROM event_people ep
+    JOIN LATERAL (SELECT card FROM contacts WHERE owner=$1 AND event_id=ep.event_id AND person_id=ep.person_id
+      UNION ALL SELECT item FROM searches s CROSS JOIN LATERAL jsonb_array_elements(s.results) item
+      WHERE s.owner=$1 AND s.event_id=ep.event_id AND s.status='done' AND item->>'id'=ep.person_id LIMIT 1) owned ON true
+    WHERE ep.event_id=$2 AND ep.person_id=$3`,[p.installation ?? null,ref.event_id,ref.person_id]);
+  if(!record)throw problem(404,'Contact not found in this directory.');
+  const key='directory:'+ref.person_id;
+  const summary:Summary={kind:'person',title:record.entry.name};
+  const existing=(await c.query<Binding>("SELECT * FROM topic_threads WHERE owner=$1 AND topic_kind='person' AND topic_key=$2",
+    [p.account,key])).rows[0];
+  if(existing?.context.brief_id)return {key,topic:summary,context:existing.context,thread:existing.thread_id,
+    brief:await briefView(c,p.account,existing.context.brief_id)};
+  const answer=personAnswer(record.entry,await writeSource(c,record.entry),record.card);
+  answer.topic_context={kind:'person'};
+  await putBrief(c,p.account,null,[summary.title,record.entry.company].filter(Boolean).join(' | '),summary.title,answer);
+  return {key,topic:summary,context:{brief_id:answer.answer_id},brief:await briefView(c,p.account,answer.answer_id)};
+}
+
 async function recommendationTopic(c:PoolClient,owner:string,ref:RecommendationRef):Promise<Descriptor> {
   const parent=await briefView(c,owner,ref.brief_id);
   const item=parent.answer.recommendations?.[ref.group]?.[ref.index];
@@ -196,7 +219,8 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
   const request=fields(value),ref=topicRef(request.ref);
   return transaction(db,async c=>{
     await lockPrincipal(c,p);
-    let source=ref.kind==='event'?await eventTopic(c,ref):ref.kind==='meeting'?await meetingTopic(c,p.account,ref.meeting_id):
+    let source=ref.kind==='directory_person'?await directoryPersonTopic(c,p,ref):
+      ref.kind==='event'?await eventTopic(c,ref):ref.kind==='meeting'?await meetingTopic(c,p.account,ref.meeting_id):
       ref.kind==='recommendation'?await recommendationTopic(c,p.account,ref):await briefTopic(c,p.account,ref);
     const {topic,key,context}=source;
     const exactThread=ref.kind==='thread'?ref.thread_id:undefined;

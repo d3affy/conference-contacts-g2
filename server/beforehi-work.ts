@@ -6,13 +6,14 @@ import { briefView, grantActive } from './personal.ts';
 import type { Answer,Evidence } from './personal.ts';
 import { clearGrant, fetchCalendarPage, writeMeetings } from './calendar.ts';
 import type { GoogleConnection } from './calendar.ts';
-import { publicProgrammeContact,putBrief } from './briefs.ts';
+import { putBrief } from './briefs.ts';
+import { writeSource,personAnswer } from './programme-brief.ts';
 import type { WorkItem } from './briefs.ts';
 import { directory,transaction } from './db.ts';
 import { collectPublicEvent } from './discovery.ts';
 import { demoProgram } from './demo.ts';
 import { getFacts,independentEvidence,ingestObservation,sourceUrl } from './evidence.ts';
-import type { Claim,Fact,Predicate } from './evidence.ts';
+import type { Fact,Predicate } from './evidence.ts';
 import { normalized } from './identity.ts';
 import { fetchLuma } from './luma.ts';
 import { combineEventListings,sameEventListing } from './event-search.ts';
@@ -22,8 +23,8 @@ import { programmeTalks } from './luma-programs.ts';
 import { structuredLog } from './logs.ts';
 import { localIntent } from './models.ts';
 import { declaredTurnMemory, selectUserContext } from './user-memory.ts';
-import { browsePeople, normalizeFacets, programmePersonReason, programmePersonSource, rankPeople } from './ranking.ts';
-import type { Candidate,EventInfo,Ranked } from './types.ts';
+import { browsePeople, normalizeFacets, rankPeople } from './ranking.ts';
+import type { Candidate,EventInfo } from './types.ts';
 import { sendBotMessage } from './telegram-bot.ts';
 import { intentPredicates,researchFacts } from './agent.ts';
 import { researchChat } from './chat-research.ts';
@@ -70,26 +71,6 @@ async function complete(c:PoolClient,job:WorkItem,state:'done'|'partial'|'failed
     [job.id,job.owner,job.lease,state,stage,result]);
 }
 
-async function writeSource(c:PoolClient,person:Candidate,predicate:Predicate='public_program') {
-  const parts: Evidence[] = [];
-  for (const origin of person.sources.filter(src => src.quote && sourceUrl(src.url)).slice(0,3)) {
-    const claims:Claim[] = [{subject:person.name + ' | ' + person.company,predicate,value:origin.quote}];
-    const quoted = normalized(origin.quote);
-    if (person.role && quoted.includes(normalized(person.role)) && quoted.includes(normalized(person.name))) {
-      claims.push({subject:claims[0].subject,predicate:'role_at',value:person.role});
-    }
-    if(person.company && quoted.includes(normalized(person.company)) && /\b(?:builds|develops|provides|manufactures)\b/i.test(origin.quote)) {
-      claims.push({subject:person.company,predicate:'organization_description',value:origin.quote});
-    }
-    const evidence = await ingestObservation('public',{
-      url:origin.url,issuer:origin.label,excerpt:origin.quote,observedAt:origin.retrievedAt ?? new Date().toISOString(),
-      publishedOn:origin.publishedAt?.slice(0,10),
-    },claims,c);
-    parts.push(...evidence.evidence);
-  }
-  return [...new Map(parts.map(e=>[e.id,e])).values()];
-}
-
 async function recordProgrammeEvidence(c:PoolClient,job:WorkItem,title:string,
   recommendations:Answer['recommendations'],evidence:Evidence[]) {
   if(!recommendations)return;
@@ -105,18 +86,6 @@ async function recordProgrammeEvidence(c:PoolClient,job:WorkItem,title:string,
       [{subject:item.title,predicate:'public_program',value:excerpt}],c);
     evidence.push(...saved.evidence);
   }
-}
-
-function personAnswer(person:Candidate,evidence:Evidence[],rank?:Ranked):Answer {
-  const role = person.role ? [person.role,person.company].filter(Boolean).join(' at ') : person.company;
-  const published = evidence.length > 0;
-  const detail = published ? [rank?.reason ?? evidence[0].excerpt,rank?.opener ? 'Ask: ' + rank.opener : undefined].filter(Boolean).join('\n\n')
-    : 'The identity or professional role could not be confirmed with a public source.';
-  const title = published ? [person.name,role].filter(Boolean).join(' · ') : person.name;
-  const source=rank&&evidence.map(item=>programmePersonSource(person,item.url,rank.reason)).find(Boolean);
-  return { answer_id:randomUUID(),outcome:published ? 'supported' : 'partial',hud:title.slice(0,105),detail,
-    as_of:evidence[0]?.observed_at,missing:published ? [] : ['verified_profile'],evidence,contact:published?publicProgrammeContact(person):undefined,
-    why:source?programmePersonReason(person,source.quote,rank?.match):undefined,conversation:published?rank?.opener || undefined:undefined };
 }
 
 export function applyPublicAnnouncements(people:Candidate[],eventName:string,posts:XPost[]):Candidate[] {

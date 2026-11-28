@@ -59,6 +59,7 @@ if(repository instanceof HttpConferenceRepository && assistant) {
         finally {reflectingBrief=false;}
       },
       pairing(action) {void glasses.act('bh-select',action);},
+      preparePairing() {return glasses.preparePairing();},
       openEventSearch() {eventSearchOpen=true;glasses.openEventSearch();},
     };
   };
@@ -68,7 +69,7 @@ if(repository instanceof HttpConferenceRepository && assistant) {
 
 function publishGlassesRoute() {
   const route=assistant?.route();
-  if(!assistant?.snapshot().active)lastGlassesRoute='';
+  if(!route&&!assistant?.snapshot().busy)lastGlassesRoute='';
   if(!route||!glassesListener)return;
   const key=JSON.stringify(route);
   if(lastGlassesRoute===key)return;
@@ -107,6 +108,7 @@ void waitForEvenAppBridge().then(bridge => connectHud(bridge, currentView, act, 
 }, repository.transcribe?.bind(repository))).then(refresh => {
   refreshHud = refresh;
   refresh();
+  if(assistant&&!assistant.snapshot().active&&!eventSearchOpen)void assistant.act('bh-open');
 }).catch(error => {
   console.warn('Even Hub connection failed:', String(error));
   device = 'Glasses not connected';

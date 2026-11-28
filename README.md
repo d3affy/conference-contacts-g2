@@ -6,7 +6,9 @@ BeforeHi helps you prepare for a meeting and find people in a public event progr
 
 Open the test bot and choose **Open BeforeHi**. Continue without Calendar or Luma. In **Chat** type a name or question, or try the demo programme. Open a person or event to read the brief, ask follow-up questions, and save it for later under **Saved**.
 
-The live G2 package loads the same phone interface as the Mini App. To share chats and saved cards, open **Link Telegram** on the glasses or in the plugin settings, then enter the eight-digit code in the Mini App settings. The plugin's **Settings → Event directory** opens the conference matching interface.
+The live G2 package loads the same phone interface as the Mini App. In Even, open **Settings → Glasses → Link in Telegram** and tap **Link glasses** in Telegram to share your chats, saved briefs, and profile. You can also start from **Link Telegram** on the lenses. For a second phone, choose **Use a code instead** and enter the eight-digit code in the Mini App under **Settings → Glasses**. The plugin's **Settings → Event directory** opens the conference matching interface.
+
+On the lenses, hold to speak, release to submit, tap a list item to open it, and double-tap to go back. A search shows individual results. Say “save the first event” or open a result to read its Brief, manage Upcoming, dictate notes, or mark a meeting. In **About me & my goal**, choose a field and confirm the dictated text. The glasses can use this profile before linking Telegram.
 
 Google Calendar uses optional read-only OAuth. Public Luma searches use the public programme and visible professional profiles. The demo programme and its primary source page are fictional.
 
