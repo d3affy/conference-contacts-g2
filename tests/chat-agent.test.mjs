@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { load } from 'cheerio';
 import { ChatTools,publicQuery } from '../server/chat-tools.ts';
 import { responsesTurn,hostedWeb } from '../server/runtime/chat-protocol.ts';
 import { scopedCodexTools } from '../server/runtime/codex-turn.ts';
 import { needsIdentityHint,publicAttendance,publicNameQuery,readableExcerpt,sourceMatchesName } from '../server/chat-research.ts';
-import { briefFacts } from '../src/chat-ui.ts';
+import { briefFacts,renderChatTurn } from '../src/chat-ui.ts';
 import { selectFollowups } from '../server/chat-followups.ts';
 
 const uncappedFixture={call:async (_service,_price,_tariff,invoke)=>invoke(AbortSignal.timeout(2000))};
@@ -19,6 +20,51 @@ test('chat shows a direct answer while retaining the first-person source in its 
   assert.match(html,/<p>Alex Example builds frontend products/);
   assert.doesNotMatch(html,/<p>I build/);
   assert.match(html,/https:\/\/example\.com\/portfolio/);
+});
+
+test('event cards are separate chat messages after the answer and its links',()=>{
+  const events=[{name:'Product Demo Night',brief_id:'demo-night'},{name:'AI Product Builders',brief_id:'ai-builders'}];
+  const eventCard=(event,id)=>'<section data-event="'+id+'">'+event.name+'</section>';
+  const turn={id:'request',question:'Where should I meet product teams?',state:'done',brief:{id:'answer',answer:{
+    outcome:'supported',detail:'Two meetups fit your goal.',evidence:[],
+    event_links:[{label:'Published programme',url:'https://example.com/programme'}],
+  }}};
+
+  for(const result of [{events},{event:{...events[0],brief_id:undefined}}]) {
+    const $=load(renderChatTurn({...turn,brief:{...turn.brief,answer:{...turn.brief.answer,...result}}},{eventCard}));
+    const reply=$('article > .bubble-assistant');
+    assert.match(reply.text(),/Two meetups fit your goal\./);
+    assert.equal(reply.find('a').attr('href'),'https://example.com/programme');
+    assert.equal(reply.find('[data-event]').length,0);
+    assert.deepEqual(reply.nextAll('[data-event]').toArray().map(card=>$(card).text()),
+      (result.events ?? [result.event]).map(event=>event.name));
+  }
+});
+
+test('Ask shows the exact saved Brief value alongside the assistant reply',()=>{
+  const text='Как вы собираете отзывы о <прототипах>?';
+  const turn={id:'rewrite',question:'Перепиши вопрос для знакомства',state:'done',brief:{id:'result',
+    answer:{outcome:'partial',detail:'Обновил «С чего начать разговор» в Brief.',evidence:[]}}};
+  const $=load(renderChatTurn({...turn,topic_change:{action:'set_conversation',text}},{showBrief:false}));
+  const reply=$('.bubble-assistant');
+  assert.equal(reply.children('p').text(),'Conversation starter updated in Brief.');
+  assert.equal(reply.find('.topic-change strong').text(),'Conversation starter');
+  assert.equal(reply.find('.topic-change p').text(),text);
+  assert.equal(reply.find('.topic-change p').children().length,0);
+  assert.doesNotMatch(renderChatTurn(turn),/class="talk topic-change"/);
+});
+
+test('Ask presents stored Brief proposals with English actions and the original note',()=>{
+  const text='Мира попросила ссылку на прототип';
+  const turn={id:'proposal',question:text,state:'done',brief:{id:'result',
+    answer:{outcome:'partial',detail:'Добавить это в заметки в Brief?',evidence:[]}},
+    topic_proposal:{edit:{action:'add_note',text},version:0}};
+  const $=load(renderChatTurn(turn,{showBrief:false}));
+  const reply=$('.bubble-assistant');
+  assert.equal(reply.children('p').text(),'Add this to your Brief notes?');
+  assert.equal(reply.find('blockquote').text(),text);
+  assert.deepEqual(reply.find('button').toArray().map(button=>$(button).text()),['Add note','Cancel']);
+  assert.equal(reply.find('button').last().attr('data-id'),'proposal|reject');
 });
 
 test('suggestions exclude bilingual paraphrases, already asked intents and duplicate proposals',()=>{

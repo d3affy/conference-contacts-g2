@@ -1,4 +1,7 @@
 import type { ChatReply,Followup,FollowupIntent } from '../server/chat-followups';
+import type { ChatAttachment } from '../server/chat-attachments';
+import type { TopicProposal } from '../server/topic-chat';
+import type { TopicEdit } from '../server/topic-personal';
 import type { EventInfo,EventSource } from '../server/types';
 
 export type Source = { id:string; label:string; url:string; observed_at:string; excerpt?:string };
@@ -28,23 +31,25 @@ export type BookmarkState = {id:string;brief_id:string;pinned:boolean;upcoming:b
 export type Bookmark = BookmarkState & {brief:Brief;event?:EventInfo};
 export type BookmarkPage = Page<Bookmark> & {events?:Array<BookmarkState & {event_id:string}>};
 export type History = {id:string;thread_id:string;question:string;created_at:string;channel:string;brief:Brief};
+export type ChatHistory = History & {title:string;latest_brief_id:string;topic_kind:TopicSummary['kind']|null};
 export type EventPerson = {brief_id:string;name:string;role:string;organization:string;attendance:string};
 export type Job = {id:string;state:string;stage:string;result?:{
   brief?:Brief;thread_id?:string;thread_title?:string;people?:EventPerson[];coverage?:string;synthetic?:boolean;status?:string;
   runtime?:'codex'|'responses'|'local';requested_runtime?:'codex'|'responses';reason?:string;tools?:string[];fallback?:string;
-  topic_proposal?:{edit:Record<string,unknown>;version:number;resolved?:boolean};personal?:TopicPersonal;
+  topic_proposal?:TopicProposal;topic_change?:TopicEdit;personal?:TopicPersonal;
 }};
 export type Choice = {candidate_id:string;label:string;qualifier:string};
 export type Started = {job_id:string;thread_id?:string;thread_title?:string;resolution_id?:string;candidates?:Choice[]};
-export type BriefAttachment = {kind:'overview'|'conversation'|'note'|'fact'|'why';text:string;id?:string};
+export type { ChatAttachment };
 export type TopicPersonal = {version:number;marked:boolean;notes:{id:string;text:string}[];conversation?:string};
-export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;reason?:string;brief?:Brief;attachments?:BriefAttachment[];topic_proposal?:{edit:Record<string,unknown>;version:number;resolved?:boolean}};
+export type ChatTurn = {id:string;question:string;state:string;stage:string;runtime?:string;fallback?:string;reason?:string;brief?:Brief;attachments?:ChatAttachment[];topic_proposal?:TopicProposal;topic_change?:TopicEdit};
 export type ChatThread = {thread_id:string;thread_title?:string;items:ChatTurn[];next_cursor?:string|null;personal?:TopicPersonal};
 export type ChatContext = {brief_id?:string;meeting_id?:string;event_id?:string};
 export type TopicRef =
   | {kind:'event';event_id?:string;url?:string}
   | {kind:'meeting';meeting_id:string}
   | {kind:'brief';brief_id:string;thread_id?:string}
+  | {kind:'thread';brief_id:string;thread_id:string}
   | {kind:'recommendation';brief_id:string;group:'meetings'|'talks';index:number};
 export type TopicSummary = {
   kind:'event'|'meeting'|'person'|'brief'|'talk';title:string;starts_at?:string;city?:string;

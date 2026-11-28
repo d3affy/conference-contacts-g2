@@ -19,13 +19,14 @@ import { readTopicPersonal } from './topic-personal.ts';
 type EventRef={kind:'event';event_id?:string;url?:string};
 type MeetingRef={kind:'meeting';meeting_id:string};
 type BriefRef={kind:'brief';brief_id:string;thread_id?:string};
+type ThreadRef={kind:'thread';brief_id:string;thread_id:string};
 type RecommendationRef={kind:'recommendation';brief_id:string;group:'meetings'|'talks';index:number};
 type Summary={kind:'event'|'meeting'|'person'|'brief'|'talk';title:string;starts_at?:string;city?:string;source?:string;url?:string;timezone?:string};
 type Descriptor={key:string;topic:Summary;context:ChatContext;brief?:Brief;thread?:string;connection?:string;name?:string;organization?:string};
 type Binding={thread_id:string;topic_kind:Summary['kind'];topic_key:string;context:ChatContext;overview_job_id:string|null};
 type Overview={id:string;state:string;stage:string;result:{brief_id?:string}|null};
 
-function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|RecommendationRef {
+function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|ThreadRef|RecommendationRef {
   const ref=fields(value);
   if(ref.kind==='event') {
     const event_id=ref.event_id===undefined?undefined:field(ref.event_id,180,'event id');
@@ -36,6 +37,7 @@ function topicRef(value:unknown):EventRef|MeetingRef|BriefRef|RecommendationRef 
   if(ref.kind==='meeting')return {kind:'meeting',meeting_id:idField(ref.meeting_id)};
   if(ref.kind==='brief')return {kind:'brief',brief_id:idField(ref.brief_id),
     thread_id:ref.thread_id==null?undefined:idField(ref.thread_id)};
+  if(ref.kind==='thread')return {kind:'thread',brief_id:idField(ref.brief_id),thread_id:idField(ref.thread_id)};
   if(ref.kind==='recommendation') {
     if((ref.group!=='meetings'&&ref.group!=='talks')||typeof ref.index!=='number'||!Number.isSafeInteger(ref.index)||ref.index<0)
       throw problem(400,'Choose a recommendation.');
@@ -86,7 +88,7 @@ async function personKey(c:PoolClient,owner:string,name:string,company:string) {
   if(candidates.length===1)return 'directory:'+candidates[0].candidate_id;
 }
 
-async function briefTopic(c:PoolClient,owner:string,ref:BriefRef):Promise<Descriptor> {
+async function briefTopic(c:PoolClient,owner:string,ref:BriefRef|ThreadRef):Promise<Descriptor> {
   const selected=await briefView(c,owner,ref.brief_id);
   const origin=ref.thread_id ?? selected.thread_id ?? undefined;
   if(origin&&!(await c.query(`SELECT 1 FROM threads t WHERE t.owner=$1 AND t.id=$2 AND (t.brief_id=$3
@@ -94,18 +96,19 @@ async function briefTopic(c:PoolClient,owner:string,ref:BriefRef):Promise<Descri
     OR EXISTS(SELECT 1 FROM topic_threads x WHERE x.owner=t.owner AND x.thread_id=t.id AND x.context->>'brief_id'=$3::text))`,[owner,origin,selected.id])).rowCount)
     throw problem(404,'Conversation not found for this brief.');
 
-  if(selected.answer.event) {
+  const exactThread=ref.kind==='thread';
+  const existing=!selected.answer.event||exactThread?(await c.query<Binding>(`SELECT x.* FROM topic_threads x
+    LEFT JOIN work_jobs j ON j.id=x.overview_job_id AND j.owner=x.owner
+    WHERE x.owner=$1 AND (x.thread_id=$2 OR (NOT $4::boolean AND (j.result->>'brief_id'=$3 OR x.context->>'brief_id'=$3)))
+    ORDER BY (x.thread_id=$2) DESC NULLS LAST,x.created_at LIMIT 1`,
+  [owner,origin ?? null,selected.id,exactThread])).rows[0]:undefined;
+  if(selected.answer.event&&!existing) {
     const source=await eventTopic(c,{kind:'event',event_id:selected.answer.event.id});
     const conflicting=origin&&(await c.query(`SELECT 1 FROM topic_threads
       WHERE owner=$1 AND thread_id=$2 AND (topic_kind<>'event' OR topic_key<>$3)`,[owner,origin,source.key])).rowCount;
     return {...source,brief:selected,thread:conflicting?undefined:origin};
   }
 
-  const existing=(await c.query<Binding>(`SELECT x.* FROM topic_threads x
-    LEFT JOIN work_jobs j ON j.id=x.overview_job_id AND j.owner=x.owner
-    WHERE x.owner=$1 AND (x.thread_id=$2 OR j.result->>'brief_id'=$3 OR x.context->>'brief_id'=$3)
-    ORDER BY (x.thread_id=$2) DESC NULLS LAST,x.created_at LIMIT 1`,
-  [owner,origin ?? null,selected.id])).rows[0];
   const thread=existing?.thread_id ?? origin;
   const brief=(thread?await threadBrief(c,owner,thread,existing?.context.brief_id):undefined) ?? selected;
   if(existing) {
@@ -196,10 +199,13 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
     let source=ref.kind==='event'?await eventTopic(c,ref):ref.kind==='meeting'?await meetingTopic(c,p.account,ref.meeting_id):
       ref.kind==='recommendation'?await recommendationTopic(c,p.account,ref):await briefTopic(c,p.account,ref);
     const {topic,key,context}=source;
-    const binding=(await c.query<Binding>(`SELECT * FROM topic_threads WHERE owner=$1 AND topic_kind=$2 AND topic_key=$3`,
-      [p.account,topic.kind,key])).rows[0] ?? (source.thread?(await c.query<Binding>(
-        'SELECT * FROM topic_threads WHERE owner=$1 AND thread_id=$2',[p.account,source.thread])).rows[0]:undefined);
-    if(ref.kind!=='brief'&&context.event_id&&(!binding||topic.source!=='Luma')) {
+    const exactThread=ref.kind==='thread'?ref.thread_id:undefined;
+    const threadBinding=async (id?:string)=>id?(await c.query<Binding>(
+      'SELECT * FROM topic_threads WHERE owner=$1 AND thread_id=$2',[p.account,id])).rows[0]:undefined;
+    const binding=exactThread?await threadBinding(exactThread):(await c.query<Binding>(
+      'SELECT * FROM topic_threads WHERE owner=$1 AND topic_kind=$2 AND topic_key=$3',
+      [p.account,topic.kind,key])).rows[0] ?? await threadBinding(source.thread);
+    if(ref.kind!=='brief'&&ref.kind!=='thread'&&context.event_id&&(!binding||topic.source!=='Luma')) {
       const saved=(await c.query<{brief_id:string}>('SELECT brief_id FROM bookmarks WHERE owner=$1 AND event_id=$2',
         [p.account,context.event_id])).rows[0];
       if(saved) {
@@ -207,12 +213,12 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
         if(descriptor.brief?.answer.outcome!=='unavailable'&&descriptor.topic.kind==='event'&&descriptor.key===key)source=descriptor;
       }
     }
-    const thread=binding?.thread_id ?? source.thread ?? randomUUID();
+    const thread=exactThread ?? binding?.thread_id ?? source.thread ?? randomUUID();
     if(!binding) {
       await c.query('INSERT INTO threads(id,owner,subject,brief_id) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING',
         [thread,p.account,topic.title,source.brief?.id ?? null]);
       await c.query('INSERT INTO topic_threads(owner,topic_kind,topic_key,thread_id,context) VALUES($1,$2,$3,$4,$5)',
-        [p.account,topic.kind,key,thread,context]);
+        [p.account,topic.kind,exactThread?'history:'+thread:key,thread,context]);
     }
 
     let overview=binding?.overview_job_id?(await c.query<Overview>(`SELECT id,state,stage,result FROM work_jobs

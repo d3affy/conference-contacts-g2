@@ -7,7 +7,7 @@ import type { Principal } from './accounts.ts';
 import { telegramSession } from './auth-telegram.ts';
 import { allowUsage, digest, transaction } from './db.ts';
 import { chooseTransfer, confirmPairing, pairingStatus, startPairing, unlinkInstallation } from './pairing.ts';
-import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listHistory, pageLimit, updateBookmark, removeHistory, saveBookmark } from './personal.ts';
+import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listChatHistory, listHistory, pageLimit, updateBookmark, removeHistory, saveBookmark } from './personal.ts';
 import { field, fields, idField, problem } from './input.ts';
 import { receiveUpdate } from './telegram-bot.ts';
 import { disconnect, finishCalendar, listConnections, listMeetings, startCalendar } from './calendar.ts';
@@ -158,6 +158,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       return startGithubProfile(db,p,config);
     });
     api.get('/chat/recent',req=>recentChat(db,principal(req).account));
+    api.get<Page>('/chat/history',req=>listChatHistory(db,principal(req).account,pageLimit(req.query.limit),req.query.cursor));
     api.post('/chat/topics/open',{bodyLimit:4096},async (req,reply)=>{
       const p=principal(req); await limit('topic:'+p.account,60);
       return reply.send(await openTopic(db,p,req.body));

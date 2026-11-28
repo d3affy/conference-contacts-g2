@@ -17,6 +17,8 @@ import githubIcon from '@phosphor-icons/core/assets/regular/github-logo.svg?raw'
 import linkedinIcon from '@phosphor-icons/core/assets/regular/linkedin-logo.svg?raw';
 import websiteIcon from '@phosphor-icons/core/assets/regular/globe-simple.svg?raw';
 import fileIcon from '@phosphor-icons/core/assets/regular/file-text.svg?raw';
+import pencilIcon from '@phosphor-icons/core/assets/regular/pencil-simple.svg?raw';
+import plusIcon from '@phosphor-icons/core/assets/regular/plus.svg?raw';
 import closeIcon from '@phosphor-icons/core/assets/regular/x.svg?raw';
 import rightIcon from '@phosphor-icons/core/assets/regular/caret-right.svg?raw';
 import eventIcon from '@phosphor-icons/core/assets/regular/users-three.svg?raw';
@@ -30,7 +32,7 @@ import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
 import caretDownIcon from '@phosphor-icons/core/assets/regular/caret-down.svg?raw';
 import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
 import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
-import type { Bookmark,BookmarkState,Brief,BriefAttachment,ChatContext,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProgrammeItem,Started,OpenTopic,TopicRef,TopicPersonal } from './beforehi-client';
+import type { Bookmark,BookmarkState,Brief,ChatAttachment,ChatContext,ChatHistory,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProgrammeItem,Started,OpenTopic,TopicRef,TopicPersonal } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
@@ -40,6 +42,7 @@ import { attachmentLabel,briefFacts,recommendationList,renderChatTurn } from './
 import { chatHome,historyItemKind } from './chat-home';
 import { eventSource,eventSourceLabel } from '../server/event-links.ts';
 import { selectFollowups } from '../server/chat-followups';
+import { maxAttachmentLength,maxChatAttachments } from '../server/chat-attachments';
 import type { Followup } from '../server/chat-followups';
 import type { HomeCard } from './chat-home';
 import { createPhoneVoice } from './phone-voice';
@@ -59,6 +62,7 @@ const screen = root.querySelector<HTMLElement>('.mini-screen')!;
 const dock = root.querySelector<HTMLElement>('.tab-dock')!;
 const dockGlow = root.querySelector<HTMLElement>('.dock-glow')!;
 const listMenu = root.querySelector<HTMLElement>('#list-actions-menu')!;
+const quoteAction = root.querySelector<HTMLButtonElement>('.quote-action')!;
 const bottomSheet = root.querySelector<HTMLDialogElement>('.bottom-sheet')!;
 const feedback = root.querySelector<HTMLElement>('.mini-feedback')!;
 const feedbackStatus = feedback.querySelector<HTMLElement>('.feedback-status')!;
@@ -120,7 +124,7 @@ let connections:Connection[] = [];
 let bookmarks:Bookmark[] = [];
 let eventBookmarks=new Map<string,BookmarkState>();
 let bookCursor:string|null = null;
-let history:History[] = [];
+let history:ChatHistory[] = [];
 let historyCursor:string|null = null;
 let homeEvents:HomeEvent[] = [];
 let homeHistory:History[] = [];
@@ -136,6 +140,8 @@ let chatTitle='';
 let turns:ChatTurn[]=[];
 let chatCursor:string|null=null;
 let chatDraft='';
+let selectedQuote='';
+let quoteFrame=0;
 let chatDraftContext:{text:string;context:ChatContext}|undefined;
 let topic:OpenTopic|undefined;
 let topicRef:TopicRef|undefined;
@@ -146,8 +152,8 @@ type TopicReturn={value:OpenTopic;ref:TopicRef;mode:TopicMode;scrolls:Partial<Re
   expanded:Set<RecommendationGroup>;disclosures:Set<string>;extras:TopicExtras;personal:TopicPersonal;
   mirror:boolean;problem:string;loading:boolean};
 const topicOrigins:{tab:Tab;thread?:string;title:string;turns:ChatTurn[];cursor:string|null;draft:string;
-  attachments:BriefAttachment[];context:typeof chatDraftContext;scroll:number;topic?:TopicReturn}[]=[];
-const topicDrafts=new Map<string,{text:string;attachments:BriefAttachment[]}>();
+  attachments:ChatAttachment[];context:typeof chatDraftContext;scroll:number;topic?:TopicReturn}[]=[];
+const topicDrafts=new Map<string,{text:string;attachments:ChatAttachment[]}>();
 let topicProblem='';
 let topicLoading=false;
 let topicMode:TopicMode='brief';
@@ -156,7 +162,7 @@ let topicExpanded:TopicReturn['expanded']=new Set();
 let topicDisclosures:TopicReturn['disclosures']=new Set();
 let topicExtras:TopicExtras={};
 let topicPersonal:TopicPersonal={version:0,marked:false,notes:[]};
-let chatAttachments:BriefAttachment[]=[];
+let chatAttachments:ChatAttachment[]=[];
 let topicNoteOpen=false;
 let topicEditingNote:string|undefined;
 let topicNoteText='';
@@ -341,10 +347,10 @@ function setupView() {
     'Choose a goal to get more relevant people and event recommendations.')+
     '<div class="setup-goals" aria-label="Your goal"><div>'+goalOptions.map(([label,value])=>
       '<button type="button" class="button" data-action="setup-goal" data-id="'+e(value)+'" aria-pressed="'+
-      (!profileNoteOpen&&chosenGoal===value)+'">'+e(label)+'</button>').join('')+'</div></div>'+
+      (!profileNoteOpen&&chosenGoal===value)+'">'+e(label)+'</button>').join('')+
+    (!profileNoteOpen?action('Write my own goal','setup-note','','setup-goal-custom',pencilIcon):'')+'</div></div>'+
     (!profileNoteOpen&&chosenGoal&&!goalOptions.some(([,value])=>value===chosenGoal)?
       '<p class="setup-selected">'+e(chosenGoal)+'</p>':'')+
-    (!profileNoteOpen?action('Write my own goal','setup-note','','quiet wide'):'')+
     (profileNoteOpen?'<div class="setup-note">'+renderComposer('','I’m looking for design partners in Berlin',false,'profile-note')+'</div>':'')+
     '<div class="setup-footer">'+(chosenGoal||profileNoteOpen?action('Continue to chat','finish-setup','','primary wide'):'')+
     action('Skip for now','skip-setup-goal','','quiet wide')+'</div></section>';
@@ -400,10 +406,10 @@ function eventCard(event:NonNullable<Brief['answer']['event']>,briefId:string) {
     'aria-expanded="false" aria-controls="list-actions-menu"'+disabled+'>'+icon(prepIcon)+'<span>In Upcoming</span>'+icon(caretDownIcon)+
     '</button><template>'+upcomingAction(item,event)+'</template></span>':item&&canAdd?
     action('Add to Upcoming','event-upcoming',item.id,'primary',calendarIcon):'';
-  return '<div class="event-card"><button type="button" class="inline-card" data-action="chat-card" data-id="'+e(briefId)+
+  return '<section class="bubble-assistant event-card" aria-label="'+e(event.name)+'"><button type="button" class="inline-card" data-action="chat-card" data-id="'+e(briefId)+
     '"'+disabled+'><span><strong>'+e(event.name)+'</strong><small>'+e(eventMeta(event))+'</small></span><span aria-hidden="true">›</span></button>'+
     (event.why?'<p class="event-card-why"><strong>Why this event</strong> '+e(event.why)+'</p>':'')+
-    '<div class="event-card-actions'+(upcoming?' split':'')+'">'+saved+upcoming+'</div></div>';
+    '<div class="event-card-actions'+(upcoming?' split':'')+'">'+saved+upcoming+'</div></section>';
 }
 
 function eventChoices(turn:ChatTurn) {
@@ -494,7 +500,7 @@ function profileStarter() {
 
 function renderComposer(prompts:string,placeholder:string,waiting=false,formMode:'chat'|'profile-note'='chat') {
   const isNote=formMode==='profile-note';
-  const chips=formMode==='chat'&&chatAttachments.length?'<div class="composer-attachments" aria-label="Attached brief sections">'+
+  const chips=formMode==='chat'&&chatAttachments.length?'<div class="composer-attachments" aria-label="Attachments">'+
     chatAttachments.map((item,index)=>'<span class="composer-chip"><button type="button" data-action="attachment-open" data-id="'+index+
       '" title="'+e(item.text)+'">'+e(attachmentLabel(item.kind))+'</button><button type="button" data-action="attachment-remove" data-id="'+index+
       '" aria-label="Remove '+e(attachmentLabel(item.kind).toLowerCase())+'">×</button></span>').join('')+'</div>':'';
@@ -640,9 +646,11 @@ function syncBottomSheet() {
   const events=bottomSheet.querySelector<HTMLElement>('.source-events');
   if(events)events.innerHTML=sourceEvents();
   for(const control of bottomSheet.querySelectorAll<HTMLButtonElement|HTMLInputElement>('button,input'))control.disabled=Boolean(busy);
-  const status=bottomSheet.querySelector<HTMLElement>('.bottom-sheet-status')!;
-  status.textContent=error||busy;
-  status.classList.toggle('bottom-sheet-error',Boolean(error));
+  const status=bottomSheet.querySelector<HTMLElement>('.bottom-sheet-status');
+  if(status) {
+    status.textContent=error||busy;
+    status.classList.toggle('bottom-sheet-error',Boolean(error));
+  }
 }
 
 function showBottomSheet(title:string,content:string,topicKey='') {
@@ -732,7 +740,7 @@ function settings() {
 
 function bookRow(item:Bookmark) {
   const subtitle=item.event?eventMeta(item.event):item.pinned?'Pinned':(item.brief.answer.outcome==='supported'?'Saved brief':'Partial brief');
-  const question=history.find(row=>row.brief.id===item.brief_id)?.question ??
+  const question=history.find(row=>row.latest_brief_id===item.brief_id)?.question ??
     homeHistory.find(row=>row.brief.id===item.brief_id)?.question;
   const kind=item.event?'event':historyItemKind({brief:item.brief,question});
   const menu=upcomingAction(item,item.event)+action(item.pinned?'Unpin':'Pin','pin',item.id,'quiet')+
@@ -740,15 +748,20 @@ function bookRow(item:Bookmark) {
   return listEntry(item.event?.name ?? item.brief.title,subtitle,'card',item.id,icon(contextIcons[kind]),menu);
 }
 
-function historyRow(item:History) {
+function historyKind(item:ChatHistory) {
+  return item.topic_kind==='talk'?'event':
+    item.topic_kind&&item.topic_kind!=='brief'?item.topic_kind:historyItemKind(item);
+}
+
+function historyRow(item:ChatHistory) {
   const saved=bookmarks.some(bookmark=>bookmark.brief_id===item.brief.id)||
     Boolean(item.brief.answer.event&&eventBookmarks.has(item.brief.answer.event.id));
   const canSave=!saved&&!item.brief.answer.events&&(item.brief.answer.outcome==='supported'||item.brief.answer.outcome==='partial');
-  const menu=action('Open brief','open-brief',item.brief.id,'quiet')+
+  const menu=action('Open brief','open-brief',item.thread_id,'quiet')+
     (canSave?action('Save brief','save',item.brief.id,'quiet'):'')+
-    action('Copy question','copy-question',item.id,'quiet');
+    action('Copy latest question','copy-question',item.thread_id,'quiet');
   const subtitle=date(item.created_at)+' · '+(item.channel==='glasses'?'Glasses':'Telegram');
-  return listEntry(item.question,subtitle,'history',item.id,icon(contextIcons[historyItemKind(item)]),menu);
+  return listEntry(item.title,subtitle,'history',item.thread_id,icon(contextIcons[historyKind(item)]),menu);
 }
 
 function list() {
@@ -762,9 +775,9 @@ function list() {
       (ordinary.length || !pinned.length ? listSection('Saved cards',ordinary,'Save a brief to see it here and on your linked glasses.') : '') +
       (bookCursor ? action('Load more','more-cards') : '');
   }
-  const questions=history.map(historyRow);
-  return pageHeading('History','What you’ve searched for.') +
-    listSection('Recent questions',questions,'Questions from this app and your linked glasses appear here.') +
+  const conversations=history.map(historyRow);
+  return pageHeading('History','Reopen your conversations.') +
+    listSection('Recent conversations',conversations,'Conversations from this app and your linked glasses appear here.') +
     (historyCursor ? action('Load more','more-history') : '');
 }
 
@@ -781,8 +794,8 @@ function currentTopicWhy(value:OpenTopic) {
 }
 
 function briefAttach(id:string,label:string) {
-  return '<button type="button" class="button quiet brief-attach" data-action="brief-attach" data-id="'+e(id)+
-    '" aria-label="'+e(label)+'">'+icon(chatIcon)+'Discuss in Ask</button>';
+  return '<div class="brief-actions"><button type="button" class="button quiet brief-attach" data-action="brief-attach" data-id="'+e(id)+
+    '" aria-label="'+e(label)+'">'+icon(chatIcon)+'Discuss in Ask</button></div>';
 }
 
 function topicBrief(value:OpenTopic,feedback:string) {
@@ -794,19 +807,16 @@ function topicBrief(value:OpenTopic,feedback:string) {
   const sections=[{id:'meetings',label:'People to meet',items:meetings},
     {id:'talks',label:'Talks to catch',items:talks}] as const;
   const personal=topicPersonal;
-  const markLabel=['event','talk'].includes(value.topic.kind)?(personal.marked?'Marked as attended':'Mark as attended'):
-    (personal.marked?'Marked as met':'Mark as met');
   const displayedConversation=personal.conversation || answer?.conversation;
-  const noteList=personal.notes.map(({id,text})=>'<li class="brief-note"><p>'+e(text)+'</p><div class="brief-personal-actions">'+
-    action('Discuss in Ask','brief-attach-note',id,'quiet')+action('Edit','brief-edit-note',id,'quiet')+
-    action('Remove','brief-remove-note',id,'quiet danger')+'</div></li>').join('');
+  const noteList=personal.notes.map(({id,text})=>'<li class="brief-note"><p>'+e(text)+'</p><div class="brief-actions">'+
+    action('Remove','brief-remove-note',id,'quiet danger')+action('Edit','brief-edit-note',id,'quiet')+
+    action('Discuss in Ask','brief-attach-note',id,'quiet brief-attach',chatIcon)+'</div></li>').join('');
   const noteEditor=topicNoteOpen?'<form class="brief-note-editor" data-form="topic-note"><label for="topic-note-input">'+
     (topicEditingNote?'Edit note':'Note')+'</label><textarea id="topic-note-input" name="note" rows="3" maxlength="1000" '+
-    'placeholder="What should you remember?" required>'+e(topicNoteText)+'</textarea><div class="brief-personal-actions">'+
-    '<button type="submit" class="button primary">Save note</button>'+action('Cancel','brief-note-cancel','','quiet')+'</div></form>':'';
-  const noteUi=value.thread_id?'<section class="brief-personal"><h2>Personal notes</h2><div class="brief-personal-actions">'+
-    '<button type="button" class="button secondary" aria-pressed="'+personal.marked+'" data-action="brief-mark">'+e(markLabel)+'</button>'+
-    action('Add note','brief-add-note','','quiet')+'</div>'+noteEditor+
+    'placeholder="What should you remember?" required>'+e(topicNoteText)+'</textarea><div class="brief-actions">'+
+    action('Cancel','brief-note-cancel','','quiet')+'<button type="submit" class="button primary">Save note</button></div></form>':'';
+  const noteUi=value.thread_id?'<section class="brief-personal"><header class="brief-actions"><h2>Personal notes</h2>'+
+    action('Add note','brief-add-note','','quiet brief-add-note',plusIcon)+'</header>'+noteEditor+
     (noteList?'<ul class="brief-notes">'+noteList+'</ul>':'')+'</section>':'';
   const recommendations=sections.filter(section=>section.items.length).map(({id,label,items})=>{
     const expanded=topicExpanded.has(id);
@@ -833,12 +843,16 @@ function topicView() {
   const {brief,topic:summary,overview}=value;
   const answer=brief?.answer;
   const isBrief=topicMode==='brief';
+  const marked=topicPersonal.marked;
+  const markLabel=(marked?'Marked':'Mark')+(['event','talk'].includes(summary.kind)?' as attended':' as met');
+  const markButton=isBrief&&value.thread_id?'<button type="button" class="button secondary topic-mark" aria-pressed="'+marked+
+    '" data-action="brief-mark"'+(busy?' disabled':'')+'>'+e(markLabel)+'</button>':'';
   const status=topicProblem || (topicLoading?'Opening topic…':isBrief&&overview&&['queued','running'].includes(overview.state)?'Preparing your brief…':'');
   const feedback=status&&(isBrief||!value.thread_id)?'<div class="topic-status"><p role="status">'+e(status)+'</p>'+
     (topicProblem?action('Retry','topic-retry','','quiet'):'')+'</div>':'';
   const when=summary.starts_at?homeDate(new Date(summary.starts_at),{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'},summary.timezone):'';
   const meta=[when,summary.city,summary.source].filter(Boolean).join(' · ');
-  const selectedId=topicRef?.kind==='brief'?topicRef.brief_id:undefined;
+  const selectedId=topicRef?.kind==='brief'||topicRef?.kind==='thread'?topicRef.brief_id:undefined;
   const event=brief?.answer.event;
   const saved=(event&&eventBookmarks.get(event.id)) ??
     bookmarks.find(item=>item.brief_id===selectedId || item.brief_id===brief?.id);
@@ -866,7 +880,7 @@ function topicView() {
       {intent:'conversation',text:'What could I ask them?'},{intent:'intro',text:'How should I introduce myself?'}]:[];
   const prompts=renderFollowups(starterPrompts,brief);
   return '<div class="topic-screen"><div class="topic-pinned"><div class="topic-top">'+action('‹ Back','topic-back','','quiet')+moreActions+'</div>'+
-    pageHeading(summary.kind==='brief'&&chatTitle?chatTitle:summary.title,meta)+switcher+'</div>'+
+    '<div class="topic-heading">'+pageHeading(summary.kind==='brief'&&chatTitle?chatTitle:summary.title,meta)+markButton+'</div>'+switcher+'</div>'+
     '<div class="topic-content" id="topic-body" role="region" tabindex="0" aria-label="'+(isBrief?'Topic brief':'Topic chat')+
     '" data-topic-ref="'+e(JSON.stringify(topicRef))+'" data-mode="'+topicMode+'">'+
     (isBrief?topicBrief(value,feedback):'<section class="chat-feed" aria-label="Conversation">'+feedback+
@@ -980,6 +994,7 @@ function keyboardChatFeed() {
 
 function render() {
   closeListMenu();
+  hideQuoteAction();
   rememberTopicReading();
   const chatFeedTop=keyboardChatFeed()?.scrollTop;
   const composer=document.activeElement instanceof HTMLTextAreaElement && document.activeElement.id==='chat-message'?document.activeElement:undefined;
@@ -1140,9 +1155,10 @@ async function loadCards(more=false,apply=()=>true) {
   tabLoadedAt.cards=Date.now();
 }
 async function loadHistory(more=false,apply=()=>true) {
-  const page=await request<Page<History>>('/history'+(more&&historyCursor?'?cursor='+encodeURIComponent(historyCursor):''));
+  const page=await request<Page<ChatHistory>>('/chat/history'+(more&&historyCursor?'?cursor='+encodeURIComponent(historyCursor):''));
   if(!apply())return;
-  history=more?[...history,...page.items]:page.items;
+  const loaded=new Set(history.map(item=>item.thread_id));
+  history=more?[...history,...page.items.filter(item=>!loaded.has(item.thread_id))]:page.items;
   historyCursor=page.next_cursor ?? null;
   tabLoadedAt.history=Date.now();
 }
@@ -1212,19 +1228,23 @@ function rememberTopicDraft() {
   else topicDrafts.delete(key);
 }
 
-function attachToAsk(attachment:BriefAttachment) {
-  const index=chatAttachments.findIndex(item=>item.kind===attachment.kind&&item.id===attachment.id);
+function attachToAsk(attachment:ChatAttachment) {
+  const index=chatAttachments.findIndex(item=>item.kind===attachment.kind&&
+    (item.kind==='quote'?item.text===attachment.text:item.id===attachment.id));
   if(index>=0)chatAttachments[index]=attachment;
-  else if(chatAttachments.length<4)chatAttachments.push(attachment);
+  else if(chatAttachments.length<maxChatAttachments)chatAttachments.push(attachment);
   else {
     error='Remove an attachment to add another.';
     renderFeedback();
-    return;
+    return false;
   }
-  rememberTopicReading();
-  topicMode='ask';
+  if(topic) {
+    rememberTopicReading();
+    topicMode='ask';
+  }
   error='';notice='';
   render();
+  return true;
 }
 
 function presentTopicBrief() {
@@ -1365,7 +1385,8 @@ async function pollChat(thread:string) {
   const update=(job:Job)=>{
     if(!active())return;
     const changed=turn.stage!==job.stage||turn.state!==job.state;
-    Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,fallback:job.result?.fallback,reason:job.result?.reason,topic_proposal:job.result?.topic_proposal});
+    Object.assign(turn,{state:job.state,stage:job.stage,brief:job.result?.brief,runtime:job.result?.runtime,
+      fallback:job.result?.fallback,reason:job.result?.reason,topic_proposal:job.result?.topic_proposal,topic_change:job.result?.topic_change});
     if(topic?.thread_id===thread&&job.result?.personal&&job.result.personal.version>=topicPersonal.version)topicPersonal=job.result.personal;
     if(job.result?.thread_title)chatTitle=job.result.thread_title;
     if(plugin&&job.id===phoneQuestionId&&!pendingTurn(turn)) {
@@ -1449,7 +1470,7 @@ async function sendChat(message:string,context?:ChatContext) {
   if(!topic)tab='home';
   sending=true;error='';notice='';render();
   try {
-    const attachments=chatAttachments.slice(0,4);
+    const attachments=chatAttachments.slice(0,maxChatAttachments);
     const start=await workflow.sendQuestion({message:text,attachments,context:topicThread?undefined:context,threadId:topicThread||chatId,
       timezone:Intl.DateTimeFormat().resolvedOptions().timeZone});
     if(topicThread&&topicDrafts.get(topicThread)?.text.trim()===text)topicDrafts.delete(topicThread);
@@ -1483,15 +1504,15 @@ async function operation(name:string,fn:()=>Promise<void>) {
   } finally { busy='';render(); }
 }
 
-function updateBriefPersonal(edit:Record<string,unknown>,done?:()=>void) {
+function updateBriefPersonal(edit:Record<string,unknown>,done?:(change:ChatTurn['topic_change'])=>void) {
   const thread=topic?.thread_id;
   if(!thread)return;
   return operation('Saving…',async()=>{
     try {
-      const state=await workflow.editTopic(thread,{version:topicPersonal.version,...edit,client_request_id:crypto.randomUUID()});
+      const {topic_change,...state}=await workflow.editTopic(thread,{version:topicPersonal.version,...edit,client_request_id:crypto.randomUUID()});
       if(topic?.thread_id===thread) {
         if(state.version>=topicPersonal.version)topicPersonal=state;
-        done?.();
+        done?.(topic_change);
       }
     } catch(error) {
       if(error instanceof BeforehiError&&error.status===409) {
@@ -1638,11 +1659,77 @@ function dismissListMenuOutside(event:Event) {
   if(listMenuTrigger&&target instanceof Node&&!listMenuTrigger.contains(target)&&!listMenu.contains(target))closeListMenu();
 }
 
+function hideQuoteAction() {
+  selectedQuote='';
+  quoteAction.hidden=true;
+}
+
+function selectionBubble(node:Node) {
+  const element=node instanceof Element?node:node.parentElement;
+  if(element?.closest('button,a,summary,input,textarea,[aria-hidden=true]'))return;
+  return element?.closest('.chat-turn > :is(.bubble-user,.bubble-assistant):not(.pending,.event-card)');
+}
+
+function updateQuoteAction() {
+  quoteFrame=0;
+  const selection=window.getSelection();
+  if(!selection?.rangeCount||selection.isCollapsed||bottomSheet.open||busy||phoneVoice.state().phase!=='idle')return hideQuoteAction();
+  const range=selection.getRangeAt(0);
+  const bubble=selectionBubble(range.startContainer);
+  const text=selection.toString().trim();
+  if(!text||!bubble||!screen.contains(bubble)||bubble!==selectionBubble(range.endContainer))return hideQuoteAction();
+
+  const viewport=window.visualViewport;
+  const padding=8;
+  const shell=root.getBoundingClientRect();
+  const scroller=bubble.closest('.topic-content')?.getBoundingClientRect();
+  const controls=screen.querySelector('.chat-controls')?.getBoundingClientRect();
+  const left=Math.max(shell.left,viewport?.offsetLeft ?? 0)+padding;
+  const right=Math.min(shell.right,(viewport?.offsetLeft ?? 0)+(viewport?.width ?? innerWidth))-padding;
+  const top=Math.max(scroller?.top ?? 0,viewport?.offsetTop ?? 0)+padding;
+  const bottom=Math.min(scroller?.bottom ?? Infinity,controls?.top ?? Infinity,
+    (viewport?.offsetTop ?? 0)+(viewport?.height ?? innerHeight))-padding;
+  const rects=Array.from(range.getClientRects()).filter(rect=>rect.width&&rect.bottom>top&&rect.top<bottom);
+  if(!rects.length)return hideQuoteAction();
+
+  quoteAction.hidden=false;
+  const {offsetWidth:width,offsetHeight:height}=quoteAction;
+  if(right-left<width||bottom-top<height)return hideQuoteAction();
+  const first=rects[0],last=rects[rects.length-1];
+  const above=first.top-height-padding,below=last.bottom+padding;
+  const belowSelection=below+height<=bottom&&(above<top||matchMedia('(pointer: coarse)').matches);
+  quoteAction.style.left=Math.min(right-width,Math.max(left,(belowSelection?last:first).left))+'px';
+  quoteAction.style.top=Math.min(bottom-height,Math.max(top,belowSelection?below:above))+'px';
+  selectedQuote=text;
+}
+
+function scheduleQuoteAction() {
+  if(!quoteFrame)quoteFrame=requestAnimationFrame(updateQuoteAction);
+}
+
+document.addEventListener('selectionchange',scheduleQuoteAction);
+quoteAction.addEventListener('pointerdown',event=>event.preventDefault());
+quoteAction.addEventListener('click',()=>{
+  const text=selectedQuote;
+  if(!text)return;
+  if(text.length>maxAttachmentLength) {
+    error='Select up to '+maxAttachmentLength.toLocaleString('en')+' characters to quote.';
+    renderFeedback();
+    return;
+  }
+  if(!attachToAsk({kind:'quote',text}))return;
+  window.getSelection()?.removeAllRanges();
+  const field=screen.querySelector<HTMLTextAreaElement>('#chat-message');
+  field?.focus({preventScroll:true});
+  field?.setSelectionRange(field.value.length,field.value.length);
+});
+
 document.addEventListener('click',dismissListMenuOutside);
 document.addEventListener('focusin',dismissListMenuOutside);
 const handleViewportChange=()=>{
   closeListMenu();
   positionFeedback();
+  scheduleQuoteAction();
 };
 document.addEventListener('scroll',handleViewportChange,{capture:true,passive:true});
 window.addEventListener('resize',handleViewportChange);
@@ -1688,6 +1775,7 @@ root.addEventListener('keydown',event=>{
   if(event.key!=='Escape')return;
   if(listMenuTrigger) {event.preventDefault();closeListMenu(true);}
   else if(heldDictation||phoneVoice.state().phase!=='idle') {event.preventDefault();cancelDictation();}
+  else if(!quoteAction.hidden) {window.getSelection()?.removeAllRanges();hideQuoteAction();}
 });
 bottomSheet.addEventListener('cancel',event=>{if(busy)event.preventDefault();});
 bottomSheet.addEventListener('click',event=>{if(event.target===bottomSheet&&!busy)bottomSheet.close();});
@@ -1707,14 +1795,14 @@ root.addEventListener('click',event=>{
   if(kind==='attachment-remove') {chatAttachments.splice(Number(id),1);render();return;}
   if(kind==='attachment-open') {
     const item=chatAttachments[Number(id)];
-    if(item&&topicRef)showBottomSheet(attachmentLabel(item.kind),'<div class="attachment-preview"><p>'+e(item.text)+'</p></div>',JSON.stringify(topicRef));
+    if(item)showBottomSheet(attachmentLabel(item.kind),'<div class="attachment-preview"><p>'+e(item.text)+'</p></div>',topicRef?JSON.stringify(topicRef):'');
     return;
   }
   if(kind==='brief-attach'&&topic?.thread_id&&topic.brief) {
     const answer=topic.brief.answer;
     const source=id==='conversation'?(topicPersonal.conversation||answer.conversation):id==='why'?currentTopicWhy(topic):
       id==='overview'?(answer.hud||answer.detail):id.startsWith('fact:')?(answer.facts?.[Number(id.slice(5))]?.text):undefined;
-    const attachmentKind=id.startsWith('fact:')?'fact':id as BriefAttachment['kind'];
+    const attachmentKind=id.startsWith('fact:')?'fact':id as ChatAttachment['kind'];
     const attachmentId=id.startsWith('fact:')?id.slice(5):undefined;
     if(source)attachToAsk({kind:attachmentKind,text:source,id:attachmentId});
     return;
@@ -1748,8 +1836,9 @@ root.addEventListener('click',event=>{
     const [turnId,decision]=id.split('|');
     const turn=turns.find(item=>item.id===turnId);
     if(!turn?.topic_proposal)return;
-    void updateBriefPersonal({action:'confirm',job_id:turnId,approved:decision==='approve',version:turn.topic_proposal.version},()=>{
+    void updateBriefPersonal({action:'confirm',job_id:turnId,approved:decision==='approve',version:turn.topic_proposal.version},change=>{
       turn.topic_proposal={...turn.topic_proposal!,resolved:true};
+      turn.topic_change=change;
     });
     return;
   }
@@ -1933,9 +2022,14 @@ root.addEventListener('click',event=>{
       const brief=bookmarks.find(item=>item.id===id)?.brief;
       if(brief)void showBrief(brief,brief.thread_id,'cards');
     } else {
-      const entry=history.find(item=>kind==='history'?item.id===id:item.brief.id===id);
-      if(entry)void showBrief(entry.brief,entry.thread_id,'history',undefined,true,kind==='history'?'ask':'brief');
-      else void openTopic({kind:'brief',brief_id:id},tab,{topic:{kind:'person',title:'Person brief'}});
+      const entry=history.find(item=>item.thread_id===id);
+      if(entry) {
+        const provisionalKind=historyKind(entry);
+        const ref:TopicRef={kind:'thread',thread_id:entry.thread_id,brief_id:entry.brief.id};
+        void openTopic(ref,'history',{brief:entry.brief,
+          topic:{kind:provisionalKind==='question'?'brief':provisionalKind,title:entry.title}},undefined,true,
+          kind==='history'?'ask':'brief');
+      }
     }
     return;
   }
@@ -1972,7 +2066,7 @@ root.addEventListener('click',event=>{
     else if (kind==='more-cards') await loadCards(true);
     else if (kind==='more-history') await loadHistory(true);
     else if (kind==='copy-event-name'||kind==='copy-question') {
-      const text=kind==='copy-event-name'?homeContext().upcoming.find(item=>item.id===id)?.title:history.find(item=>item.id===id)?.question;
+      const text=kind==='copy-event-name'?homeContext().upcoming.find(item=>item.id===id)?.title:history.find(item=>item.thread_id===id)?.question;
       if(text) {
         if(!navigator.clipboard)throw new Error('Clipboard is unavailable here.');
         await navigator.clipboard.writeText(text);
@@ -2061,6 +2155,7 @@ function updateViewport() {
   }
   keyboardOpen=open;
   restingViewportHeight=!open&&!editing?layoutHeight:Math.max(restingViewportHeight,layoutHeight);
+  if(!quoteAction.hidden)scheduleQuoteAction();
 }
 function scheduleViewportUpdate() {
   if(!viewportFrame)viewportFrame=requestAnimationFrame(updateViewport);

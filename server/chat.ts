@@ -9,15 +9,15 @@ import { splitLookup } from './identity.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import { firstChatTitle } from './chat-title.ts';
 import { validTimezone } from './chat-context.ts';
-import { topicAttachments } from './topic-chat.ts';
-import type { TopicAttachment,TopicProposal } from './topic-chat.ts';
-import { readTopicPersonal } from './topic-personal.ts';
+import { readChatAttachments,type ChatAttachment } from './chat-attachments.ts';
+import type { TopicProposal } from './topic-chat.ts';
+import { readTopicPersonal,type TopicEdit } from './topic-personal.ts';
 
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
 type Preferences = { about:string; goal:string; runtime:RuntimePreference };
 export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string; event_url?:string };
-export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean; timezone?:string; attachments?:TopicAttachment[] };
+export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean; timezone?:string; attachments?:ChatAttachment[] };
 
 export function runtimeStatus() {
   const socket=process.env.BEFOREHI_CODEX_SOCKET;
@@ -60,7 +60,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
   const message=field(body.message,800,'message');
   const key=field(body.client_request_id,100,'request key');
   const timezone=validTimezone(body.timezone);
-  const attachments=topicAttachments(body.attachments);
+  const attachments=readChatAttachments(body.attachments);
   if(body.timezone!==undefined&&!timezone)throw problem(400,'Invalid time zone.');
   const thread=body.thread_id===undefined?undefined:idField(body.thread_id);
   const scope=fields(body.context ?? {});
@@ -93,7 +93,7 @@ export async function startChat(db:Pool,p:Principal,request:unknown) {
         if (active.rowCount) throw problem(409,'This conversation already has a turn in progress.');
         if(row.context)context={...row.context};
       }
-      if(attachments&&(!thread||!await readTopicPersonal(c,p.account,thread))) {
+      if(attachments?.some(item=>item.kind!=='quote')&&(!thread||!await readTopicPersonal(c,p.account,thread))) {
         throw problem(400,'Open the Brief before attaching a section.');
       }
       const usesEvent=context.meeting_id||context.event_id||context.event_url;
@@ -160,9 +160,9 @@ export async function chatTurns(db:Pool,owner:string,thread:string,before?:strin
     const marker=before?idField(before):null;
     const jobRows=(await c.query<{id:string;state:string;stage:string;question:string;created_at:Date;brief_id:string|null;
         runtime?:'codex'|'responses'|'local';reason?:string;fallback?:string;visible:boolean;
-        attachments:TopicAttachment[]|null;topic_proposal:TopicProposal|null}>(`SELECT j.id,j.state,j.stage,j.created_at,
+        attachments:ChatAttachment[]|null;topic_proposal:TopicProposal|null;topic_change:TopicEdit|null}>(`SELECT j.id,j.state,j.stage,j.created_at,
       j.input->>'question' AS question,j.result->>'brief_id' AS brief_id,j.result->>'runtime' AS runtime,
-      j.input->'chat'->'attachments' AS attachments,j.result->'topic_proposal' AS topic_proposal,
+      j.input->'chat'->'attachments' AS attachments,j.result->'topic_proposal' AS topic_proposal,j.result->'topic_change' AS topic_change,
       j.result->>'reason' AS reason,j.result->>'fallback' AS fallback,(j.connection_id IS NULL OR (c.owner=j.owner AND ${grantActive})) AS visible
       FROM work_jobs j LEFT JOIN connections c ON c.id=j.connection_id
       WHERE j.owner=$1 AND j.kind='brief' AND j.input ? 'chat' AND j.input->>'thread_id'=$2
@@ -170,10 +170,10 @@ export async function chatTurns(db:Pool,owner:string,thread:string,before?:strin
       AND ($3::uuid IS NULL OR (j.created_at,j.id)<(SELECT p.created_at,p.id FROM work_jobs p WHERE p.id=$3 AND p.owner=$1 AND p.input->>'thread_id'=$2))
       ORDER BY j.created_at DESC,j.id DESC LIMIT 21`,[owner,thread,marker])).rows;
     const items=[];
-    for(const {brief_id,visible,attachments,topic_proposal,...row} of jobRows.slice(0,20).reverse()) {
+    for(const {brief_id,visible,attachments,topic_proposal,topic_change,...row} of jobRows.slice(0,20).reverse()) {
       if (!visible) items.push({...row,question:'Source disconnected'});
       else items.push({...row,...(brief_id?{brief:await briefView(c,owner,brief_id)}:{}),
-        ...(attachments?{attachments}:{}),...(topic_proposal?{topic_proposal}:{})});
+        ...(attachments?{attachments}:{}),...(topic_proposal?{topic_proposal}:{}),...(topic_change?{topic_change}:{})});
     }
     const personal=await readTopicPersonal(c,owner,thread);
     return {thread_id:thread,thread_title:title,items,next_cursor:jobRows.length>20?jobRows[19].id:null,

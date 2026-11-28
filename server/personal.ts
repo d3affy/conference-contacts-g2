@@ -8,6 +8,7 @@ import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
 import { eventPageUrl } from './event-links.ts';
 import type { EventInfo } from './types.ts';
 import type { ChatFocus } from './chat-context.ts';
+import { firstChatTitle } from './chat-title.ts';
 
 type Queryable = Pool | PoolClient;
 export type Evidence = { id: string; claim_id: string; url: string; label: string; observed_at: string; excerpt?: string };
@@ -199,6 +200,30 @@ export async function listHistory(db: Pool, owner: string, limit: number, value:
   const items = await Promise.all(rows.rows.slice(0, limit).map(async ({ precise_at, ...row }) => ({ ...row, brief: await briefView(db, owner, row.brief_id) })));
   const last = rows.rows[limit - 1];
   return { items, next_cursor: rows.rows.length > limit ? encodeCursor({ id: last.id, at: last.precise_at }) : null };
+}
+
+export async function listChatHistory(db:Pool,owner:string,limit:number,value:unknown) {
+  const cursor=decodeCursor(value);
+  const {rows}=await db.query<{id:string;thread_id:string;brief_id:string;question:string;channel:string;created_at:Date;
+    precise_at:string;thread_title:string|null;first_question:string;topic_kind:string|null;anchor:string|null}>(`
+    SELECT latest.*,latest.created_at::text AS precise_at,h.title AS thread_title,x.topic_kind,
+      COALESCE(x.context->>'brief_id',h.brief_id::text) AS anchor,
+      (SELECT question FROM turns WHERE thread_id=h.id ORDER BY created_at,id LIMIT 1) AS first_question
+    FROM threads h
+    JOIN LATERAL (
+      SELECT id,thread_id,brief_id,question,channel,created_at
+      FROM turns WHERE thread_id=h.id ORDER BY created_at DESC,id DESC LIMIT 1
+    ) latest ON true
+    LEFT JOIN topic_threads x ON x.owner=h.owner AND x.thread_id=h.id
+    WHERE h.owner=$1 AND ($2::timestamptz IS NULL OR (latest.created_at,latest.id)<($2::timestamptz,$3::uuid))
+    ORDER BY latest.created_at DESC,latest.id DESC LIMIT $4`,[owner,cursor?.at,cursor?.id,limit+1]);
+  const items=await Promise.all(rows.slice(0,limit).map(async ({precise_at,thread_title,first_question,anchor,brief_id,...row})=>{
+    const brief=await threadBrief(db,owner,row.thread_id,anchor ?? undefined) ?? await briefView(db,owner,brief_id);
+    const title=thread_title || (row.topic_kind||brief.subject?brief.title:firstChatTitle(first_question));
+    return {...row,latest_brief_id:brief_id,title,brief};
+  }));
+  const last=rows[limit-1];
+  return {items,next_cursor:rows.length>limit?encodeCursor({id:last.id,at:last.precise_at}):null};
 }
 
 export async function removeHistory(db: Pool, p: Principal, thread?: string) {

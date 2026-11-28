@@ -90,8 +90,11 @@ export async function confirmTopicProposal(c:PoolClient,owner:string,thread:stri
       FOR UPDATE OF j`,[jobId,owner,thread]);
     const proposal=job?.proposal;
     if(!proposal||proposal.resolved)throw problem(409,'This proposal is no longer available.');
-    const state=approved?await applyTopicEdit(c,owner,thread,parseEdit(proposal.edit),proposal.version):await readTopicPersonal(c,owner,thread);
-    await c.query(`UPDATE work_jobs SET result=jsonb_set(result,'{topic_proposal,resolved}','true') WHERE id=$1`,[jobId]);
-    return state;
+    const edit=approved?parseEdit(proposal.edit):undefined;
+    const state=edit?await applyTopicEdit(c,owner,thread,edit,proposal.version):await readTopicPersonal(c,owner,thread);
+    const change=edit?{topic_change:edit}:{};
+    await c.query(`UPDATE work_jobs SET result=jsonb_set(result,'{topic_proposal,resolved}','true') || $2::jsonb
+      WHERE id=$1`,[jobId,change]);
+    return {...state,...change};
   });
 }

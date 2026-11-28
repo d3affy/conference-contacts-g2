@@ -30,7 +30,9 @@ import type { ChatResearch } from './chat-research.ts';
 import { readPreferences } from './chat.ts';
 import { researchTopicChat } from './topic-chat.ts';
 import type { TopicProposal } from './topic-chat.ts';
+import { topicEditConfirmation,topicProposalPrompt } from './topic-copy.ts';
 import { applyTopicEdit } from './topic-personal.ts';
+import type { TopicEdit } from './topic-personal.ts';
 import { paidOwner,ResearchBudget } from './budget.ts';
 import { EvidenceGateway } from './providers.ts';
 import type { XPost } from './providers.ts';
@@ -281,26 +283,22 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       const {thread_id,question,channel}=job.input;
       if(!(await c.query('SELECT 1 FROM threads WHERE id=$1 AND owner=$2 FOR SHARE',[thread_id,job.owner])).rowCount)
         return complete(c,job,'failed','Conversation removed',null);
-      const ru=/\p{Script=Cyrillic}/u.test(question);
       let detail=discussion.text;
       let proposal:TopicProposal|undefined;
-      let personalUpdated=false;
+      let appliedEdit:TopicEdit|undefined;
       const change=discussion.change;
       if(change?.immediate) {
         try {
           await applyTopicEdit(c,job.owner,thread_id,change.edit,change.version);
-          personalUpdated=true;
-          detail=change.edit.action==='mark'?(change.edit.marked?(ru?'Отметка добавлена.':'Marked.'):(ru?'Отметка снята.':'Mark cleared.')):
-            change.edit.action==='set_conversation'?(ru?'Обновил «С чего начать разговор» в Brief.':'Conversation starter updated in Brief.'):
-              (ru?'Добавил заметку в Brief.':'Note added to Brief.');
+          appliedEdit=change.edit;
+          detail=topicEditConfirmation(change.edit);
         } catch(error) {
           if((error as {statusCode?:number}).statusCode!==409)throw error;
-          detail=ru?'Brief изменился. Повтори запрос, чтобы применить изменение.':'The Brief changed. Send the request again to apply your change.';
+          detail='The Brief changed. Send the request again to apply your change.';
         }
       } else if(change) {
         proposal={edit:change.edit,version:change.version};
-        detail=change.edit.action==='mark'?(ru?'Добавить отметку в Brief?':'Add a mark in Brief?'):
-          (ru?'Добавить это в заметки в Brief?':'Add this to your Brief notes?');
+        detail=topicProposalPrompt(change.edit);
       }
       const id=randomUUID();
       const answer:Answer={answer_id:id,outcome:'partial',hud:detail.slice(0,100),detail,evidence:[],missing:['topic_discussion'],
@@ -309,7 +307,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       await c.query('INSERT INTO turns(id,thread_id,brief_id,question,channel) VALUES($1,$2,$3,$4,$5)',
         [randomUUID(),thread_id,id,question,channel]);
       return complete(c,job,'done','Complete',{brief_id:id,thread_id,runtime:discussion.runtime,topic_proposal:proposal,
-        topic_personal_updated:personalUpdated||undefined});
+        topic_personal_updated:appliedEdit?true:undefined,topic_change:appliedEdit});
     });
   }
   const research=await researchChat(db,job,config.fetcher ?? fetch);
@@ -361,7 +359,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     const events=research.eventSearch?await discoveredEventCards(c,job,research.eventSearch):undefined;
     const supported=research.reason==='observed'&&(facts.length>0||Boolean(events?.length));
     const reply=research.reply?.flatMap(({sources,...block})=>{
-      if((block.kind==='clarification'||block.kind==='unconfirmed')&&!sources.length)return [{...block,evidence_ids:[]}];
+      if((block.kind==='clarification'||block.kind==='unconfirmed'||block.kind==='discussion')&&!sources.length)return [{...block,evidence_ids:[]}];
       if(!sources.length||sources.some(source=>!evidenceBySource.has(source)))return [];
       const ids=new Set(sources.flatMap(source=>[...(evidenceBySource.get(source) ?? [])]));
       return [{...block,evidence_ids:[...ids]}];

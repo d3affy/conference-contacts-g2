@@ -1015,6 +1015,46 @@ async function telegram(id) {
   return response.json().token;
 }
 
+test('a quoted passage in Chat is sent as context and survives reopening the thread',enabled,async t=>{
+  const settings={BEFOREHI_PAID:'1',OPENAI_API_KEY:'synthetic-quote-key',BEFOREHI_RESEARCH_RUNTIME:'responses'};
+  const previous=Object.fromEntries(Object.keys(settings).map(key=>[key,process.env[key]]));
+  Object.assign(process.env,settings);
+  t.after(()=>{
+    for(const [key,value] of Object.entries(previous)) {
+      if(value===undefined)delete process.env[key];
+      else process.env[key]=value;
+    }
+  });
+  const token=await telegram(8095251);
+  const text='What is one learning goal for the meeting?';
+  const question='Can you explain this part?';
+  const explanation='Pick one thing you want to find out during the meeting and prepare a question about it.';
+  const longerQuote='Background on how the team reviews prototypes. '.repeat(19)+'End of the passage.';
+  const attachments=[{kind:'quote',text},{kind:'quote',text:longerQuote}];
+  const reply=(kind,text)=>Response.json({status:'completed',usage:{input_tokens:100,output_tokens:100},
+    output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({reply:[{kind,text,sources:[]}]})}]}]});
+  const first=await request('POST','/chat/turns',token,{message:'How should I prepare?',client_request_id:'quote-first'});
+  assert.equal(first.statusCode,202,first.body);
+  await runBeforehiOne(db,{...config,fetcher:async()=>reply('clarification',text)});
+  const {thread_id}=first.json();
+  const submitted=await request('POST','/chat/turns',token,{message:question,thread_id,
+    client_request_id:'quote-followup',attachments});
+  assert.equal(submitted.statusCode,202,submitted.body);
+  await runBeforehiOne(db,{...config,fetcher:async(url,options)=>{
+    assert.equal(url,'https://api.openai.com/v1/responses');
+    const {input}=JSON.parse(options.body);
+    assert.deepEqual(JSON.parse(input[0].content).quotedPassages,[text,longerQuote]);
+    assert.equal(JSON.parse(input[0].content).question,question);
+    return reply('discussion',explanation);
+  }});
+  const reopened=(await request('GET','/chat/threads/'+thread_id,token)).json();
+  assert.equal(reopened.items[0].brief.answer.detail,text);
+  const followup=reopened.items.at(-1);
+  assert.equal(followup.question,question);
+  assert.deepEqual(followup.attachments,attachments);
+  assert.equal(followup.brief.answer.detail,explanation);
+});
+
 test('Ask keeps a removable Brief snapshot per turn and only applies personal edits when authorized',enabled,async()=>{
   const user=8095201;
   const token=await telegram(user);
@@ -1044,19 +1084,65 @@ test('Ask keeps a removable Brief snapshot per turn and only applies personal ed
   };
   const observed=await send('Мира попросила демо','topic-suggest-note');
   assert.equal(observed.topic_proposal.edit.action,'add_note');
+  assert.equal(observed.brief.answer.detail,'Add this to your Brief notes?');
+  assert.equal(observed.topic_change,undefined);
   assert.deepEqual((await open()).personal.notes,[]);
   const confirm=await request('POST','/chat/topics/'+topic.thread_id+'/brief',token,{action:'confirm',job_id:observed.id,
     version:observed.topic_proposal.version,client_request_id:'topic-confirm-note',approved:true});
   assert.equal(confirm.statusCode,200,confirm.body);
+  assert.deepEqual(confirm.json().topic_change,{action:'add_note',text:'Мира попросила демо'});
   assert.equal((await open()).personal.notes[0].text,'Мира попросила демо');
-  assert.equal((await thread()).items.at(-1).topic_proposal.resolved,true);
+  const approved=(await thread()).items.at(-1);
+  assert.equal(approved.topic_proposal.resolved,true);
+  assert.deepEqual(approved.topic_change,confirm.json().topic_change);
 
-  await send('Отметь, что мы поговорили','topic-mark-met');
+  const declined=await send('Мира попросила ссылку','topic-suggest-link-note');
+  const reject=await request('POST','/chat/topics/'+topic.thread_id+'/brief',token,{action:'confirm',job_id:declined.id,
+    version:declined.topic_proposal.version,client_request_id:'topic-reject-note',approved:false});
+  assert.equal(reject.statusCode,200,reject.body);
+  assert.equal(reject.json().topic_change,undefined);
+  assert.equal((await thread()).items.at(-1).topic_change,undefined);
+
+  const marked=await send('Отметь, что мы поговорили','topic-mark-met');
+  assert.deepEqual(marked.topic_change,{action:'mark',marked:true});
+  assert.equal(marked.brief.answer.detail,'Marked.');
   assert.equal((await open()).personal.marked,true);
   const update=await send('Замени вопрос для знакомства на «Как команда собирает правки к прототипам?»','topic-update-opener');
+  const change={action:'set_conversation',text:'Как команда собирает правки к прототипам?'};
   const polled=(await request('GET','/jobs/'+update.id,token)).json();
-  assert.equal(polled.result.personal.conversation,'Как команда собирает правки к прототипам?');
-  assert.equal((await open()).personal.conversation,'Как команда собирает правки к прототипам?');
+  assert.deepEqual(polled.result.topic_change,change);
+  assert.equal(polled.result.personal.conversation,change.text);
+  assert.equal((await open()).personal.conversation,change.text);
+
+  await send('Замени вопрос для знакомства на «Что команда меняет после тестов?»','topic-update-opener-again');
+  assert.equal((await open()).personal.conversation,'Что команда меняет после тестов?');
+  assert.deepEqual((await thread()).items.find(item=>item.id===update.id).topic_change,change);
+
+  const separate=await request('POST','/chat/turns',token,{
+    message:'Help me prepare some questions',context:{brief_id:id},client_request_id:'topic-separate-chat'});
+  assert.equal(separate.statusCode,202,separate.body);
+  await runBeforehiOne(db,config);
+  const history=async path=>{
+    const result=await request('GET',path,token);
+    assert.equal(result.statusCode,200,result.body);
+    return result.json();
+  };
+  const firstPage=await history('/chat/history?limit=1');
+  assert.deepEqual(firstPage.items.map(item=>item.thread_id),[separate.json().thread_id]);
+  assert.equal(firstPage.items[0].title,separate.json().thread_title);
+  const secondPage=await history('/chat/history?limit=1&cursor='+encodeURIComponent(firstPage.next_cursor));
+  assert.deepEqual(secondPage.items.map(item=>item.thread_id),[topic.thread_id]);
+  assert.equal(secondPage.items[0].title,'Mira Lee');
+  assert.equal(secondPage.items[0].brief.id,id);
+  assert.equal(secondPage.next_cursor,null);
+  for(const item of [...firstPage.items,...secondPage.items]) {
+    const reopened=await request('POST','/chat/topics/open',token,
+      {ref:{kind:'thread',brief_id:item.brief.id,thread_id:item.thread_id},prepare:false});
+    assert.equal(reopened.statusCode,200,reopened.body);
+    assert.equal(reopened.json().thread_id,item.thread_id);
+  }
+  assert.ok((await thread()).items.length>3);
+  assert.ok((await history('/history')).items.filter(item=>item.thread_id===topic.thread_id).length>3);
 });
 
 test('Telegram rejects expiry, tampering and replay, and does not cache an authenticated response', enabled, async () => {

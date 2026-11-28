@@ -1,8 +1,8 @@
-export function permittedChatText(message:string) {
+export function permittedChatText(message:string,maxLength=800) {
   return message.replace(/https?:\/\/\S+/gi,'[link]')
     .replace(/\b(?:sk-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9_-]{12,}|(?:token|secret|password|api[_ ]?key)\s*[:=]\s*\S+)/gi,'[removed]')
     .replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi,'[email]')
-    .replace(/(?:\+\d[\d ().-]{8,}\d)/g,'[phone]').slice(0,800);
+    .replace(/(?:\+\d[\d ().-]{8,}\d)/g,'[phone]').slice(0,maxLength);
 }
 
 function compactTitle(value:string) {

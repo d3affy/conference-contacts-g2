@@ -1,8 +1,8 @@
 import { BeforehiError } from './beforehi-client.ts';
-import type { BookmarkPage, Brief, BriefAttachment, ChatContext, ChatThread, Job, OpenTopic, Started, TopicRef, TopicPersonal } from './beforehi-client.ts';
+import type { BookmarkPage, Brief, ChatAttachment, ChatContext, ChatThread, ChatTurn, Job, OpenTopic, Started, TopicRef, TopicPersonal } from './beforehi-client.ts';
 
 type Request = <T>(path: string, method?: string, data?: unknown) => Promise<T>;
-type Question = { message: string; threadId?: string; context?: ChatContext; timezone?: string; attachments?: BriefAttachment[] };
+type Question = { message: string; threadId?: string; context?: ChatContext; timezone?: string; attachments?: ChatAttachment[] };
 type ChatStarted = Started & { thread_id: string };
 type BriefResult = NonNullable<Job['result']> & { brief: Brief };
 type SaveReceipt = { bookmark_id: string; saved_at: string };
@@ -106,7 +106,7 @@ export function createBeforehiWorkflow(request: Request) {
     openTopic: (ref: TopicRef, { prepare = true, retry = false } = {}) =>
       request<OpenTopic>('/chat/topics/open', 'POST', { ref, prepare, retry }),
     editTopic: (threadId:string, edit:Record<string,unknown>) =>
-      request<TopicPersonal>('/chat/topics/' + encodeURIComponent(threadId) + '/brief', 'POST', edit),
+      request<TopicPersonal & Pick<ChatTurn,'topic_change'>>('/chat/topics/' + encodeURIComponent(threadId) + '/brief', 'POST', edit),
     loadRecentChat: () => request<{ thread_id: string | null }>('/chat/recent'),
     loadThread: (id: string, before?: string) => request<ChatThread>('/chat/threads/' + encodeURIComponent(id) +
       (before ? '?before=' + encodeURIComponent(before) : '')),

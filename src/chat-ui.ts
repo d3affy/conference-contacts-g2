@@ -1,5 +1,6 @@
 import { escapeHtml as e,safeHref } from './mini-ui.ts';
-import type { Brief,BriefAttachment,ChatTurn,ProgrammeItem,Source } from './beforehi-client';
+import { topicEditConfirmation,topicProposalPrompt } from '../server/topic-copy.ts';
+import type { Brief,ChatAttachment,ChatTurn,ProgrammeItem,Source } from './beforehi-client';
 
 export function evidenceLink(source:Pick<Source,'url'|'label'>,kind='citation') {
   const href=safeHref(source.url);
@@ -43,10 +44,19 @@ export function recommendationList(label:string,items:ProgrammeItem[],group:'mee
   }).join('')+'</ul>';
 }
 
-const attachmentLabels:Record<BriefAttachment['kind'],string>={
-  conversation:'Conversation starter',note:'Personal note',why:'Recommendation',overview:'Brief overview',fact:'Brief fact',
+const attachmentLabels:Record<ChatAttachment['kind'],string>={
+  conversation:'Conversation starter',note:'Personal note',why:'Recommendation',overview:'Brief overview',fact:'Brief fact',quote:'Quote',
 };
-export const attachmentLabel=(kind:BriefAttachment['kind'])=>attachmentLabels[kind];
+export const attachmentLabel=(kind:ChatAttachment['kind'])=>attachmentLabels[kind];
+
+function renderTopicChange(change:ChatTurn['topic_change']) {
+  if(!change)return '';
+  const label=change.action==='set_conversation'?attachmentLabel('conversation'):
+    change.action==='mark'?'Brief status':attachmentLabel('note');
+  const value=change.action==='mark'?(change.marked?'Marked':'Unmarked'):
+    change.action==='remove_note'?'Note removed':change.text;
+  return '<div class="talk topic-change"><strong>'+e(label)+'</strong><p>'+e(value)+'</p></div>';
+}
 
 function options(brief:Brief,turnId:string) {
   if (brief.answer.outcome!=='ambiguous')return '';
@@ -61,24 +71,28 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
   eventCard?:(event:NonNullable<Brief['answer']['event']>,briefId:string)=>string;eventChoices?:(turn:ChatTurn)=>string}={}) {
   const {brief}=turn;
   const pending=turn.state==='queued'||turn.state==='running';
-  const view=showBrief && brief && !brief.answer.events && (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
+  const event=showBrief?brief?.answer.event:undefined;
+  const view=showBrief && brief && !brief.answer.events && !(event&&eventCard) &&
+    (brief.answer.evidence.length>0 || brief.answer.outcome==='supported');
   const events=brief?.answer.events;
+  const eventMessages=brief&&eventCard?(events?.map(result=>eventCard(result,result.brief_id)).join('') ?? '')+
+    (event?eventCard(event,brief.id):''):'';
   const suggestedLinks=brief?.answer.event_links?.flatMap(source=>{
     const link=evidenceLink(source);
     return link?['<li>'+link+'</li>']:[];
   }) ?? [];
-  const answer=brief?briefFacts(brief,collapseSources):
+  const notice=turn.topic_proposal?topicProposalPrompt(turn.topic_proposal.edit):
+    turn.topic_change?topicEditConfirmation(turn.topic_change):undefined;
+  const answer=notice?'<p>'+e(notice)+'</p>':brief?briefFacts(brief,collapseSources):
     '<p'+(pending?' aria-live="polite"':'')+'>'+e(turn.stage || (pending?'Preparing your answer…':'This turn could not be completed.'))+'</p>';
-  const attached=turn.attachments?.length?'<div class="chat-brief-attachments" aria-label="Attached brief sections">'+turn.attachments.map(item=>
+  const attached=turn.attachments?.length?'<div class="chat-brief-attachments" aria-label="Attachments">'+turn.attachments.map(item=>
     '<details class="chat-brief-chip"><summary>'+e(attachmentLabel(item.kind))+'</summary><p>'+e(item.text)+'</p></details>').join('')+'</div>':'';
   const pendingEdit=turn.topic_proposal&&!turn.topic_proposal.resolved?turn.topic_proposal.edit:undefined;
-  const ru=/\p{Script=Cyrillic}/u.test(turn.question);
   const proposal=pendingEdit?'<div class="topic-proposal">'+
-    (typeof pendingEdit.text==='string'?'<blockquote>'+e(pendingEdit.text)+'</blockquote>':'')+
+    ('text' in pendingEdit?'<blockquote>'+e(pendingEdit.text)+'</blockquote>':'')+
     '<div><button type="button" class="button secondary" data-action="topic-proposal" data-id="'+e(turn.id)+'|approve">'+
-    (pendingEdit.action==='add_note'?(ru?'Добавить заметку':'Add note'):(ru?'Подтвердить':'Confirm'))+'</button>'+
-    '<button type="button" class="button quiet" data-action="topic-proposal" data-id="'+e(turn.id)+'|reject">'+
-    (ru?'Не сейчас':'Not now')+'</button></div></div>':'';
+    (pendingEdit.action==='add_note'?'Add note':'Confirm')+'</button>'+
+    '<button type="button" class="button quiet" data-action="topic-proposal" data-id="'+e(turn.id)+'|reject">Cancel</button></div></div>':'';
   const ask=brief?.answer.conversation?
     '<div class="talk"><strong>Conversation starter</strong><p>'+e(brief.answer.conversation)+'</p></div>':'';
   const retry=turn.reason==='provider_unavailable'&&brief?.answer.outcome==='partial'?
@@ -87,12 +101,11 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
   return '<article class="chat-turn" data-turn="'+e(turn.id)+'" data-chat-state="'+e(turn.state)+'" data-chat-runtime="'+e(turn.runtime ?? '')+'">'+
     '<div class="bubble-user">'+attached+'<span class="sr-only">You: </span>'+e(turn.question)+'</div>'+
     '<section class="bubble-assistant'+(pending?' pending':'')+'" aria-label="BeforeHi">'+
-      (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+proposal+
+      (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+renderTopicChange(turn.topic_change)+proposal+
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
       (brief?options(brief,turn.id):'')+(brief?.answer.event_choices?.length&&eventChoices?eventChoices(turn):'')+retry+
-      (events?.length&&eventCard?'<div class="event-result-list">'+events.map(event=>eventCard(event,event.brief_id)).join('')+'</div>':'')+
       (suggestedLinks.length?'<details class="chat-sources"><summary>'+(/\p{Script=Cyrillic}/u.test(turn.question)?
         'Ссылки для проверки условий':'Links to check event details')+'</summary><ul>'+suggestedLinks.join('')+'</ul></details>':'')+
-      (showBrief&&brief?.answer.event&&eventCard?eventCard(brief.answer.event,brief.id):view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
-        '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section></article>';
+      (view?'<button type="button" class="inline-card" data-action="chat-card" data-id="'+e(brief.id)+'"><span><strong>'+e(brief.title)+'</strong>'+
+        '<small>Open brief</small></span><span aria-hidden="true">›</span></button>':'')+'</section>'+eventMessages+'</article>';
 }
