@@ -4,7 +4,8 @@ import type { Pool } from 'pg';
 import type { BeforehiConfig } from './config.ts';
 import { authenticate, lockPrincipal, receipt, telegramOnly } from './accounts.ts';
 import type { Principal } from './accounts.ts';
-import { telegramSession } from './auth-telegram.ts';
+import { restartTelegramSession, telegramSession } from './auth-telegram.ts';
+import { deleteAccount } from './account-deletion.ts';
 import { allowUsage, digest, transaction } from './db.ts';
 import { chooseTransfer, confirmPairing, pairingStatus, startPairing, unlinkInstallation } from './pairing.ts';
 import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listChatHistory, listHistory, pageLimit, updateBookmark, removeHistory, saveBookmark } from './personal.ts';
@@ -48,6 +49,11 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     await limit('telegram:ip:' + digest(req.ip), 120);
     return telegramSession(db, field(fields(req.body).initData, 8192, 'Telegram authorization'), config.botToken);
   });
+  app.post('/auth/telegram/restart', {bodyLimit: 1024}, async req => {
+    if (!config.botToken) throw problem(503, 'Telegram sign-in is unavailable.');
+    await limit('telegram:ip:' + digest(req.ip), 120);
+    return restartTelegramSession(db, field(fields(req.body).restart_token, 512, 'Restart token'), config.botToken);
+  });
   app.post('/telegram/webhook', {bodyLimit: 64_000}, async req => {
     await receiveUpdate(db, config, req.headers['x-telegram-bot-api-secret-token'], req.body);
     return {ok: true};
@@ -80,6 +86,14 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       const account = await db.query<{linked: boolean; devices: number}>(`SELECT telegram_user_id IS NOT NULL AS linked,
         (SELECT count(*)::int FROM account_installations WHERE account_id=$1) AS devices FROM accounts WHERE id=$1`, [p.account]);
       return { channel: p.channel, linked: account.rows[0].linked, devices: account.rows[0].devices };
+    });
+    api.delete('/account', {bodyLimit: 1024}, async req => {
+      const p = principal(req);
+      telegramOnly(p);
+      const body = fields(req.body ?? {});
+      if (body.confirm !== true) throw problem(400, 'Confirm that you want to delete your account.');
+      if (!config.botToken) throw problem(503, 'Telegram sign-in is unavailable.');
+      return deleteAccount(db, p, config.botToken);
     });
     api.get('/calendar/connect', async req => {
       const p = principal(req);

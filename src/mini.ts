@@ -72,6 +72,9 @@ const bot = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? '');
 const botLink = /^[a-z0-9_]{5,32}$/i.test(bot) ? 'https://t.me/' + bot : '';
 const sessionKey = 'beforehi:telegram-session';
 const activeChatKey = 'beforehi:active-chat';
+const restartKey = 'beforehi:account-restart';
+const launchHash = new URLSearchParams(telegram?.initData).get('hash') ?? '';
+let pendingRestart = '';
 const themeKey = 'beforehi:appearance';
 let themeMode:ThemeMode='telegram';
 try {themeMode=parseThemeMode(localStorage.getItem(themeKey));} catch {}
@@ -730,6 +733,22 @@ function profileResearchSettings() {
   return structure('Personalization','<div class="setting"><div><strong>Profile memory</strong><small>Review what shapes your recommendations.</small></div>'+action('Open','memory-open','','quiet')+'</div>');
 }
 
+function accountSettings() {
+  return structure('Account',
+    '<button type="button" class="button row delete-account-button" data-action="delete-account" aria-haspopup="dialog" '+
+    'aria-labelledby="delete-account-label" aria-describedby="delete-account-description"'+(busy?' disabled':'')+'>'+
+    '<span class="row-copy"><strong id="delete-account-label">Delete account</strong>'+
+    '<small id="delete-account-description">Erase your BeforeHi data and start over.</small></span></button>');
+}
+
+function openDeleteAccountSheet() {
+  showBottomSheet('Delete your account?',
+    '<p class="delete-account-warning">Your chats, saved events, notes and profile memory will be erased. Connected sources and glasses will be disconnected. This cannot be undone.</p>'+
+    '<div class="delete-account-actions">'+action('Cancel','sheet-close','','quiet')+action('Delete my account','delete-account-submit','','delete-account-button')+'</div>'+
+    '<p class="bottom-sheet-status" role="status"></p>');
+  syncBottomSheet();
+}
+
 async function openMemorySheet(offset=0,q='') {
   showBottomSheet('Profile memory','<form class="memory-search" data-form="memory-search"><input name="q" aria-label="Search memory" type="search" placeholder="Search memory" value="'+e(q)+'"><button class="button secondary">Search</button></form><div class="memory-list" aria-live="polite">'+empty('Loading…')+'</div><p class="bottom-sheet-status" role="status"></p>');
   const list=bottomSheet.querySelector<HTMLElement>('.memory-list')!;
@@ -784,7 +803,7 @@ function settings() {
     structure('Glasses','<div class="setting"><div><strong>' + (devices ? 'Glasses linked' : 'Link your glasses') +
     '</strong><small>Open BeforeHi on the glasses for an eight-digit code.</small></div></div>' +
     form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link')) +
-    historySettings + demoSettings;
+    historySettings + demoSettings + accountSettings();
 }
 
 function bookRow(item:Bookmark) {
@@ -1549,10 +1568,23 @@ async function operation(name:string,fn:()=>Promise<void>) {
   notice='';
   busy=name;
   render();
-  try { await fn(); }
+  try {
+    if (setup && pendingRestart) {
+      const fresh=await request<{token:string}>('/auth/telegram/restart','POST',{restart_token:pendingRestart});
+      token=fresh.token;
+      sessionStorage.setItem(sessionKey,token);
+      pendingRestart='';
+      sessionStorage.removeItem(restartKey);
+    }
+    await fn();
+  }
   catch (err) {
     error=err instanceof Error ? err.message : 'Could not complete the request.';
-    if (err instanceof BeforehiError && err.status===401) loseSession();
+    if (err instanceof BeforehiError && err.status===401) {
+      pendingRestart='';
+      sessionStorage.removeItem(restartKey);
+      loseSession();
+    }
   } finally { busy='';render(); }
 }
 
@@ -1996,6 +2028,20 @@ root.addEventListener('click',event=>{
     });return;
   }
   if(kind==='memory-open') { openMemorySheet(); return; }
+  if(kind==='delete-account') { openDeleteAccountSheet(); return; }
+  if(kind==='delete-account-submit') {
+    if(busy)return;
+    void operation('Deleting…',async()=>{
+      const result=await request<{restart_token:string}>('/account','DELETE',{confirm:true});
+      cancelDictation();
+      loseSession();
+      sessionStorage.setItem(restartKey,launchHash+':'+result.restart_token);
+      try {localStorage.removeItem(themeKey);} catch {}
+      // Discard old drafts, cached pages and in-flight UI callbacks together.
+      window.location.reload();
+    });
+    return;
+  }
   if(kind==='memory-more'&&profileMemoryNext!==null) { const q=bottomSheet.querySelector<HTMLInputElement>('[name="q"]')?.value||''; openMemorySheet(profileMemoryNext,q); return; }
   if(kind==='source-refresh'){
     void operation('Refreshing…',async()=>{
@@ -2204,7 +2250,7 @@ function updateTheme() {
 updateTheme();
 systemTheme.addEventListener('change',updateTheme);
 telegram?.onEvent?.('themeChanged',updateTheme);
-telegram?.onEvent?.('settingsButtonClicked',()=>void selectTab('settings'));
+telegram?.onEvent?.('settingsButtonClicked',()=>{if(signed&&!setup)void selectTab('settings');});
 telegram?.ready();
 telegram?.expand();
 
@@ -2302,6 +2348,15 @@ async function boot() {
   try {
     if(!plugin) {
       if(!telegram?.initData)return;
+      const restart=sessionStorage.getItem(restartKey);
+      if(restart?.startsWith(launchHash+':')) {
+        pendingRestart=restart.slice(launchHash.length+1);
+        signed=true;
+        setup=true;
+        notice='Your account was deleted.';
+        return;
+      }
+      if(restart)sessionStorage.removeItem(restartKey);
       token=sessionStorage.getItem(sessionKey) ?? '';
       if(token) {
         try {if ((await request<{channel:string}>('/session')).channel!=='telegram')token='';}

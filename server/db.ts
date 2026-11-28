@@ -98,6 +98,14 @@ export async function migrate(db: Pool) {
       await c.query(await readFile(new URL('./schema-user-memory.sql',import.meta.url),'utf8'));
       await c.query(await readFile(new URL('./schema-github-private.sql',import.meta.url),'utf8'));
     }
+    const purgeMigration = await c.query('INSERT INTO beforehi_schema_migrations VALUES (12) ON CONFLICT DO NOTHING RETURNING version');
+    if (purgeMigration.rowCount) await c.query(`
+      DO $$ BEGIN
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_api') THEN
+          GRANT SELECT (scope_key), DELETE ON claims TO beforehi_api;
+        END IF;
+      END $$;
+    `);
   });
 }
 

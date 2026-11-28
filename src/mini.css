@@ -171,6 +171,12 @@ small { display: block; color: var(--hint); line-height: 1.25; margin-top: 4px; 
 .bottom-sheet .form small { margin:0; }
 .bottom-sheet-status { margin:0; color:var(--hint); font-size:.875rem; overflow-wrap:anywhere; }
 .bottom-sheet-error { color:var(--error); }
+.delete-account-warning { margin:0; line-height:1.45; }
+.delete-account-actions { display:flex; justify-content:flex-end; gap:8px; }
+.delete-account-button { background:color-mix(in srgb,var(--error) 14%,var(--panel)); color:var(--error); border:1px solid color-mix(in srgb,var(--error) 45%,transparent); }
+.delete-account-button:hover { background:color-mix(in srgb,var(--error) 22%,var(--panel)); }
+.delete-account-button small { color:inherit; font-weight:normal; }
+.panel > .delete-account-button:focus-visible { outline-color:currentColor; outline-offset:-3px; }
 .setup-shell { padding-block-end:max(16px, env(safe-area-inset-bottom)); }
 .onboarding { display:grid; gap:12px; padding-block-start:clamp(12px,4vh,34px); }
 .onboarding .page-heading { margin-block-end:6px; }
