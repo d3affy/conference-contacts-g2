@@ -59,18 +59,18 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     return {ok: true};
   });
   app.get<{Querystring: {state?: string; code?: string; error?: string}}>('/calendar/callback', async (req, reply) => {
-    const connected = await finishCalendar(db, config, req.query);
+    const {connected,telegram} = await finishCalendar(db, config, req.query);
     return reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer')
       .header('Content-Security-Policy',"default-src 'none'; base-uri 'none'").type('text/html; charset=utf-8')
       .send(providerReturnPage('Calendar',connected?'Calendar connected. Return to BeforeHi to continue.':
-        'Calendar connection cancelled. You can continue in BeforeHi.',config.botUsername));
+        'Calendar connection cancelled. You can continue in BeforeHi.',telegram?config.botUsername:undefined));
   });
   app.get<{Querystring:{state?:string;code?:string;error?:string}}>('/profile/github/callback',async(req,reply)=>{
-    const connected=await finishGithubProfile(db,config,req.query);
+    const {connected,telegram}=await finishGithubProfile(db,config,req.query);
     return reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer')
       .header('Content-Security-Policy',"default-src 'none'; base-uri 'none'").type('text/html; charset=utf-8')
       .send(providerReturnPage('GitHub',connected?'GitHub projects imported. Return to BeforeHi to continue.':
-        'GitHub connection cancelled. You can continue in BeforeHi.',config.botUsername));
+        'GitHub connection cancelled. You can continue in BeforeHi.',telegram?config.botUsername:undefined));
   });
 
   await app.register(async api => {
@@ -89,10 +89,8 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     });
     api.delete('/account', {bodyLimit: 1024}, async req => {
       const p = principal(req);
-      telegramOnly(p);
       const body = fields(req.body ?? {});
       if (body.confirm !== true) throw problem(400, 'Confirm that you want to delete your account.');
-      if (!config.botToken) throw problem(503, 'Telegram sign-in is unavailable.');
       return deleteAccount(db, p, config.botToken);
     });
     api.get('/calendar/connect', async req => {
@@ -156,7 +154,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.get<Id>('/pairings/:id', req => pairingStatus(db, principal(req), idField(req.params.id)));
     api.post<Id>('/pairings/:id/legacy-choice', {bodyLimit: 2048}, async req => {
       const body = fields(req.body);
-      return chooseTransfer(db, principal(req), idField(req.params.id), body.choice, body.revision);
+      return chooseTransfer(db, principal(req), idField(req.params.id), body.choice, body.revision, config);
     });
     api.delete('/pairings/current', async (req, reply) => {
       await unlinkInstallation(db, principal(req));
@@ -176,7 +174,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
     api.get('/profile/setup',async req=>({...await readProfileSetup(db,principal(req).account,config),github_private:githubPrivateEnabled(config)}));
     api.get<{Querystring:{q?:string;offset?:string}}>('/profile/memory',req=>{
-      const p=principal(req);telegramOnly(p);
+      const p=principal(req);
       const offset=Number(req.query.offset??0);
       if(!Number.isSafeInteger(offset)||offset<0)throw problem(400,'Invalid offset.');
       return listMemoryFacts(db,p.account,config,String(req.query.q??'').slice(0,160),offset);
@@ -189,7 +187,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       await editMemoryFact(db,principal(req),req.params.id,null,config);return reply.code(204).send();
     });
     api.post('/profile/linkedin/archive',{bodyLimit:27_000_000},async(req,reply)=>{
-      const p=principal(req);telegramOnly(p);await limit('linkedin-archive:'+p.account,5);
+      const p=principal(req);await limit('linkedin-archive:'+p.account,5);
       const data=fields(req.body).data;
       if(typeof data!=='string'||!data.length||data.length>26_666_668||/[^a-z0-9+/=]/iu.test(data))throw problem(400,'Choose a ZIP archive up to 20 MB.');
       const bytes=Buffer.from(data,'base64');
@@ -198,7 +196,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       return reply.code(201).send({imported:true});
     });
     api.post<Id>('/profile/sources/:id/refresh',async req=>{
-      const p=principal(req);telegramOnly(p);await limit('profile-refresh:'+p.account,20);
+      const p=principal(req);await limit('profile-refresh:'+p.account,20);
       const id=idField(req.params.id);
       const row=(await db.query('SELECT provider FROM profile_sources WHERE owner=$1 AND id=$2',[p.account,id])).rows[0];
       if(!row)throw problem(404,'Source unavailable.');

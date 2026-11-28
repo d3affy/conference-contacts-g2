@@ -3,7 +3,7 @@ import { digest, transaction } from './db.ts';
 import { grantActive } from './personal.ts';
 import { extractFacets } from './facets.ts';
 import { permittedChatText } from './chat-title.ts';
-import { lockPrincipal, telegramOnly, type Principal } from './accounts.ts';
+import { lockPrincipal, type Principal } from './accounts.ts';
 import { problem } from './input.ts';
 import { beforehiConfig, type BeforehiConfig } from './config.ts';
 import { allowedPrivateSources } from './github-private.ts';
@@ -45,6 +45,20 @@ export function declaredTurnMemory(message:string,recorded?:unknown):Declaration
 
 type ImportedFact={kind:string;text:string;subject?:string;from?:string;to?:string;observedAt?:string;private?:boolean};
 type ImportedRow={id:string;provider:string;label:string;summary:string;projects:{name:string;description:string}[];facts:ImportedFact[];last_success_at:Date|null};
+type SourceContent=Pick<ImportedRow,'summary'|'projects'|'facts'>;
+function profileFacts(source:SourceContent,basic=false):ImportedFact[] {
+  if(source.facts.length&&!basic)return source.facts;
+  return [...source.projects.map(p=>({kind:'project',text:p.description||p.name,subject:p.name})),
+    {kind:'profile',text:source.summary}];
+}
+function profileFactKey(sourceId:string,item:ImportedFact) {
+  return [sourceId,item.kind,clean(item.subject,150),clean(item.text)].join('/');
+}
+export function sourceMemoryAliases(source:SourceContent,oldId:string,newId:string) {
+  const evidence=[...profileFacts(source),...profileFacts(source,true)];
+  return new Map(evidence.filter(item=>item.text).map(item=>
+    [digest(profileFactKey(oldId,item)),digest(profileFactKey(newId,item))]));
+}
 type Signal={id:string;kind:string;text:string;date:Date;thread?:string;memory?:Declaration[];title?:string};
 
 async function collect(db:Pool,owner:string,options:Options) {
@@ -112,10 +126,7 @@ async function collect(db:Pool,owner:string,options:Options) {
     if(source.provider==='github_private'&&!permittedRepos.has(source.id))continue;
     const confidential=['github_private','linkedin_archive'].includes(source.provider);
     if(options.basic&&confidential)continue;
-    const evidence=source.facts.length&&!options.basic?source.facts:[
-      ...source.projects.map(p=>({kind:'project',text:p.description||p.name,subject:p.name})),
-      {kind:'profile',text:source.summary},
-    ] as ImportedFact[];
+    const evidence=profileFacts(source,options.basic);
     const lastContribution=new Map<string,string>();
     for(const item of evidence){
       if(!item.subject||!item.observedAt||!['contribution','commit','pull_request'].includes(item.kind))continue;
@@ -132,7 +143,7 @@ async function collect(db:Pool,owner:string,options:Options) {
       const projectDate=['project','readme','topic'].includes(item.kind)?lastContribution.get(subject.toLowerCase()):undefined;
       const date=item.observedAt??item.to??item.from??projectDate;
       const active=(projectDate||['contribution','commit','pull_request'].includes(item.kind))&&date&&Date.now()-Date.parse(date)<45*86400_000;
-      add([source.id,item.kind,subject,body].join('/'),item.kind,value+(when?' ('+when+')':''),source.label,confidential||!!item.private,ended?2:active?11:6,date,ended,source.last_success_at?.toISOString());
+      add(profileFactKey(source.id,item),item.kind,value+(when?' ('+when+')':''),source.label,confidential||!!item.private,ended?2:active?11:6,date,ended,source.last_success_at?.toISOString());
     }
   }
   const threadLast=new Map<string,string>(),repeat=new Map<string,Set<string>>();
@@ -209,7 +220,6 @@ export async function listMemoryFacts(db:Pool,owner:string,config:BeforehiConfig
 }
 
 export async function editMemoryFact(db:Pool,p:Principal,id:string,replacement:string|null,config?:BeforehiConfig){
-  telegramOnly(p);
   if(!/^[a-f0-9]{64}$/u.test(id)||replacement!==null&&(!clean(replacement)||replacement.length>600))throw problem(400,'Invalid memory update.');
   const found=(await collect(db,p.account,{config})).find(f=>f.id===id);
   if(!found)throw problem(404,'This memory is no longer available.');

@@ -1,22 +1,22 @@
 import type { Pool } from 'pg';
 import type { Principal } from './accounts.ts';
-import { telegramOnly } from './accounts.ts';
 import { transaction } from './db.ts';
 import { problem } from './input.ts';
 import { issueRestartToken } from './auth-telegram.ts';
 
-export async function deleteAccount(db: Pool, principal: Principal, botToken: string) {
-  telegramOnly(principal);
+export async function deleteAccount(db: Pool, principal: Principal, botToken?: string) {
   const owner = principal.account;
   return transaction(db, async client => {
     // Pairing also locks installations before their account. Keep an unlink from
     // transferring a device between the ownership check and deletion.
     await client.query(`SELECT i.id FROM installations i JOIN account_installations ai ON ai.installation_id=i.id
       WHERE ai.account_id=$1 ORDER BY i.id FOR UPDATE OF i,ai`, [owner]);
-    const { rows: [account] } = await client.query<{telegram_user_id: string}>(`
-      SELECT a.telegram_user_id FROM accounts a JOIN telegram_sessions s ON s.account_id=a.id
-      WHERE a.id=$1 AND a.telegram_user_id IS NOT NULL AND s.token_hash=$2 AND s.expires_at>now()
-      FOR UPDATE OF a,s`, [owner, principal.sessionHash]);
+    const { rows: [account] } = await client.query<{telegram_user_id: string | null}>(`
+      SELECT a.telegram_user_id FROM accounts a WHERE a.id=$1 AND EXISTS (
+        SELECT 1 FROM telegram_sessions s WHERE s.account_id=a.id AND s.token_hash=$2 AND s.expires_at>now()
+        UNION ALL SELECT 1 FROM installations i JOIN account_installations ai ON ai.installation_id=i.id
+          WHERE ai.account_id=a.id AND i.id=$3 AND i.token_hash=$2)
+      FOR UPDATE OF a`, [owner, principal.sessionHash,principal.installation??null]);
     if (!account) throw problem(401, 'Session expired.');
 
     const { rows } = await client.query<{installation_id: string}>(
@@ -41,7 +41,9 @@ export async function deleteAccount(db: Pool, principal: Principal, botToken: st
     // Deleting sessions removes their OAuth states. The remaining private data
     // (sources, profile memory, personal Briefs and GitHub credentials) cascades.
     await client.query('DELETE FROM telegram_sessions WHERE account_id=$1', [owner]);
+    await client.query('DELETE FROM oauth_states WHERE owner=$1', [owner]);
     await client.query('DELETE FROM accounts WHERE id=$1', [owner]);
-    return { restart_token: issueRestartToken(account.telegram_user_id, botToken) };
+    return principal.channel==='telegram' && account.telegram_user_id && botToken
+      ? { restart_token: issueRestartToken(account.telegram_user_id, botToken) } : { deleted: true };
   });
 }

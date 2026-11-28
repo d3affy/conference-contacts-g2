@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { Pool,PoolClient } from 'pg';
-import { lockPrincipal,receipt,telegramOnly } from './accounts.ts';
+import { lockPrincipal,receipt } from './accounts.ts';
 import type { Principal } from './accounts.ts';
 import { digest, transaction } from './db.ts';
 import { field,fields,idField,problem } from './input.ts';
@@ -39,7 +39,6 @@ export async function readPreferences(db:Queryable,owner:string) {
 
 export async function savePreferences(db:Pool,p:Principal,value:unknown) {
   const body=fields(value);
-  if(body.runtime!==undefined)telegramOnly(p);
   const valueOrEmpty=(v:unknown,label:string) => typeof v==='string' && !v.trim() ? '' : field(v,320,label);
   return transaction(db,async c=>{
     await lockPrincipal(c,p);

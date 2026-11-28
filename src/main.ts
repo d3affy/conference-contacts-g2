@@ -1,11 +1,11 @@
-import './style.css';
+import conferenceStyles from './style.css?inline';
 import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk';
 import { connectHud } from './hud';
 import { LocalConferenceRepository } from './local-repository';
 import { createRepository, HttpConferenceRepository } from './http-repository';
 import { GlassesAssistant } from './glasses-assistant';
 import type { GlassesAction } from './glasses-assistant';
-import type { GlassesRoute } from './beforehi-plugin';
+import {registerPluginHost, type GlassesRoute} from './beforehi-plugin';
 import { renderPhone } from './phone';
 import { ConferenceSession, type SearchCheckpoint } from './session';
 import { readTabState, writeTabState } from './tab-storage';
@@ -27,44 +27,44 @@ const checkpoint: SearchCheckpoint = {
 const session = new ConferenceSession(repository, draw, checkpoint);
 const assistant=repository instanceof HttpConferenceRepository ? new GlassesAssistant(repository,draw) : undefined;
 const act: Act = (action, id, value) => {
+  if(action==='bh-select'&&id==='directory')directoryOpen=true;
   if(action.startsWith('bh-')) void assistant?.act(action as GlassesAction,id,value);
   else void session.act(action, id, value);
 };
 let device = 'On phone';
 let refreshHud: (() => void) | undefined;
 const currentView = () => ({...session.view(device),beforehi:assistant?.snapshot()});
-let sharedFrame:HTMLIFrameElement|undefined;
-let eventSearchOpen=false;
+const directoryStyle=document.createElement('style');
+directoryStyle.textContent=conferenceStyles;
+directoryStyle.media=assistant?'not all':'all';
+document.head.append(directoryStyle);
+let directoryOpen=!assistant;
 let glassesListener:((route:GlassesRoute)=>void)|undefined;
 let lastGlassesRoute='';
-let reflectingBrief=false;
+let mirroredBrief='';
 
 if(repository instanceof HttpConferenceRepository && assistant) {
   const http=repository, glasses=assistant;
-  const frame=document.createElement('iframe');
-  sharedFrame=frame;
-  frame.title='BeforeHi';
-  frame.className='beforehi-webview';
-  frame.allow='clipboard-write; microphone';
-  root.hidden=true;
-  window.beforeHiPluginHost=source=>{
-    if(source!==frame.contentWindow)return;
-    return {
-      request:http.beforehi.bind(http),
-      dictate:http.dictate.bind(http),
-      observeGlasses(listener) {glassesListener=listener;lastGlassesRoute='';publishGlassesRoute();},
-      presentBrief(brief,thread,saved) {
-        reflectingBrief=true;
-        try {glasses.presentBrief(brief,thread,saved);}
-        finally {reflectingBrief=false;}
-      },
-      pairing(action) {void glasses.act('bh-select',action);},
-      preparePairing() {return glasses.preparePairing();},
-      openEventSearch() {eventSearchOpen=true;glasses.openEventSearch();},
-    };
-  };
-  frame.src=new URL('./mini.html',document.baseURI).href;
-  root.after(frame);
+  registerPluginHost({
+    request:http.beforehi.bind(http),
+    dictate:http.dictate.bind(http),
+    observeGlasses(listener) {
+      glassesListener=listener;
+      const route=glasses.route();
+      if(route && route.kind!=='home') {lastGlassesRoute='';publishGlassesRoute();}
+    },
+    presentBrief(brief,thread,saved) {
+      mirroredBrief=brief.id;
+      glasses.presentBrief(brief,thread,saved);
+    },
+    pairing(action) {void glasses.act('bh-select',action);},
+    preparePairing() {return glasses.preparePairing();},
+    resetAccount() {
+      http.clearSession();
+      checkpoint.write(undefined);
+    },
+  });
+  void import('./mini');
 }
 
 function publishGlassesRoute() {
@@ -74,25 +74,26 @@ function publishGlassesRoute() {
   const key=JSON.stringify(route);
   if(lastGlassesRoute===key)return;
   lastGlassesRoute=key;
-  if(reflectingBrief)return;
-  eventSearchOpen=false;
+  if(route.kind==='brief'&&route.brief.id===mirroredBrief){mirroredBrief='';return;}
+  mirroredBrief='';
+  directoryOpen=false;
   glassesListener(route);
 }
 
 function phone() {
   publishGlassesRoute();
-  if(sharedFrame) {
-    sharedFrame.hidden=eventSearchOpen;
-    root.hidden=!eventSearchOpen;
-    if(!eventSearchOpen)return;
-  }
+  const shared=document.getElementById('beforehi');
+  if(shared)shared.hidden=directoryOpen;
+  root.hidden=!directoryOpen;
+  directoryStyle.media=directoryOpen?'all':'not all';
+  if(!directoryOpen)return;
   renderPhone(root,currentView(),act);
-  if(!sharedFrame)return;
+  if(!assistant)return;
   const launch=document.createElement('button');
   launch.type='button';
   launch.textContent='‹ Back to BeforeHi';
   launch.className='quiet-button beforehi-launch';
-  launch.addEventListener('click',()=>{eventSearchOpen=false;draw();});
+  launch.addEventListener('click',()=>{directoryOpen=false;void assistant.act('bh-open');draw();});
   root.prepend(launch);
 }
 
@@ -108,7 +109,11 @@ void waitForEvenAppBridge().then(bridge => connectHud(bridge, currentView, act, 
 }, repository.transcribe?.bind(repository))).then(refresh => {
   refreshHud = refresh;
   refresh();
-  if(assistant&&!assistant.snapshot().active&&!eventSearchOpen)void assistant.act('bh-open');
+  if(assistant&&!assistant.snapshot().active&&!directoryOpen) {
+    // Initialising the HUD must leave an open chat or onboarding step on the phone.
+    lastGlassesRoute=JSON.stringify({kind:'home'});
+    void assistant.act('bh-open');
+  }
 }).catch(error => {
   console.warn('Even Hub connection failed:', String(error));
   device = 'Glasses not connected';

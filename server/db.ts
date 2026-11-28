@@ -124,6 +124,19 @@ export async function migrate(db: Pool) {
         END IF;
       END $$;
     `);
+    const installationOAuth = await c.query('INSERT INTO beforehi_schema_migrations VALUES (15) ON CONFLICT DO NOTHING RETURNING version');
+    if(installationOAuth.rowCount) await c.query(`
+      ALTER TABLE oauth_states ALTER COLUMN session_hash DROP NOT NULL,
+        ADD COLUMN installation_hash text REFERENCES installations(token_hash) ON DELETE CASCADE,
+        ADD CONSTRAINT oauth_state_one_session CHECK (num_nonnulls(session_hash,installation_hash)=1);
+      DO $$ BEGIN
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_api') THEN
+          GRANT UPDATE (owner,scope_key) ON source_observations TO beforehi_api;
+          GRANT UPDATE (scope_key) ON claims TO beforehi_api;
+          GRANT UPDATE (owner) ON private_roster TO beforehi_api;
+        END IF;
+      END $$;
+    `);
   });
 }
 

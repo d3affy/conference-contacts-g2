@@ -18,6 +18,10 @@ export class HttpConferenceRepository implements ConferenceRepository {
     private readonly storage: StorageLike = typeof localStorage === 'undefined' ? { getItem: () => null, setItem: () => {} } : localStorage) {}
 
   private originKey() { return `even-session-token/${this.baseUrl.replace(/\/+$/, '')}`; }
+  clearSession() {
+    this.token=undefined;
+    this.storage.setItem(this.originKey(),'');
+  }
   private async sessionToken() {
     if (this.token) return this.token;
     const cached = this.storage.getItem(this.originKey());
@@ -41,13 +45,15 @@ export class HttpConferenceRepository implements ConferenceRepository {
     const token=await this.sessionToken();
     try {return await send(token);}
     catch(error) {
-      if(!(error instanceof BeforehiError)||error.status!==401||!renew)throw error;
-      if(this.token===token) {this.token=undefined;this.storage.setItem(this.originKey(),'');}
+      if(!(error instanceof BeforehiError)||error.status!==401)throw error;
+      if(this.token===token)this.clearSession();
+      if(!renew)throw error;
       return this.withBeforehiSession(send,false);
     }
   }
   beforehi<T>(path:string,method='GET',data?:unknown,extra?:Record<string,string>):Promise<T> {
-    return this.withBeforehiSession(token=>beforehiRequest<T>(this.baseUrl,token,path,method,data,extra,this.fetcher));
+    const mayRenew=!(path==='/account'&&method==='DELETE');
+    return this.withBeforehiSession(token=>beforehiRequest<T>(this.baseUrl,token,path,method,data,extra,this.fetcher),mayRenew);
   }
   dictate(wav:ArrayBuffer,signal:AbortSignal) {
     return this.withBeforehiSession(token=>beforehiTranscribe(this.baseUrl,token,wav,signal,this.fetcher));
@@ -88,6 +94,6 @@ export class HttpConferenceRepository implements ConferenceRepository {
 }
 
 export function createRepository(env: Record<string, string | undefined> = (import.meta as any).env ?? {}) {
-  const base = env.VITE_API_BASE_URL?.trim();
-  return base ? new HttpConferenceRepository(base) : null;
+  if (env.VITE_BEFOREHI_OFFLINE === '1') return null;
+  return new HttpConferenceRepository(env.VITE_API_BASE_URL?.trim() || '/api');
 }

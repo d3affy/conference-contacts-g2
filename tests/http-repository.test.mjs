@@ -43,3 +43,14 @@ test('the shared BeforeHi screen uses the installation session and keeps bookmar
   assert.equal(calls.at(-1)[1].headers.get('Authorization'),'Bearer fresh');
   assert.equal(calls.at(-1)[1].headers.get('If-Match'),'"2"');
 });
+
+test('an expired installation cannot replay account deletion on a new account',async()=>{
+  const calls=[];
+  const storage=new Map([['even-session-token/https://local/api','expired']]);
+  const repo=new HttpConferenceRepository('https://local/api',async url=>{
+    calls.push(url);return Response.json({error:'Session expired.'},{status:401});
+  },{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)});
+  await assert.rejects(repo.beforehi('/account','DELETE',{confirm:true}),/Session expired/);
+  assert.deepEqual(calls,['https://local/api/v1/account']);
+  assert.equal(storage.get('even-session-token/https://local/api'),'');
+});

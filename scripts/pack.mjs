@@ -9,6 +9,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const manifestPath = resolve(root, 'app.json');
 const offline = process.argv.includes('--offline');
 const api = offline ? '' : (process.env.VITE_API_BASE_URL ?? loadEnv('production',root,'VITE_').VITE_API_BASE_URL ?? '').trim();
+if (!offline && !api) throw new Error('Set VITE_API_BASE_URL for the live G2 package, or pass --offline for the conference demo.');
 const domains = [];
 if (api) {
   let url;
@@ -22,7 +23,7 @@ const generatedManifest = resolve(root, 'artifacts', 'app.json');
 
 function run(command, args) {
   return new Promise((ok, fail) => {
-    const p = spawn(command, args, { cwd: root, stdio: 'inherit', shell: false, env:{...process.env,VITE_API_BASE_URL:api} });
+    const p = spawn(command, args, { cwd: root, stdio: 'inherit', shell: false, env:{...process.env,VITE_API_BASE_URL:api,VITE_BEFOREHI_OFFLINE:offline?'1':'0'} });
     p.on('error', fail); p.on('exit', code => code ? fail(new Error(`${command} exited ${code}`)) : ok());
   });
 }

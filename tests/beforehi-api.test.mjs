@@ -197,8 +197,8 @@ test('LinkedIn saves the link when the public page requires sign-in',enabled,asy
   } finally {await fixture.close();}
 });
 
-test('GitHub onboarding OAuth reads public projects and consumes state once',enabled,async()=>{
-  const token=await telegram(8095103);
+for(const channel of ['telegram','glasses'])test(channel+' GitHub onboarding OAuth reads public projects and consumes state once',enabled,async()=>{
+  const token=channel==='telegram'?await telegram(8095103):(await api.inject({method:'POST',url:'/api/sessions'})).json().token;
   const fixtures=await buildApi(db,async()=>'',{...config,githubClientId:'github-test',githubClientSecret:'github-secret',
     githubRedirectUri:'https://app.example.test/api/v1/profile/github/callback',fetcher:async (input,options)=>{
       const url=new URL(input);
@@ -1423,6 +1423,48 @@ test('Google authorization is one-use and queues the owner-scoped calendar; revo
   assert.deepEqual((await request('GET','/connections',owner)).json().items, []);
   assert.equal((await request('GET','/briefs/'+job.result.brief.id,owner)).json().answer.outcome,'unavailable');
   assert.equal((await request('GET','/history',owner)).json().items[0].question,'Prepare for a meeting');
+});
+
+test('authenticated installations can complete calendar and private GitHub OAuth callbacks', enabled, async t => {
+  const installed = await api.inject({method:'POST',url:'/api/sessions'});
+  assert.equal(installed.statusCode, 201, installed.body);
+  const token = installed.json().token;
+  const calendar = await request('GET', '/calendar/connect', token);
+  assert.equal(calendar.statusCode, 200, calendar.body);
+  const calendarUrl = new URL(calendar.json().authorization_url);
+  const calendarCallback = await request('GET', '/calendar/callback?' + new URLSearchParams({
+    state: calendarUrl.searchParams.get('state'), code: 'installation-calendar-code',
+  }), undefined);
+  assert.equal(calendarCallback.statusCode, 200, calendarCallback.body);
+  assert.equal((await request('GET', '/connections', token)).json().items[0].provider, 'google_calendar');
+
+  const privateRedirect = config.origin + prefix + '/profile/github-private/callback';
+  const privateConfig = {...config, githubAppSlug:'beforehi-install-test', githubAppClientId:'client',
+    githubAppClientSecret:'secret', githubAppRedirectUri:privateRedirect,
+    fetcher: async input => {
+      const url = new URL(input);
+      if (url.hostname === 'github.com') return Response.json({access_token:'private-install-token'});
+      if (url.hostname === 'api.github.com' && url.pathname === '/user') return Response.json({id:99101,login:'InstallUser'});
+      if (url.hostname === 'api.github.com' && url.pathname === '/user/installations') return Response.json({installations:[]});
+      throw new Error('unexpected fixture request '+url.href);
+    }};
+  const privateApi = await buildApi(db, async () => '', privateConfig);
+  t.after(() => privateApi.close());
+  const connect = await privateApi.inject({method:'POST',url:prefix+'/profile/github-private/connect',headers:{authorization:'Bearer '+token},payload:{}});
+  assert.equal(connect.statusCode, 200, connect.body);
+  const privateUrl = new URL(connect.json().authorization_url);
+  const callback = await privateApi.inject({method:'GET',url:prefix+'/profile/github-private/callback?'+new URLSearchParams({state:privateUrl.searchParams.get('state'),code:'private-code'})});
+  assert.equal(callback.statusCode, 200, callback.body);
+  assert.equal((await privateApi.inject({method:'GET',url:prefix+'/profile/setup',headers:{authorization:'Bearer '+token}})).json().github_private_login,'InstallUser');
+  const second = await privateApi.inject({method:'POST',url:prefix+'/profile/github-private/connect',headers:{authorization:'Bearer '+token},payload:{}});
+  const pendingState=new URL(second.json().authorization_url).searchParams.get('state');
+  const account=(await request('GET','/connections',token)).json().items[0];
+  assert.equal((await request('DELETE','/connections/'+account.id,token)).statusCode,204);
+  const reassigned=randomUUID();
+  await db.query('INSERT INTO accounts(id) VALUES($1)',[reassigned]);
+  await db.query('UPDATE account_installations SET account_id=$2 WHERE installation_id=(SELECT id FROM installations WHERE token_hash=$1)',[digest(token),reassigned]);
+  const refused = await privateApi.inject({method:'GET',url:prefix+'/profile/github-private/callback?'+new URLSearchParams({state:pendingState,code:'private-code'})});
+  assert.equal(refused.statusCode, 400);
 });
 
 test('published programme goes through the worker to a saved brief and an owner-only question',enabled,async()=>{

@@ -41,7 +41,7 @@ Run the installer as an administrator with the SHA‑256 of the staged runner, t
 
 ## Local demo
 
-Run `npm install`, then `npm run dev`. With no `VITE_API_BASE_URL`, the app uses its deterministic local demo repository. To exercise the live API locally, set `VITE_API_BASE_URL=http://localhost:8787/api` and run the API/worker first.
+Run the API and worker, then `npm run dev`. Open `/index.html` for the standalone plugin or launch `/mini.html` from Telegram. Both use the same BeforeHi screens. Vite forwards `/api` to port 8787 unless you configure a different `VITE_API_BASE_URL`. Set `VITE_BEFOREHI_OFFLINE=1` for the separate fictional conference demo.
 
 ## Build and package
 

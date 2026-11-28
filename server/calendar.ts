@@ -1,9 +1,10 @@
+import { saveOAuthState, consumeOAuthState, lockOAuthOwner } from './oauth-state.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { newToken } from './auth-telegram.ts';
-import { lockPrincipal, telegramOnly } from './accounts.ts';
+import { lockPrincipal } from './accounts.ts';
 import type { Principal } from './accounts.ts';
-import { digest, transaction } from './db.ts';
+import { transaction } from './db.ts';
 import { problem } from './input.ts';
 import type { BeforehiConfig } from './config.ts';
 import { lumaUrl } from './luma.ts';
@@ -45,17 +46,11 @@ function providerFetch(config: BeforehiConfig, url: string | URL, options: Reque
 }
 
 export async function startCalendar(db: Pool, p: Principal, config: BeforehiConfig) {
-  telegramOnly(p);
   const { client_id, redirect_uri } = settings(config);
   const state = newToken();
   const verifier = newToken();
   const challenge = createHash('sha256').update(verifier).digest('base64url');
-  await transaction(db, async c => {
-    await lockPrincipal(c,p);
-    await c.query("DELETE FROM oauth_states WHERE expires_at<=now() OR (session_hash=$1 AND provider='calendar')", [p.sessionHash]);
-    await c.query("INSERT INTO oauth_states(hash,owner,session_hash,verifier,expires_at) VALUES($1,$2,$3,$4,now()+interval '10 minutes')",
-      [digest(state), p.account, p.sessionHash, verifier]);
-  });
+  await saveOAuthState(db,p,'calendar',state,verifier);
   const authorize = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   authorize.search = new URLSearchParams({ client_id, redirect_uri, response_type: 'code', scope: calendarScope, state,
     access_type: 'offline', prompt: 'consent', code_challenge: challenge, code_challenge_method: 'S256' }).toString();
@@ -65,12 +60,8 @@ export async function startCalendar(db: Pool, p: Principal, config: BeforehiConf
 export async function finishCalendar(db: Pool, config: BeforehiConfig, query: { state?: string; code?: string; error?: string }) {
   const conf = settings(config);
   if (typeof query.state !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(query.state)) throw problem(400, 'Calendar authorization expired. Try connecting again.');
-  const state = (await db.query<{owner: string; verifier: string; session_hash: string}>(`DELETE FROM oauth_states o
-    USING telegram_sessions s WHERE o.hash=$1 AND o.provider='calendar' AND o.expires_at>now()
-      AND s.token_hash=o.session_hash AND s.expires_at>now()
-    RETURNING o.owner,o.verifier,o.session_hash`, [digest(query.state)])).rows[0];
-  if (!state) throw problem(400, 'Calendar authorization expired. Try connecting again.');
-  if (query.error) return false;
+  const state=await consumeOAuthState(db,'calendar',query.state);
+  if (query.error) return {connected:false,telegram:Boolean(state.session_hash)};
   if (typeof query.code !== 'string' || query.code.length > 2048 || !query.code) throw problem(400, 'Calendar authorization is incomplete.');
   const tokenResponse = await providerFetch(config, exchangeUrl, { method: 'POST', body: new URLSearchParams({
     ...conf, code: query.code, code_verifier: state.verifier, grant_type: 'authorization_code',
@@ -80,10 +71,7 @@ export async function finishCalendar(db: Pool, config: BeforehiConfig, query: { 
   if (!data.refresh_token || (data.scope && !data.scope.split(' ').includes(calendarScope))) throw problem(400, 'Calendar read access was not granted.');
   const refreshToken = data.refresh_token;
   await transaction(db, async c => {
-    await c.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE', [state.owner]);
-    if (!(await c.query('SELECT 1 FROM telegram_sessions WHERE token_hash=$1 AND expires_at>now()', [state.session_hash])).rowCount) {
-      throw problem(400, 'Telegram session expired. Try connecting again.');
-    }
+    await lockOAuthOwner(c,state);
     const previous = (await c.query<{id: string}>("SELECT id FROM connections WHERE owner=$1 AND provider='google_calendar' AND active FOR UPDATE", [state.owner])).rows[0];
     const id = previous?.id ?? randomUUID();
     const credential = seal(refreshToken, state.owner + ':' + id, config.encryptionKey);
@@ -99,7 +87,7 @@ export async function finishCalendar(db: Pool, config: BeforehiConfig, query: { 
       VALUES($1,$2,$3::uuid,'calendar',$3::uuid::text,'{}') ON CONFLICT(owner,kind,input_key) DO UPDATE SET
       state='queued',stage='Queued',run_after=now(),attempts=0,lease=NULL,lease_until=NULL,result=NULL`, [randomUUID(), state.owner, id]);
   });
-  return true;
+  return {connected:true,telegram:Boolean(state.session_hash)};
 }
 
 export async function listConnections(db: Pool, owner: string) {
@@ -132,7 +120,6 @@ export async function clearGrant(c: PoolClient, owner: string, id: string) {
 }
 
 export async function disconnect(db: Pool, p: Principal, id: string, config: BeforehiConfig) {
-  telegramOnly(p);
   const credential = await transaction(db, async c => {
     await lockPrincipal(c, p);
     const r = await c.query<{credential: string | null; provider: string}>(`SELECT credential,provider FROM connections c

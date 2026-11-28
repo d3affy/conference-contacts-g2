@@ -10,15 +10,15 @@ export interface BeforeHiPluginHost {
   presentBrief(brief:Brief,threadId?:string,saved?:boolean):void;
   preparePairing():Promise<Pairing>;
   pairing(action:'pair'|'transfer'|'keep'):void;
-  openEventSearch():void;
+  resetAccount():void;
 }
 
-declare global {
-  interface Window { beforeHiPluginHost?: (frame:Window)=>BeforeHiPluginHost|undefined }
+let host:BeforeHiPluginHost|undefined;
+
+export function registerPluginHost(plugin:BeforeHiPluginHost) {
+  host=plugin;
 }
 
 export function connectPluginHost() {
-  if(window.parent===window)return undefined;
-  try {return window.parent.beforeHiPluginHost?.(window);}
-  catch {return undefined;}
+  return host;
 }

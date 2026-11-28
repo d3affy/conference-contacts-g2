@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import ICAL from 'ical.js';
 import { parse } from 'csv-parse/sync';
 import type { Pool } from 'pg';
-import { lockPrincipal, receipt, telegramOnly } from './accounts.ts';
+import { lockPrincipal, receipt } from './accounts.ts';
 import type { Principal } from './accounts.ts';
 import { calendarMeeting, writeMeetings } from './calendar.ts';
 import type { Meeting } from './calendar.ts';
@@ -135,11 +135,8 @@ export async function importData(db: Pool, p: Principal, input: unknown) {
     return transaction(db, async c => {
       await lockPrincipal(c,p);
       return receipt(c,p.account,'import',key,{source,eventUrl,goal},async () => {
-        let id: string | null = null;
-        if (p.channel === 'telegram') {
-          id = randomUUID();
-          await c.query("INSERT INTO connections(id,owner,provider,coverage) VALUES($1,$2,'luma','program_only')", [id,p.account]);
-        }
+        const id = randomUUID();
+        await c.query("INSERT INTO connections(id,owner,provider,coverage) VALUES($1,$2,'luma','program_only')", [id,p.account]);
         const job = randomUUID();
         await c.query("INSERT INTO work_jobs(id,owner,connection_id,kind,input_key,input) VALUES($1,$2,$3,'event',$4,$5)",
           [job,p.account,id,key,{eventUrl,goal}]);
@@ -147,7 +144,6 @@ export async function importData(db: Pool, p: Principal, input: unknown) {
       });
     });
   }
-  telegramOnly(p);
   if (!['ics','agenda','organizer_csv'].includes(String(source))) throw problem(400,'Import type unavailable.');
   if (source === 'organizer_csv' && typeof body.connection_id !== 'string') throw problem(403,'An organizer grant is required.');
   if (source !== 'organizer_csv' && body.confirmed !== true) throw problem(400,'Confirm this file is allowed for your personal workspace.');

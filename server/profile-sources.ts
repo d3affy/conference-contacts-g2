@@ -1,14 +1,15 @@
+import { saveOAuthState, consumeOAuthState, lockOAuthOwner } from './oauth-state.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { load } from 'cheerio';
 import type { Pool, PoolClient } from 'pg';
-import { lockPrincipal, telegramOnly } from './accounts.ts';
+import { lockPrincipal } from './accounts.ts';
 import type { Principal } from './accounts.ts';
 import { newToken } from './auth-telegram.ts';
 import { paidOwner, ResearchBudget } from './budget.ts';
 import { ChatTools } from './chat-tools.ts';
 import { permittedChatText } from './chat-title.ts';
 import type { BeforehiConfig } from './config.ts';
-import { digest, transaction } from './db.ts';
+import { transaction } from './db.ts';
 import { eventPageUrl } from './event-links.ts';
 import { field, fields, problem } from './input.ts';
 import { boundedBody } from './providers.ts';
@@ -55,7 +56,6 @@ export async function readProfileSetup(db:Pool,owner:string,config:BeforehiConfi
 }
 
 export async function advanceProfileSetup(db:Pool,p:Principal,value:unknown,config:BeforehiConfig) {
-  telegramOnly(p);
   const {step}=fields(value);
   if(step!=='profile'&&step!=='goal'&&step!=='done')throw problem(400,'Invalid setup step.');
   await transaction(db,async c=>{
@@ -239,7 +239,6 @@ async function linkedinSource(db:Pool,owner:string,url:string,config:BeforehiCon
 }
 
 export async function addProfileSource(db:Pool,p:Principal,value:unknown,config:BeforehiConfig) {
-  telegramOnly(p);
   const body=fields(value);
   const provider=providers.find(candidate=>candidate===body.provider);
   if(!provider)throw problem(400,'Choose a profile source.');
@@ -256,7 +255,6 @@ export async function addProfileSource(db:Pool,p:Principal,value:unknown,config:
 }
 
 export async function deleteProfileSource(db:Pool,p:Principal,id:string) {
-  telegramOnly(p);
   await transaction(db,async c=>{
     await lockPrincipal(c,p);
     if(!(await c.query('DELETE FROM profile_sources WHERE owner=$1 AND id=$2',[p.account,id])).rowCount)
@@ -265,17 +263,11 @@ export async function deleteProfileSource(db:Pool,p:Principal,id:string) {
 }
 
 export async function startGithubProfile(db:Pool,p:Principal,config:BeforehiConfig) {
-  telegramOnly(p);
   const settings=githubSettings(config);
   if(!settings)throw problem(503,'GitHub sign-in is unavailable. You can still add a public GitHub profile.');
   const state=newToken(),verifier=newToken();
   const challenge=createHash('sha256').update(verifier).digest('base64url');
-  await transaction(db,async c=>{
-    await lockPrincipal(c,p);
-    await c.query("DELETE FROM oauth_states WHERE expires_at<=now() OR (session_hash=$1 AND provider='github')",[p.sessionHash]);
-    await c.query(`INSERT INTO oauth_states(hash,owner,session_hash,verifier,expires_at,provider)
-      VALUES($1,$2,$3,$4,now()+interval '10 minutes','github')`,[digest(state),p.account,p.sessionHash,verifier]);
-  });
+  await saveOAuthState(db,p,'github',state,verifier);
   const url=new URL('https://github.com/login/oauth/authorize');
   url.search=new URLSearchParams({client_id:settings.client_id,redirect_uri:settings.redirect_uri,scope:'',state,
     code_challenge:challenge,code_challenge_method:'S256',allow_signup:'false'}).toString();
@@ -286,11 +278,8 @@ export async function finishGithubProfile(db:Pool,config:BeforehiConfig,query:{s
   const settings=githubSettings(config);
   if(!settings)throw problem(503,'GitHub sign-in is unavailable.');
   if(typeof query.state!=='string'||!/^[a-z0-9_-]{43}$/i.test(query.state))throw problem(400,'GitHub authorization expired.');
-  const {rows:[state]}=await db.query<{owner:string;session_hash:string;verifier:string}>(`
-    DELETE FROM oauth_states o USING telegram_sessions s WHERE o.hash=$1 AND o.provider='github' AND o.expires_at>now()
-      AND s.token_hash=o.session_hash AND s.expires_at>now() RETURNING o.owner,o.session_hash,o.verifier`,[digest(query.state)]);
-  if(!state)throw problem(400,'GitHub authorization expired.');
-  if(query.error)return false;
+  const state=await consumeOAuthState(db,'github',query.state);
+  if(query.error)return {connected:false,telegram:Boolean(state.session_hash)};
   const code=field(query.code,2048,'GitHub authorization');
   const signal=AbortSignal.timeout(12_000);
   let source:Source;
@@ -306,12 +295,12 @@ export async function finishGithubProfile(db:Pool,config:BeforehiConfig,query:{s
     source=await githubSource(config,account.login,profileText(account.name,100),signal,token);
   } catch {throw problem(502,'Could not import GitHub projects. Return to BeforeHi to try again.');}
   await transaction(db,async c=>{
-    await lockPrincipal(c,{account:state.owner,sessionHash:state.session_hash,channel:'telegram'});
+    await lockOAuthOwner(c,state);
     await saveSource(c,state.owner,source);
     await c.query(`UPDATE profile_sources SET github_authorized_at=now()
       WHERE owner=$1 AND provider='github' AND url=$2`,[state.owner,source.url]);
   });
-  return true;
+  return {connected:true,telegram:Boolean(state.session_hash)};
 }
 
 async function refreshOne(db:Pool,config:BeforehiConfig,row:any) {
@@ -347,7 +336,6 @@ export async function refreshProfileSource(db:Pool,config:BeforehiConfig,owner:s
 }
 
 export async function importLinkedinArchive(db:Pool,p:Principal,input:Buffer|Uint8Array) {
-  telegramOnly(p);
   let facts:ProfileFact[];
   try {facts=parseLinkedinArchive(Buffer.from(input));} catch {throw problem(400,'Could not read this LinkedIn export. Choose a valid ZIP archive.');}
   const label='LinkedIn archive';

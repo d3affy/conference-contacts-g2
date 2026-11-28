@@ -69,7 +69,8 @@ test('standalone glasses dictate a goal, retain it across account linking and us
     assert.equal((await request('/preferences'))[field],value);
   }
   assert.ok((await selectUserContext(db,account,'студии',{limit:8})).facts.some(f=>f.text.includes('основателей')));
-  await assert.rejects(request('/preferences','PATCH',{runtime:'codex'}),/Open BeforeHi from your Telegram account/);
+  await request('/preferences','PATCH',{runtime:'codex'});
+  assert.equal((await request('/preferences')).runtime,'codex');
   const phoneAccount=randomUUID(),phoneToken=randomBytes(32).toString('base64url');
   await db.query('INSERT INTO accounts(id,telegram_user_id) VALUES($1,5110001)',[phoneAccount]);
   await db.query("INSERT INTO telegram_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '1 day')",[digest(phoneToken),phoneAccount]);

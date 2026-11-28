@@ -1,7 +1,8 @@
+import {lockOAuthOwner, type OAuthAuthorization} from './oauth-state.ts';
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { type BeforehiConfig } from './config.ts';
-import { lockPrincipal, telegramOnly, type Principal } from './accounts.ts';
+import { lockPrincipal, type Principal } from './accounts.ts';
 import { transaction } from './db.ts';
 import { boundedBody } from './providers.ts';
 import { seal, unseal } from './secret-box.ts';
@@ -40,14 +41,13 @@ function encrypted(c:BeforehiConfig,owner:string,tokens:Tokens){
   return seal(JSON.stringify({access_token:tokens.access_token,refresh_token:tokens.refresh_token,
     expiresAt:tokens.expires_in?Date.now()+tokens.expires_in*1000:undefined}),'github-app:'+owner,c.encryptionKey);
 }
-export async function storeGithubAuthorization(db:Pool,owner:string,c:BeforehiConfig,tokens:Tokens,session?:string,expectedLogin?:string){
+export async function storeGithubAuthorization(db:Pool,owner:string,c:BeforehiConfig,tokens:Tokens,session?:OAuthAuthorization,expectedLogin?:string){
   const user=await json<{id:number;login:string}>(await github(c,tokens.access_token,'/user'));
   if(!Number.isSafeInteger(user.id)||!slug.test(user.login))throw problem(502,'Could not verify your GitHub account.');
   if(expectedLogin&&user.login.toLowerCase()!==expectedLogin.toLowerCase())throw problem(409,'Connect the GitHub account for this profile.');
   await transaction(db,async tx=>{
-    await tx.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE',[owner]);
-    if(session&&!(await tx.query('SELECT 1 FROM telegram_sessions WHERE account_id=$1 AND token_hash=$2 AND expires_at>now()',[owner,session])).rowCount)
-      throw problem(403,'Telegram session expired.');
+    if(session)await lockOAuthOwner(tx,session);
+    else await tx.query('SELECT id FROM accounts WHERE id=$1 FOR UPDATE',[owner]);
     const old=await tx.query('SELECT github_id FROM github_private_oauth WHERE owner=$1',[owner]);
     if(expectedLogin&&old.rowCount&&String(old.rows[0].github_id)!==String(user.id))throw problem(409,'A different private GitHub account is already connected.');
     if(old.rowCount&&String(old.rows[0].github_id)!==String(user.id))await tx.query("DELETE FROM profile_sources WHERE owner=$1 AND provider='github_private'",[owner]);
@@ -103,7 +103,6 @@ export async function listPrivateRepos(db:Pool,owner:string,c:BeforehiConfig){
   })};
 }
 export async function choosePrivateRepos(db:Pool,p:Principal,c:BeforehiConfig,ids:unknown){
-  telegramOnly(p);
   if(!Array.isArray(ids)||ids.length>12||ids.some(id=>!Number.isSafeInteger(id)||id<=0))throw problem(400,'Select up to 12 repositories.');
   const owner=p.account,access=await authorization(db,owner,c);
   if(!access)throw problem(403,'Connect your GitHub account first.');

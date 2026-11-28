@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { applyTheme,keyboardLayout } from '../src/mini-ui.ts';
 import { launchTicket,pairingLink } from '../src/telegram-pairing.ts';
+
+test('the mini surface keeps onboarding and profile controls shared across hosts',()=>{
+  const source=readFileSync(new URL('../src/mini.ts',import.meta.url),'utf8');
+  assert.match(source,/setup=Boolean\(profileSetup&&profileSetup\.step!=='done'\)/);
+  assert.doesNotMatch(source,/setup=!plugin&&Boolean\(profileSetup&&profileSetup\.step!=='done'\)/);
+  assert.doesNotMatch(source,/textarea name="about" maxlength="320" rows="2"'\+\(plugin\?' readonly'/);
+  assert.doesNotMatch(source,/select name="runtime"'\+\(plugin\?' disabled'/);
+});
 
 test('a pairing link round-trips the complete ticket through Telegram startapp',()=>{
   const ticket='0123456789abcdef'.repeat(2)+'_'+'_-'.repeat(11);

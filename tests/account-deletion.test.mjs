@@ -71,7 +71,7 @@ test('Telegram account deletion purges only its data and requires a one-shot res
   await db.query("INSERT INTO telegram_chats(user_id,chat_id) VALUES(990001,990001),(990002,990002)");
   const usage = ['voice:account:'+owner, 'pairing:attempt:'+owner+':1', 'search:'+installation];
   await db.query("INSERT INTO usage_buckets SELECT unnest($1::text[]),1,now()+interval '1 hour'", [usage]);
-  assert.equal((await req('DELETE', '/account', glassesToken, { confirm: true })).statusCode, 403);
+  assert.equal((await req('DELETE', '/account', glassesToken, { confirm: false })).statusCode, 400);
   const deleted = await req('DELETE', '/account', ownerToken, { confirm: true });
   assert.equal(deleted.statusCode, 200, deleted.body);
   const { restart_token: restart } = deleted.json();
@@ -109,4 +109,21 @@ test('a restart ticket cannot open an account created by a later Telegram launch
   const fresh = await telegram(990003);
   assert.equal((await req('POST','/auth/telegram/restart',null,{restart_token:ticket})).statusCode,401);
   assert.equal((await req('GET','/session',fresh)).statusCode,200);
+});
+
+test('a standalone installation can erase its account and start fresh without Telegram', enabled, async () => {
+  const install = async () => (await api.inject({ method: 'POST', url: '/api/sessions' })).json().token;
+  const token = await install(), other = await install();
+  assert.equal((await req('GET', '/session', token)).statusCode, 200);
+  const owner = (await db.query(`SELECT account_id FROM account_installations ai
+    JOIN installations i ON i.id=ai.installation_id WHERE i.token_hash=$1`, [digest(token)])).rows[0].account_id;
+  await db.query("UPDATE accounts SET onboarding_step='done' WHERE id=$1", [owner]);
+  const deleted = await req('DELETE', '/account', token, { confirm: true });
+  assert.equal(deleted.statusCode, 200, deleted.body);
+  assert.deepEqual(deleted.json(), { deleted: true });
+  assert.equal((await db.query('SELECT id FROM accounts WHERE id=$1', [owner])).rowCount, 0);
+  assert.equal((await req('GET', '/session', token)).statusCode, 401);
+  assert.equal((await req('GET', '/session', other)).statusCode, 200);
+  const restarted = await install();
+  assert.equal((await req('GET', '/profile/setup', restarted)).json().step, 'calendar');
 });

@@ -49,6 +49,7 @@ import { createPhoneVoice } from './phone-voice';
 import { dictationCancelProgress,dictationZone } from './dictation-gesture';
 import { describeProfileNote,firstProfileQuestion } from './onboarding';
 import { activeInvitation,launchTicket,pairingLink } from './telegram-pairing';
+import { root } from './mini-shell';
 
 type Telegram = TelegramAppearance & {
   initData:string;themeParams?:Theme;ready():void;expand():void;
@@ -58,7 +59,6 @@ type Telegram = TelegramAppearance & {
 };
 const plugin=connectPluginHost();
 const telegram = plugin?undefined:(window as Window & {Telegram?:{WebApp?:Telegram}}).Telegram?.WebApp;
-const root = document.querySelector<HTMLElement>('#beforehi')!;
 const screen = root.querySelector<HTMLElement>('.mini-screen')!;
 const dock = root.querySelector<HTMLElement>('.tab-dock')!;
 const dockGlow = root.querySelector<HTMLElement>('.dock-glow')!;
@@ -72,7 +72,7 @@ const base = import.meta.env.VITE_API_BASE_URL || '/api';
 const bot = String(import.meta.env.VITE_TELEGRAM_BOT_USERNAME ?? '');
 const botLink = /^[a-z0-9_]{5,32}$/i.test(bot) ? 'https://t.me/' + bot : '';
 const sessionKey = 'beforehi:telegram-session';
-const activeChatKey = 'beforehi:active-chat';
+const activeChatKey = plugin?'beforehi:plugin:active-chat':'beforehi:active-chat';
 const restartKey = 'beforehi:account-restart';
 const launchHash = new URLSearchParams(telegram?.initData).get('hash') ?? '';
 const pairAuthKey='beforehi:pairing-launch';
@@ -202,15 +202,7 @@ let voicePromptsExpanded=false;
 
 async function request<T>(path:string,method='GET',data?:unknown,extra?:Record<string,string>) {
   if(!plugin)return beforehiRequest<T>(base,token,path,method,data,extra);
-  try {return await plugin.request<T>(path,method,data,extra);}
-  catch(error) {
-    // The host and this WebView have separate JavaScript globals.
-    const failure=error as Partial<BeforehiError>|undefined;
-    if(typeof failure?.status==='number')throw new BeforehiError(failure.status,failure.data ?? {});
-    if(failure?.name==='TypeError')throw new TypeError(failure.message);
-    if(failure?.name==='TimeoutError')throw new DOMException(failure.message,'TimeoutError');
-    throw new Error(failure?.message ?? 'Could not complete the request.');
-  }
+  return plugin.request<T>(path,method,data,extra);
 }
 const workflow = createBeforehiWorkflow(request);
 const phoneVoice=createPhoneVoice(async (wav,signal)=>{
@@ -466,7 +458,7 @@ function eventRow(card:HomeCard) {
 }
 
 function homeSourceHint(hasUpcoming:boolean) {
-  if(plugin||!tabLoadedAt.settings)return '';
+  if(!tabLoadedAt.settings)return '';
   const hasCalendar=Boolean(currentConnection('google_calendar'));
   if(hasUpcoming&&hasCalendar)return '';
   const title=hasUpcoming?'Add your meetings':'No upcoming events';
@@ -854,16 +846,6 @@ function telegramSettingsLink(section:SettingsSection) {
   return botLink?link('Open BeforeHi in Telegram',botLink+'?startapp='+section):'';
 }
 
-function openTelegramSetting(section:SettingsSection,provider?:ProfileProvider) {
-  const title=provider?profileSources[provider].label:settingsSections[section];
-  const sources=provider?sourcesForProvider(provider).map(source=>
-    '<p>'+ (link(source.label,source.url)||e(source.label))+'</p>').join(''):'';
-  const guidance=pluginLinked?'Manage this in the Telegram Mini App under Settings → '+settingsSections[section]+'.':
-    'Link your Telegram account to manage '+settingsSections[section].toLowerCase()+' for these glasses.';
-  showBottomSheet(title,sources+'<p>'+e(guidance)+'</p>'+
-    (pluginLinked?telegramSettingsLink(section):pluginLinkControls()));
-}
-
 function pluginLinkControls() {
   if(pluginPairing?.snapshot)return '<p>Choose how to handle your saved work in Glasses.</p>';
   if(!pluginPairing||!activeInvitation(pluginPairing))return action('Link Telegram','plugin-pair','','primary');
@@ -891,7 +873,7 @@ function showPairingPrompt() {
     account=typeof user.username==='string'&&user.username?'@'+user.username:
       [user.first_name,user.last_name].filter(v=>typeof v==='string').join(' ');
   } catch { /* The confirmation also works without display information. */ }
-  showBottomSheet(account?'Link these glasses to '+account+'?':'Link these glasses?', '<p>Share your chats, saved briefs, notes and profile with these glasses.</p>'+
+  showBottomSheet(account?'Link these glasses to '+account+'?':'Link these glasses?', '<p>Use your chats, saved briefs, notes, profile and connected sources on both devices.</p>'+
     '<div class="detail-actions">'+action('Cancel','sheet-close','','quiet')+action('Link glasses','confirm-invitation','','primary')+
     '</div><p class="bottom-sheet-status" role="status"></p>');
 }
@@ -949,19 +931,20 @@ function watchPairing(id:string,revision:string) {
 function glassesSettings() {
   if(plugin) {
     const body=pluginLinked?'<div class="setting"><strong>Telegram linked</strong>'+telegramSettingsLink('settings_glasses')+'</div>':
-      pluginPairing?.snapshot?'<div class="pairing-box"><strong>Move your saved work to Telegram?</strong><small>Confirm in Even and Telegram to transfer your chats, briefs and notes.</small><div class="detail-actions">'+
+      pluginPairing?.snapshot?'<div class="pairing-box"><strong>Move your saved work to Telegram?</strong><small>Confirm on both devices to move your chats, saved briefs, notes, profile memory and connected sources.</small><div class="detail-actions">'+
         action('Keep separate','plugin-keep','','quiet')+action('Transfer','plugin-transfer','','primary')+'</div></div>':
         '<div class="pairing-box"><strong>Link Telegram</strong><small>Share your chats, saved briefs, and profile with Telegram.</small>'+pluginLinkControls()+'</div>';
     return structure('Glasses',body,'settings_glasses');
   }
   if(pairing?.snapshot)return structure('Glasses','<div class="pairing-box"><strong>Move your saved work?</strong><small>'+
     e(pairing.snapshot.bookmarks+' saved briefs · '+pairing.snapshot.conversations+' conversations')+
-    '</small><small>Confirm in Even and Telegram to transfer your work.</small><div class="detail-actions">'+
+    '</small><small>Confirm on both devices to move your notes, profile memory and connected sources along with your chats and saved briefs.</small><div class="detail-actions">'+
     action('Keep separate','keep-separate',pairing.pairing_id,'quiet')+action('Transfer','transfer',pairing.pairing_id,'primary')+'</div></div>','settings_glasses');
   if(waitingPair)return structure('Glasses','<div class="setting"><strong>Confirm the transfer in Even to finish linking.</strong></div>','settings_glasses');
   return structure('Glasses','<div class="setting"><div><strong>' + (devices ? 'Glasses linked' : 'Link your glasses') +
-    '</strong><small>Open BeforeHi in Even and tap Link Telegram. You can also enter the code from your glasses here.</small></div></div>' +
-    form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link'),'settings_glasses');
+    '</strong><small>To link an Even G2, open Settings in the BeforeHi plugin and tap Link Telegram.</small></div></div>' +
+    '<details class="github-alternative"><summary>Enter a code from Even</summary>'+
+    form('pairing','<label><span class="sr-only">Link code</span><input name="code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="8-digit code" required></label>','Link')+'</details>','settings_glasses');
 }
 
 function settings() {
@@ -971,20 +954,17 @@ function settings() {
   const heading=pageHeading('Settings','Manage your profile, sources, and glasses.');
   const appearance=structure('Appearance','<div class="setting theme-setting"><div><label for="appearance-theme"><strong>Theme</strong></label>'+
     '<small>Applies on this device.</small></div>'+selectControl('<select id="appearance-theme">'+
-    [['telegram',plugin?'System':'Telegram'],['light','BeforeHi Light'],['dark','BeforeHi Dark']].map(([value,label])=>
+    [['telegram','System'],['light','BeforeHi Light'],['dark','BeforeHi Dark']].map(([value,label])=>
       '<option value="'+value+'"'+(themeMode===value?' selected':'')+'>'+label+'</option>').join('')+'</select>')+'</div>');
-  const profileFields='<label>What I do<textarea name="about" maxlength="320" rows="2"'+(plugin?' readonly':'')+'>'+e(preference?.about ?? '')+'</textarea></label>'+
-      '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2"'+(plugin?' readonly':'')+'>'+e(preference?.goal ?? '')+'</textarea></label>'+
-      '<label>Agent runtime'+selectControl('<select name="runtime"'+(plugin?' disabled':'')+'>'+
+  const profileFields='<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
+      '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
+      '<label>Agent runtime'+selectControl('<select name="runtime">'+
         [['default','Automatic'],['codex','Codex CLI · Terra 6.1'],['responses','Responses API · Terra 6.1']].map(([value,text])=>
           '<option value="'+value+'"'+((preference?.runtime ?? 'default')===value?' selected':'')+'>'+text+
           (value==='codex'&&!preference?.available.codex?' (fallback available)':'')+'</option>').join('')+'</select>')+'</label>';
-  const directory=plugin?structure('Event directory','<div class="setting"><div><strong>Find people at an event</strong><small>Browse conference matches and saved contacts.</small></div>'+
-    action('Open','plugin-events','','quiet')+'</div>'):'';
   return heading + appearance + sourcesSettings() + structure('Project sources','<div class="setup-options">'+profileOptions()+'</div>','settings_projects') + profileResearchSettings() +
-    structure('Profile & research',plugin?'<div class="form">'+profileFields+action('Edit in Telegram','edit-profile-in-telegram')+'</div>':
-      form('preferences',profileFields,'Save preferences'),'settings_profile')+
-    glassesSettings() + directory + historySettings + demoSettings + accountSettings();
+    structure('Profile & research',form('preferences',profileFields,'Save preferences'),'settings_profile')+
+    glassesSettings() + historySettings + demoSettings + accountSettings();
 }
 
 function bookRow(item:Bookmark) {
@@ -1422,7 +1402,16 @@ function openProvider(url:string,origin:string,provider:'calendar'|'github'|'git
   if(authorization.origin!==origin)throw Error('Unexpected authorization link.');
   providerReturn={provider,expiresAt:Date.now()+120_000,previousGithub:githubAuthorizationStamp()};
   if(telegram?.openLink)telegram.openLink(authorization.href);
-  else window.open(authorization.href,'_blank','noopener,noreferrer');
+  else {
+    const popup=window.open('about:blank','_blank');
+    if(popup) {
+      popup.opener=null;
+      popup.location.replace(authorization.href);
+    } else {
+      const name=provider==='calendar'?'Google':'GitHub';
+      showBottomSheet('Connect with '+name,link('Continue to '+name,authorization.href));
+    }
+  }
   notice='Finish connecting, then return to BeforeHi.';
   scheduleProviderRefresh();
 }
@@ -1481,7 +1470,7 @@ async function selectTab(next:Tab) {
   if(next!=='home')stopChatWatch();
   tab=next;notice='';error='';
   if(next==='settings'&&plugin)void prepareSettingsLink();
-  if(next==='home'&&!plugin&&profileSetup&&profileSetup.step!=='done') {
+  if(next==='home'&&profileSetup&&profileSetup.step!=='done') {
     setup=true;setupStep=profileSetup.step;
   }
   render();
@@ -1737,7 +1726,7 @@ async function loadChat(thread:string,older=false,pendingOnly=false) {
   chatCursor=response.next_cursor ?? null;
   if(topic?.thread_id===thread&&response.personal&&response.personal.version>=topicPersonal.version)topicPersonal=response.personal;
   if(!older)scrollChat=turns.length>0;
-  if(!topic&&!plugin&&turns.length)sessionStorage.setItem(activeChatKey,chatId);
+  if(!topic&&turns.length)sessionStorage.setItem(activeChatKey,chatId);
   void pollChat(response.thread_id);
 }
 function resetChat(keepQuestionReceipt=false) {
@@ -1747,7 +1736,7 @@ function resetChat(keepQuestionReceipt=false) {
   chatId=undefined;chatTitle='';turns=[];chatCursor=null;chatDraft='';chatDraftContext=undefined;chatAttachments=[];
   topic=undefined;topicRef=undefined;topicOrigins.length=0;
   homeScrollTop=0;
-  if(!plugin)sessionStorage.removeItem(activeChatKey);
+  sessionStorage.removeItem(activeChatKey);
 }
 async function sendChat(message:string,context?:ChatContext) {
   if(sending||phoneVoice.state().phase!=='idle'||turns.some(pendingTurn)||!message.trim()||(topic&&!topic.thread_id))return;
@@ -1764,7 +1753,7 @@ async function sendChat(message:string,context?:ChatContext) {
     if(revision!==chatRevision)return;
     chatId=start.thread_id;
     chatTitle=start.thread_title ?? chatTitle;
-    if(!topicThread&&!plugin)sessionStorage.setItem(activeChatKey,chatId);
+    if(!topicThread)sessionStorage.setItem(activeChatKey,chatId);
     if(plugin)phoneQuestionId=start.job_id;
     delete tabLoadedAt.history;
     if(!turns.some(item=>item.id===start.job_id))turns.push({id:start.job_id,question:text,state:'queued',stage:'Starting your search',attachments});
@@ -2103,17 +2092,6 @@ root.addEventListener('click',event=>{
     void operation('Linking glasses…',()=>confirmGlasses({link_token:incomingTicket}));return;
   }
   if(kind==='list-actions') {toggleListMenu(button);return;}
-  if(plugin) {
-    if(kind==='profile-source'&&(id==='github'||id==='linkedin'||id==='website')) {
-      openTelegramSetting('settings_projects',id);return;
-    }
-    if(kind==='calendar'||kind==='source-add'||kind==='disconnect') {
-      closeListMenu();openTelegramSetting('settings_sources');return;
-    }
-    if(kind==='memory-open') {openTelegramSetting('settings_memory');return;}
-    if(kind==='delete-account') {openTelegramSetting('settings_account');return;}
-    if(kind==='edit-profile-in-telegram') {openTelegramSetting('settings_profile');return;}
-  }
   if(kind==='attachment-remove') {chatAttachments.splice(Number(id),1);render();return;}
   if(kind==='attachment-open') {
     const item=chatAttachments[Number(id)];
@@ -2258,10 +2236,11 @@ root.addEventListener('click',event=>{
   if(kind==='delete-account-submit') {
     if(busy)return;
     void operation('Deleting…',async()=>{
-      const result=await request<{restart_token:string}>('/account','DELETE',{confirm:true});
+      const result=await request<{restart_token?:string}>('/account','DELETE',{confirm:true});
       cancelDictation();
       loseSession();
-      sessionStorage.setItem(restartKey,launchHash+':'+result.restart_token);
+      if(plugin)plugin.resetAccount();
+      else if(result.restart_token)sessionStorage.setItem(restartKey,launchHash+':'+result.restart_token);
       try {localStorage.removeItem(themeKey);} catch {}
       // Discard old drafts, cached pages and in-flight UI callbacks together.
       window.location.reload();
@@ -2303,7 +2282,6 @@ root.addEventListener('click',event=>{
     return;
   }
   if(plugin) {
-    if(kind==='plugin-events') { plugin.openEventSearch();return; }
     if(kind==='plugin-retry') { ready=false;error='';render();void boot();return; }
     if(kind==='plugin-pair'||kind==='plugin-transfer'||kind==='plugin-keep') {
       if(bottomSheet.open)bottomSheet.close();
@@ -2616,10 +2594,10 @@ async function boot() {
     if(incomingTicket&&!plugin) {
       setup=false;tab='settings';ready=true;render();showPairingPrompt();return;
     }
-    setup=!plugin&&Boolean(profileSetup&&profileSetup.step!=='done');
+    setup=Boolean(profileSetup&&profileSetup.step!=='done');
     setupStep=profileSetup&&profileSetup.step!=='done'?profileSetup.step:'calendar';
     const setting=new URLSearchParams(telegram?.initData).get('start_param');
-    const activeChat=!plugin&&!setup?sessionStorage.getItem(activeChatKey):null;
+    const activeChat=!setup?sessionStorage.getItem(activeChatKey):null;
     if(activeChat) {
       try {await loadChat(activeChat);}
       catch(err) {
@@ -2630,7 +2608,7 @@ async function boot() {
     if(!chatId&&!setup) {
       const recent=await workflow.loadRecentChat();
       if(recent.thread_id)await loadChat(recent.thread_id,false,true);
-      else firstWelcome=!plugin;
+      else firstWelcome=true;
     }
     const saved=new URLSearchParams(location.search).get('saved');
     const matching=saved && bookmarks.find(item=>item.id===saved);
