@@ -16,6 +16,7 @@ export type Brief = { id:string; subject:string; title:string; thread_id?:string
   intent?:FollowupIntent;
   facts?:{text:string;evidence_id:string;kind:string;date?:string}[];
   candidates?:{id:string;name:string;organization:string;url?:string}[];
+  people?:{brief_id:string;name:string;role:string;organization:string;url?:string}[];
   recommendations?:{meetings:ProgrammeItem[];talks:ProgrammeItem[]};
   event?:EventInfo & {why?:string};
   events?:Array<EventInfo & {brief_id:string;why?:string}>;

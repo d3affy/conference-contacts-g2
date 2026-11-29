@@ -18,6 +18,7 @@ export type Answer = {
   answer_id: string; outcome: 'supported' | 'partial' | 'ambiguous' | 'unavailable';
   hud: string; detail: string; as_of?: string; missing: string[]; evidence: Evidence[];
   candidates?: { id: string; name: string; role: string; organization: string; attendance?: string; url?:string }[];
+  people?: { brief_id:string; name:string; role:string; organization:string; url?:string }[];
   facts?: {text:string;evidence_id:string;kind:string;date?:string}[];
   conversation?:string;
   why?:string;
@@ -32,7 +33,7 @@ export type Answer = {
   event_links?:Array<{url:string;label:string}>;
   event_choices?:EventInfo[];
   focus?:ChatFocus;
-  topic_context?: {kind:'person'|'talk'; source?:string};
+  topic_context?: {kind:'person'|'talk'; source?:string; biography_language?:'en'|'ru'};
 };
 export type Brief = { id: string; subject: string; title: string; answer: Answer; created_at: Date; thread_id?:string };
 

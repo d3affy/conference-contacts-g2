@@ -353,6 +353,21 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
     if(event)await c.query(`INSERT INTO events(id,info) VALUES($1,$2)
       ON CONFLICT(id) DO UPDATE SET info=events.info || EXCLUDED.info`,[event.id,event]);
     await recordProgrammeEvidence(c,job,title,research.recommendations,evidence);
+    const groundedPeople:{brief_id:string;name:string;role:string;organization:string;url:string}[]=[];
+    for(const person of job.input.topic_overview?[]:research.people ?? []) {
+      const name=' '+normalized(person.name)+' ';
+      const named=evidence.filter(ref=>ref.excerpt&&(' '+normalized(ref.excerpt)+' ').includes(name));
+      const cited=evidenceBySource.get(person.source.id);
+      if(!named.some(ref=>cited?.has(ref.id)))continue;
+      const personId=randomUUID();
+      const biography=named.map(ref=>ref.excerpt).join(' ').slice(0,1100);
+      const personFacts=facts.filter(f=>named.some(ref=>ref.id===f.evidence_id));
+      await putBrief(c,job.owner,job.connection_id,[person.name,person.organization].filter(Boolean).join(' | '),person.name,
+        {answer_id:personId,outcome:'supported',hud:[person.role,person.organization].filter(Boolean).join(' · ')||person.name,
+          detail:biography,evidence:named,missing:[],facts:personFacts,topic_context:{kind:'person',source:person.organization||named[0].label,
+            biography_language:!job.connection_id&&(named.length===1||biography.length<180)?(russian?'ru':'en'):undefined}});
+      groundedPeople.push({brief_id:personId,name:person.name,role:person.role,organization:person.organization,url:person.source.url});
+    }
     const answer:Answer={answer_id:id,outcome:ambiguous||ambiguousEvent?'ambiguous':supported?'supported':'partial',
       hud:(reply[0]?.text ?? facts[0]?.text ?? detail).replace(/\s+/g,' ').slice(0,100),
       detail,evidence,missing:ambiguous?['identity']:supported?[]:[research.reason],
@@ -361,6 +376,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       focus:research.focus?{event:research.focus.event,person:research.focus.person?{
         ...research.focus.person,brief_id:research.focus.person.brief_id??id}:undefined}:undefined,
       event_links:research.eventSearch?.links,event_choices:research.eventChoices,
+      ...(groundedPeople.length?{people:groundedPeople}:{}),
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,why:research.why,contact:research.contact,
         recommendations:research.recommendations}:{}),

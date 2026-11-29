@@ -23,10 +23,12 @@ export function briefFacts(brief:Brief,collapseSources=false) {
   }));
   const answer=blocks?.length?blocks.map(block=>{
     const origins=evidence.filter(item=>block.evidence_ids.includes(item.id));
+    const linked=new Set<string>();
+    const uniqueOrigins=origins.filter(origin=>{const href=safeHref(origin.url);if(!href||linked.has(href))return false;linked.add(href);return true;});
     const numbers=[...new Set(origins.map(origin=>sources.get(safeHref(origin.url))).filter(Boolean))];
     const reference=list.length>1?numbers.map(number=>'<sup class="claim-reference" aria-label="Source '+number+'">'+number+'</sup>').join(''):'';
     return '<div class="claim"><p>'+e(block.text)+reference+'</p>'+
-      (!collapseSources?origins.map(origin=>evidenceLink(origin)).join(' '):'')+
+      (!collapseSources?uniqueOrigins.map(origin=>evidenceLink(origin)).join(' '):'')+
       (block.date?'<time datetime="'+e(block.date)+'">'+e(block.date)+'</time>':'')+'</div>';
   }).join(''):'<p>'+e(brief.answer.detail)+'</p>';
   return answer+(list.length?'<details class="chat-sources"><summary>'+list.length+(list.length===1?' source':' sources')+'</summary><ol>'+list.join('')+'</ol></details>':'');
@@ -85,6 +87,10 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
     turn.topic_change?topicEditConfirmation(turn.topic_change):undefined;
   const answer=notice?'<p>'+e(notice)+'</p>':brief?briefFacts(brief,collapseSources):
     '<p'+(pending?' aria-live="polite"':'')+'>'+e(turn.stage || (pending?'Preparing your answer…':'This turn could not be completed.'))+'</p>';
+  const people=brief?.answer.people?.length?'<ul class="recommendation-list" aria-label="People mentioned">'+
+    brief.answer.people.map(person=>'<li><button type="button" class="recommendation-row" data-action="chat-person" data-id="'+e(person.brief_id)+
+      '"><span class="recommendation-copy"><strong>'+e(person.name)+'</strong><small>'+e([person.role,person.organization].filter(Boolean).join(' · '))+
+      '</small></span><span class="recommendation-arrow" aria-hidden="true">›</span></button></li>').join('')+'</ul>':'';
   const attached=turn.attachments?.length?'<div class="chat-brief-attachments" aria-label="Attachments">'+turn.attachments.map(item=>
     '<details class="chat-brief-chip"><summary>'+e(attachmentLabel(item.kind))+'</summary><p>'+e(item.text)+'</p></details>').join('')+'</div>':'';
   const pendingEdit=turn.topic_proposal&&!turn.topic_proposal.resolved?turn.topic_proposal.edit:undefined;
@@ -101,7 +107,7 @@ export function renderChatTurn(turn:ChatTurn,{showBrief=true,collapseSources=fal
   return '<article class="chat-turn" data-turn="'+e(turn.id)+'" data-chat-state="'+e(turn.state)+'" data-chat-runtime="'+e(turn.runtime ?? '')+'">'+
     '<div class="bubble-user">'+attached+'<span class="sr-only">You: </span>'+e(turn.question)+'</div>'+
     '<section class="bubble-assistant'+(pending?' pending':'')+'" aria-label="BeforeHi">'+
-      (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+ask+renderTopicChange(turn.topic_change)+proposal+
+      (pending?'<span class="search-dot" aria-hidden="true"></span>':'')+answer+people+ask+renderTopicChange(turn.topic_change)+proposal+
       (turn.fallback&&turn.runtime==='responses'?'<small>Answered by Responses API · Terra 6.1</small>':'')+
       (brief?options(brief,turn.id):'')+(brief?.answer.event_choices?.length&&eventChoices?eventChoices(turn):'')+retry+
       (suggestedLinks.length?'<details class="chat-sources"><summary>'+(/\p{Script=Cyrillic}/u.test(turn.question)?

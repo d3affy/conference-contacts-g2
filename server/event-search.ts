@@ -212,6 +212,23 @@ export function matchEventDiscovery(event:EventInfo,description:string,request:E
 
 const listingUrls=(event:EventInfo)=>[event.url,...(event.source_urls ?? [])].map(eventPageUrl).filter(Boolean);
 
+/** Resolve a selected source to the event it actually identifies. Public event
+ * URLs can redirect to an index containing several JSON-LD events; do not bind
+ * that index's first item to the selected source. */
+export function resolveEventSource(events:EventInfo[], source:{url:string;title?:string}) {
+  if(!events.length)return;
+  const requested=eventPageUrl(source.url);
+  const byUrl=events.filter(event=>requested&&listingUrls(event).includes(requested));
+  if(byUrl.length===1)return byUrl[0];
+  const title=source.title?.trim();
+  // A singleton from a redirected page is not inherently authoritative: a
+  // city/index page can contain one unrelated JSON-LD item. Accept it only
+  // when its observed title identifies the requested source (or URL matched).
+  if(!title)return;
+  const byTitle=events.filter(event=>matchEventTitle(title,event.name)==='exact');
+  return byTitle.length===1?byTitle[0]:undefined;
+}
+
 export function sameEventListing(first:EventInfo,second:EventInfo) {
   if(first.id===second.id||listingUrls(first).some(url=>listingUrls(second).includes(url)))return true;
   if(eventSource(first.url)==='luma'&&eventSource(second.url)==='luma')return false;

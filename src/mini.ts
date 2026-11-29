@@ -1226,11 +1226,17 @@ function briefAttach(id:string,label:string) {
     '" aria-label="'+e(label)+'">'+icon(chatIcon)+'Discuss in Ask</button></div>';
 }
 
+function topicOverview(value:OpenTopic) {
+  const answer=value.brief?.answer;
+  return value.topic.kind==='person'&&answer?.reply?.length?answer.detail:answer?.hud;
+}
+
 function topicBrief(value:OpenTopic,feedback:string) {
   const {brief}=value;
   const answer=brief?.answer;
   const why=currentTopicWhy(value);
-  const preview=answer?.hud===why?'':answer?.hud || (feedback?'':'No brief available yet.');
+  const overview=topicOverview(value);
+  const preview=overview===why?'':overview || (feedback?'':'No brief available yet.');
   const {meetings,talks}=topicRecommendations();
   const sections=[{id:'meetings',label:'People to meet',items:meetings},
     {id:'talks',label:'Talks to catch',items:talks}] as const;
@@ -1792,7 +1798,8 @@ async function watchTopicOverview(id:string,revision:number) {
       retryDelayMs:attempt=>Math.min(5000,900*attempt)});
     if(!current()||!topic)return;
     const result=job.result?.brief;
-    topic={...topic,brief:result ?? topic.brief,overview:{job_id:id,state:job.state,stage:job.stage}};
+    const brief=result?.answer.outcome==='supported'?result:topic.brief?.answer.outcome==='supported'?topic.brief:result ?? topic.brief;
+    topic={...topic,brief,overview:{job_id:id,state:job.state,stage:job.stage}};
     if(result)presentTopicBrief();
     if(topic.brief?.answer.outcome!=='supported')topicProblem='Could not verify enough information for the brief.';
   } catch(err) {
@@ -2376,7 +2383,7 @@ root.addEventListener('click',event=>{
   if(kind==='brief-attach'&&topic?.thread_id&&topic.brief) {
     const answer=topic.brief.answer;
     const source=id==='conversation'?(topicPersonal.conversation||answer.conversation):id==='why'?currentTopicWhy(topic):
-      id==='overview'?(answer.hud||answer.detail):id.startsWith('fact:')?(answer.facts?.[Number(id.slice(5))]?.text):undefined;
+      id==='overview'?(topicOverview(topic)||answer.detail):id.startsWith('fact:')?(answer.facts?.[Number(id.slice(5))]?.text):undefined;
     const attachmentKind=id.startsWith('fact:')?'fact':id as ChatAttachment['kind'];
     const attachmentId=id.startsWith('fact:')?id.slice(5):undefined;
     if(source)attachToAsk({kind:attachmentKind,text:source,id:attachmentId});
@@ -2660,6 +2667,11 @@ root.addEventListener('click',event=>{
       {kind:'recommendation',brief_id:topic.brief.id,group,index};
     const type=group==='talks'?'talk':'person';
     void openTopic(ref,tab,{topic:{kind:type,title:item.title,source:item.subtitle}},{note:item.detail});
+    return;
+  }
+  if(kind==='chat-person') {
+    const brief=turns.flatMap(turn=>turn.brief?.answer.people ?? []).find(person=>person.brief_id===id);
+    if(brief)void openTopic({kind:'brief',brief_id:id},tab,{topic:{kind:'person',title:brief.name,source:brief.organization}});
     return;
   }
   if(kind==='topic-suggestion') {putChatDraft(id);return;}

@@ -200,11 +200,18 @@ async function recommendationTopic(c:PoolClient,owner:string,ref:RecommendationR
   return {key,topic,brief:await briefView(c,owner,id),context:{brief_id:id}};
 }
 
-async function queueOverview(c:PoolClient,p:Principal,thread:string,source:Descriptor):Promise<Overview> {
+async function queueOverview(c:PoolClient,p:Principal,thread:string,source:Descriptor):Promise<Overview|undefined> {
   const inFlight=(await c.query<{count:number}>(`SELECT count(*)::int AS count FROM work_jobs
     WHERE owner=$1 AND kind='brief' AND input->>'topic_overview'='true' AND state IN ('queued','running')`,[p.account])).rows[0].count;
-  if(inFlight>=3)throw problem(429,'Wait for one of your event briefs to finish, then try again.');
-  const message=source.topic.kind==='meeting'?'Prepare for this meeting':`Give me a short overview of the public programme for ${source.topic.title}.`;
+  const biography=source.brief?.answer.topic_context?.biography_language;
+  if(inFlight>=3) {
+    if(biography)return;
+    throw problem(429,'Wait for one of your event briefs to finish, then try again.');
+  }
+  const subject=source.brief?.subject||source.topic.title;
+  const message=biography==='ru'?`Какие должности, проекты и опыт подтверждены публичными источниками у ${subject}? Дай краткую профессиональную биографию со ссылками.`:
+    biography==='en'?`What roles, projects and prior experience can you verify for ${subject}? Give a short professional biography with sources.`:
+    source.topic.kind==='meeting'?'Prepare for this meeting':`Give me a short overview of the public programme for ${source.topic.title}.`;
   const chat:ChatInput={message,context:source.context,runtime:(await readPreferences(c,p.account)).runtime};
   const id=randomUUID();
   const input={topic_overview:true,thread_id:thread,channel:p.channel,question:message,name:source.name ?? '',
@@ -257,9 +264,10 @@ export async function openTopic(db:Pool,p:Principal,value:unknown) {
       [p.account,topic.url ?? null,context.event_id ?? null])).rows[0];
       if(published)brief=await briefView(c,p.account,published.id);
     }
-    const initial=!overview&&brief?.answer.outcome!=='supported';
+    const biography=topic.kind==='person'&&source.brief?.answer.topic_context?.biography_language;
+    const initial=!overview&&(brief?.answer.outcome!=='supported'||biography);
     const retry=request.retry===true&&overview&&['failed','cancelled','partial'].includes(overview.state)&&brief?.answer.outcome!=='supported';
-    if(request.prepare!==false&&(topic.kind==='event'||topic.kind==='meeting')&&(initial||retry)) {
+    if(request.prepare!==false&&(topic.kind==='event'||topic.kind==='meeting'||biography)&&(initial||retry)) {
       overview=await queueOverview(c,p,thread,source);
     }
     return {thread_id:thread,topic,brief,overview:overview?{job_id:overview.id,state:overview.state,stage:overview.stage}:undefined,

@@ -1337,6 +1337,9 @@ test('the agent can resolve a pitch night and recommend people after either even
         return complete([{type:'message',content:[{type:'output_text',text:JSON.stringify({answer_type:'research',
           event_sources:[found.source ?? found.id],title,
           facts:people.map(({quote})=>({kind:'attendance',source:source.id,quote})),
+          people:[{name:'Hana Cole',role:'pitch coach',organization:'',source:source.id},
+            {name:'Niko Reed',role:'host',organization:'',source:source.id},
+            {name:'Missing Investor',role:'founder',organization:'',source:source.id}],
           reply:people.map(({explanation})=>({text:explanation,kind:'fact',sources:[source.id]})),covered:['people'],
         })}]}]);
       }
@@ -1358,11 +1361,37 @@ test('the agent can resolve a pitch night and recommend people after either even
     assert.equal(answer.event?.name,title);
     assert.equal(answer.events,undefined);
     assert.deepEqual(answer.reply.map(block=>block.text),people.map(person=>person.explanation));
+    assert.deepEqual(answer.people.map(person=>person.name),['Hana Cole','Niko Reed']);
     for(const [index,person] of people.entries()) {
       const evidence=answer.evidence.find(item=>item.url===lead&&item.excerpt===person.quote);
       assert.ok(evidence?.id&&answer.reply[index].evidence_ids.includes(evidence.id));
+      const opened=await request('POST','/chat/topics/open',token,{ref:{kind:'brief',brief_id:answer.people[index].brief_id},prepare:false});
+      assert.equal(opened.statusCode,200,opened.body);
+      assert.equal(opened.json().topic.kind,'person');
+      assert.equal(opened.json().brief.answer.detail,person.quote);
+      assert.deepEqual(opened.json().brief.answer.evidence.map(item=>item.id),[evidence.id]);
     }
     assert.deepEqual(calls,Array(3).fill('networking_brief'));
+    if(initialTool==='search_events') {
+      const ref={kind:'brief',brief_id:answer.people[0].brief_id};
+      const open=async()=> (await request('POST','/chat/topics/open',token,{ref})).json();
+      const first=await open();
+      assert.ok(first.overview?.job_id);
+      assert.equal((await open()).overview.job_id,first.overview.job_id);
+      const quote='Hana Cole founded a payments studio and mentors early-stage founders on product design.';
+      await runBeforehiOne(db,{...config,fetcher:async(input,options)=>{
+        const body=JSON.parse(options.body);
+        if(new URL(input).hostname==='api.exa.ai')return Response.json({results:[{title:'Hana Cole',url:'https://studio.com/about',text:quote}],costDollars:{total:0}});
+        const read=body.input.find(entry=>entry.type==='function_call_output');
+        if(!read)return tool('search_exa','bio',{query:'Hana Cole founder payments studio'});
+        const id=JSON.parse(read.output).items[0].id;
+        return complete([{type:'message',content:[{type:'output_text',text:JSON.stringify({person:'Hana Cole',
+          facts:[{source:id,quote,kind:'role'}],reply:[{text:'Hana Cole founded a payments studio.',kind:'fact',sources:[id]}]})}]}]);
+      }});
+      const biography=await open();
+      assert.equal(biography.overview.job_id,first.overview.job_id);
+      assert.ok(biography.brief.answer.evidence.some(e=>e.excerpt===quote));
+    }
   }
 });
 

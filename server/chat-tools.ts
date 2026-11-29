@@ -48,6 +48,8 @@ export const eventSearchTool=tool('search_events',
 export const researchTools=[
   tool('search_web','Search live public sources using OpenAI Web Search. Returns public source IDs. Useful for a cold person, company, or a new event.',{query}),
   tool('search_exa','Search public professional and organizer pages with Exa. Prefer an exact name plus one public qualifier.',{query}),
+  tool('search_organization_people','Find named people at a fund, host or company in a public source. Use as soon as a relevant organization is identified. Looks up decision makers independently of event attendance.',{
+    organization:toolText('Only the organization name exactly as printed in the source, without search keywords.'),source:sourceId}),
   tool('search_programmes','Locate the public programme or official listing for a particular event. Preserve the likely original full title when the user gives it translated or phonetically, then use the city and any date constraints. Keep the user’s networking goal and profile out of the query that identifies the event. Searches across public sites by default; set a provider to find a registration listing. Open the matching page to verify the edition and its published speakers, jury or organizers.',
     {query,provider:{type:'string',enum:eventProviders}},['query']),
   tool('read_source','Read an observed public source by ID. For an event question specify sections to read the relevant part of the programme. If a ticket listing lacks the answer, read the organizer’s programme next.',{
@@ -102,6 +104,17 @@ function acceptedLeadUrl(value:string) {
   return url;
 }
 
+// Links extracted from an already approved public page may be followed only
+// when they remain on that site or point to a recognized event provider.
+export function observedPublicLinks(text:string, pageUrl:string) {
+  const page=sourceUrl(pageUrl); if(!page)return [] as string[];
+  const origin=new URL(page).origin;
+  return [...new Set(text.match(/https:\/\/[^\s<>"')]+/gi) ?? [])]
+    .map(value=>acceptedLeadUrl(value)).filter((value):value is string=>Boolean(value))
+    .filter(value=>value!==page&&(new URL(value).origin===origin||/^(?:www\.)?(?:luma\.com|lu\.ma|meetup\.com|eventbrite\.(?:com|de|co\.uk|fr|es))$/i.test(new URL(value).hostname)))
+    .slice(0,8);
+}
+
 export class ChatTools {
   readonly sources=new Map<string,ChatSource>();
   readonly recommendations=new Map<string,NonNullable<Answer['recommendations']>>();
@@ -133,7 +146,8 @@ export class ChatTools {
   mark(item:Omit<ChatSource,'id'>,separate=false) {
     const url=sourceUrl(item.url);
     if(!url) return;
-    const old=[...this.sources.values()].find(source=>source.url===url&&source.metadata===item.metadata&&(!separate||source.text===item.text));
+    const old=[...this.sources.values()].find(source=>source.url===url&&(source.channel==='local')===(item.channel==='local')&&
+      source.metadata===item.metadata&&(!separate||source.text===item.text));
     if(old) {
       if (!item.lead && item.text && (old.lead || item.text.length>old.text.length)) Object.assign(old,item,{url});
       return old;
@@ -154,7 +168,7 @@ export class ChatTools {
   invoke(name:string,value:unknown):Promise<Result> {
     if (!value||typeof value!=='object'||Array.isArray(value)||!this.catalog().some(entry=>entry.name===name)) return Promise.resolve(result('policy_blocked'));
     const args=value as Record<string,unknown>;
-    if(Object.keys(args).some(key=>!['query','source','handle'].includes(key)&&!(name==='search_programmes'&&key==='provider')&&
+    if(Object.keys(args).some(key=>!['query','source','handle'].includes(key)&&!(name==='search_organization_people'&&key==='organization')&&!(name==='search_programmes'&&key==='provider')&&
       !(name==='read_source'&&key==='sections')))
       return Promise.resolve(result('policy_blocked'));
     const sections=Array.isArray(args.sections)?args.sections.filter((item):item is EventSection=>eventSections.includes(item)):[];
@@ -162,7 +176,7 @@ export class ChatTools {
       return Promise.resolve(result('policy_blocked'));
     const provider=eventProviders.find(value=>value===args.provider);
     if(args.provider!==undefined&&!provider)return Promise.resolve(result('policy_blocked'));
-    const q=this.publicQuery(args.query);
+    const q=this.publicQuery(name==='search_organization_people'?args.organization:args.query);
     const id=typeof args.source==='string' && /^S\d{1,2}$/.test(args.source)?args.source:'';
     const handle=typeof args.handle==='string' && /^@?[A-Za-z\d_]{1,15}$/.test(args.handle)?args.handle.replace(/^@/,''):'';
     if(handle&&!this.publicQuery(handle))return Promise.resolve(result('policy_blocked'));
@@ -191,6 +205,11 @@ export class ChatTools {
 
   private async execute(name:string,q:string,id:string,handle:string,provider:EventProvider|undefined,sections:EventSection[]):Promise<Result> {
     const source=this.sources.get(id);
+    if(name==='search_organization_people') {
+      if(!source||source.channel==='profile'||source.channel==='local'||q.length<2||q.length>120||
+        !(' '+normalized(source.title+' '+source.text)+' ').includes(' '+normalized(q)+' '))return result('policy_blocked');
+      return this.exa('"'+q+'" team founder partners leadership investment team official');
+    }
     if(name==='search_web') {
       if(!q||!this.keys.openai)return result('unavailable');
       const found=await hostedWeb(this.budget,this.keys.openai,q,this.fetcher);
@@ -249,7 +268,7 @@ export class ChatTools {
     if(!this.keys.exa)return result('unavailable');
     const read=!!requested;
     const response=await this.budget.call('exa',read?30_000:60_000,'exa-chat-public',async signal=>{
-      const wire=read?{urls:[requested.url],text:{maxCharacters:sections.length?14000:2800},highlights:true}:
+      const wire=read?{urls:[requested.url],text:{maxCharacters:sections.length?14000:12000},highlights:true}:
         {query:q,numResults:5,includeDomains:provider&&provider!=='web'?eventDomains[provider]:undefined,
           excludeDomains:provider==='web'?Object.values(eventDomains).flat():undefined,contents:{text:{maxCharacters:1800},highlights:true}};
       const res=await this.fetcher('https://api.exa.ai/'+(read?'contents':'search'),{method:'POST',redirect:'error',signal,
@@ -268,7 +287,18 @@ export class ChatTools {
       }
       const text=tidy(read?(body ?? highlight):(highlight ?? body),read?1850:750);
       const date=typeof row.publishedDate==='string'&&Number.isFinite(Date.parse(row.publishedDate))?row.publishedDate:undefined;
-      return this.mark({url,title:tidy(row.title,170)||requested?.title||new URL(url).hostname,text,channel:'web',date,lead:!text})??[];
+      const primary=this.mark({url,title:tidy(row.title,170)||requested?.title||new URL(url).hostname,text,channel:'web',date,lead:!text});
+      if(!read||!requested)return primary?[primary]:[];
+      // Keep later, query-relevant Exa highlights as separately attributable
+      // excerpts instead of silently dropping them behind the first 1850 chars.
+      const extras=(Array.isArray(row.highlights)?row.highlights:[])
+        .filter((value):value is string=>typeof value==='string'&&Boolean(value.trim())&&value.trim()!==text)
+        .slice(0,3).flatMap(value=>{const marked=this.mark({url,title:tidy(row.title,170)||requested.title,
+          text:tidy(value,900),channel:'web',date},true);return marked?[marked]:[];});
+      // Linked team and registration pages are leads until read.
+      const links=observedPublicLinks(body??'',url)
+        .flatMap(value=>this.mark({url:value,title:new URL(value).pathname,text:'',channel:'web',lead:true})??[]);
+      return [...new Map([...(primary?[primary]:[]),...extras,...links].map(s=>[s.id,s])).values()];
     });
     return result(items.length?'ok':'empty',items);
   }

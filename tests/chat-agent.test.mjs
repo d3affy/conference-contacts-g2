@@ -10,6 +10,23 @@ import { selectFollowups } from '../server/chat-followups.ts';
 
 const uncappedFixture={call:async (_service,_price,_tariff,invoke)=>invoke(AbortSignal.timeout(2000))};
 
+test('a multi-step lookup can finish after six tools and receives complete JSON for long results',async()=>{
+  const tool={name:'read_source',description:'Read an observed page',inputSchema:{type:'object',properties:{}}};
+  const pages=Array.from({length:5},(_,i)=>({id:'S'+(i+1),url:'https://example.com/'+i,text:'Details '.repeat(300)}));
+  let rounds=0;
+  const answer=await responsesTurn(uncappedFixture,'synthetic','Research the people named in this programme',[tool],
+    async()=>({items:pages}),async (_url,options)=>{
+      const body=JSON.parse(options.body);
+      for(const item of body.input.filter(i=>i.type==='function_call_output'))
+        assert.deepEqual(JSON.parse(item.output).items.map(s=>s.id),pages.map(s=>s.id));
+      const output=++rounds<=6?[{type:'function_call',call_id:'call-'+rounds,name:'read_source',arguments:'{}'}]:
+        [{type:'message',content:[{type:'output_text',text:'{"done":true}'}]}];
+      if(rounds===7)assert.equal(body.tool_choice,'none');
+      return Response.json({status:'completed',output});
+    });
+  assert.deepEqual(answer,{done:true});
+});
+
 test('chat shows a direct answer while retaining the first-person source in its citation',()=>{
   const quote='I build frontend products with a focus on interaction and usability.';
   const html=briefFacts({title:'Alex Example',answer:{

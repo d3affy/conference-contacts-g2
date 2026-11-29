@@ -9,14 +9,14 @@ import type { ChatSource } from './chat-tools.ts';
 import { normalized,sameSubject,splitLookup } from './identity.ts';
 import { lumaUrl } from './luma.ts';
 import { combineEventListings,eventDiscoveryQueries,eventDiscoveryRequest,eventInQuestion,eventSearchRequestsFromTool,
-  matchEventDiscovery,matchEventTitle,matchesEventEdition,sameEventListing } from './event-search.ts';
+  matchEventDiscovery,matchEventTitle,matchesEventEdition,resolveEventSource,sameEventListing } from './event-search.ts';
 import type { EventDiscoveryRequest } from './event-search.ts';
 import { eventPageUrl,eventSource } from './event-links.ts';
 import { eventFitReason, eventReasonTopics, rankEventSearch } from './event-relevance.ts';
 import { briefView,grantActive,threadBrief } from './personal.ts';
 import type { Answer,Evidence } from './personal.ts';
 import { codexTurn } from './runtime/codex-turn.ts';
-import { eventSearchComment,responsesTurn } from './runtime/chat-protocol.ts';
+import { eventSearchComment,responsesTurn,summarizePeople } from './runtime/chat-protocol.ts';
 import { structuredLog } from './logs.ts';
 import { followupIntent,followupIntents,selectFollowups } from './chat-followups.ts';
 import type { ChatReply,Followup,FollowupIntent } from './chat-followups.ts';
@@ -40,6 +40,7 @@ export type ChatResearch={
   contact?:Answer['contact'];
   why?:string;
   recommendations?:Answer['recommendations'];
+  people?:{name:string;organization:string;role:string;source:ChatSource}[];
   event?:Answer['event'];
   threadTitle?:string;
   eventSearch?:{from:string;through:string;events:Array<{event:EventInfo;description:string;recommendations:Answer['recommendations'];why?:string}>;
@@ -62,7 +63,7 @@ function clarifyingQuestion(value:unknown) {
 const kinds:Kind[]=['role','organization','attendance','update','other'];
 const roleWords=/\b(?:chief|ceo|cto|cfo|founder|cofounder|professor|director|officer|head|chair|president|runs|leads|researcher|engineer|investor|partner)\b|директор|основател|руковод|президент|профессор|возглав|исследова|инженер|инвестор/iu;
 const selfAnnouncement=/\b(?:(?:i|we)(?: am| are|'m|’m|'re|’re| will be|'ll be|’ll be)?\s+(?:attending|speaking|presenting|joining|going to)|(?:my|our) (?:talk|session) at|(?:i|we)(?:'ll|’ll| will)(?: be at| see you at))\b|(?:выступаю|буду выступать|иду на|участвую)/iu;
-const explicitX=/\b(?:twitter|x\.com)\b|\b(?:on|in|from)\s+x\b|(?:в|из|через)\s+(?:х|x|твиттер\w*)\b/iu;
+const explicitX=/\b(?:twitter|x\.com)\b|\b(?:on|in|from)\s+x\b|(?<!\p{L})(?:твиттер\p{L}*|(?:в|из|через)\s+[хx])(?!\p{L})/iu;
 const publicHandle=/(?<![\p{L}\p{N}._%+-])@([A-Za-z0-9_]{1,15})\b/u;
 const eventIntent=/\b(?:event|conference|programme|program|attend|speaker|summit|guest list|agenda)\b|мероприяти|конференци|гост|участни|спикер|программ|саммит/iu;
 const attendanceIntent=/\b(?:attend|attending|who.s going|first[- ]person|participation announcements|people who plan)\b|кто придёт|кто будет|участни|гост/iu;
@@ -214,14 +215,13 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
     const source=sources.get(clean(x?.source,8));
     if(!source||source.lead||!source.text||source.channel==='profile'||scope.current&&source.channel==='local')return [];
     const quote=clean(x?.quote,390);
-    const kind:Kind=source.channel==='x'&&scope.attendance?'attendance':kinds.includes(x?.kind)?x.kind:'other';
+    const kind:Kind=kinds.includes(x?.kind)?x.kind:'other';
     const availability=kind==='other'&&eventPageUrl(source.url)&&
       /^(?:sold out|waitlist only|registration closed)$/iu.test(quote)&&
       (' '+normalized(source.text)+' ').includes(' '+normalized(quote)+' ');
     if(!availability&&(!readableExcerpt(quote)||!exactQuote(source.text,quote)))return [];
     if (kind==='attendance' && (source.channel==='x'?
       !publicAttendance(source,quote,scope.topic):source.channel!=='luma'&& !scope.hasEvent)) return [];
-    if(scope.attendance&&!scope.hasEvent&&source.channel==='web'&&kind!=='attendance')return [];
     if(scope.current&&/\b(?:previously|formerly|was previously|from \d{4} to \d{4})\b|ранее|бывший/iu.test(quote))return [];
     if(scope.current&&kind==='role'&&!roleWords.test(quote))return [];
     if(anchor.name&&!scope.hasEvent&&kind==='other'&&source.channel!=='x'&&!sourceMatchesName(source,anchor.name,anchor.name))return [];
@@ -232,12 +232,27 @@ function parseReply(value:unknown,sources:Map<string,ChatSource>,anchor:{name:st
     if (kind==='update' && person && source.channel!=='x' && !sourceMatchesName(source,person,anchor.name))return [];
     return [{quote,source,kind}];
   });
-  const details=[...new Map(facts.map(f=>[normalized(f.quote),f])).values()].slice(0,4);
+  const details=[...new Map(facts.map(f=>[f.source.id+' '+normalized(f.quote),f])).values()];
+  const people:NonNullable<ChatResearch['people']>=[];
+  for(const item of Array.isArray(row.people)?row.people:[]) {
+    const name=clean(item?.name,100), role=clean(item?.role,120), organization=clean(item?.organization,140);
+    if(!name||name.split(/\s+/u).length<2||/[<>]/u.test(name+role+organization)||permittedText(name)!==name||permittedText(role)!==role)continue;
+    const namedFacts=details.filter(f=>['role','organization','attendance','other'].includes(f.kind)&&
+      (' '+normalized(f.quote)+' ').includes(' '+normalized(name)+' '));
+    // The model can cite an official bio for the card and use a different
+    // announcement for the exact quote about the same person and organization.
+    const fact=namedFacts.find(f=>f.source.id===item?.source) ??
+      namedFacts.find(f=>organization&&hasName(f.source,organization)&&f.kind==='role');
+    if(!fact||people.some(p=>normalized(p.name)===normalized(name)))continue;
+    const verifiedRole=role&&(' '+normalized(fact.quote)+' ').includes(' '+normalized(role)+' ')?role:'';
+    people.push({name,role:verifiedRole,organization:organization&&permittedText(organization)===organization&&hasName(fact.source,organization)?organization:'',source:fact.source});
+    if(people.length===3)break;
+  }
   const suggested=clean(row.conversation,225);
   const explanation=(row.why&&typeof row.why==='object'?row.why:{}) as {text?:unknown;source?:unknown};
   const why=clean(explanation.text,220);
   const memory=validatedTurnMemory(question,row.memory);
-  return {person,organization,title:clean(row.title,130),facts:details,candidates:distinct,memory,
+  return {person,organization,title:clean(row.title,130),facts:details,people,candidates:distinct,memory,
     threadTitle:generatedChatTitle(row.chat_title),
     conversation:suggested.endsWith('?')?suggested:'',
     why:why&&permittedText(why)===why&&!/[<>]/u.test(why)&&details.some(fact=>fact.source.id===explanation.source)?why:undefined,
@@ -305,7 +320,7 @@ function localAdvice(intent:FollowupIntent,message:string,evidence:VerifiedFact[
       (person?'Try asking '+person+':':'Try these two questions:'))+'\n\n'+starters.map(question=>'“'+question+'”').join('\n')}];
 }
 
-function localFollowups(person:string,programme:Answer['recommendations'],message:string,aboutTalk:boolean):Followup[] {
+export function localFollowups(person:string,programme:Answer['recommendations'],message:string,aboutTalk:boolean):Followup[] {
   const russian=ru(message);
   const lead=programme?.meetings[0]?.title;
   if(programme&&(lead||programme.talks.length))return [
@@ -362,7 +377,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
   const contextPerson=personReference?(!pastReference?recentPerson:undefined) ??
     (historyPeople.length===1?historyPeople[0]:undefined):undefined;
   const contextEvent=currentEvent ?? (historyEvents.length===1?historyEvents[0]:undefined);
-  const budget=new ResearchBudget(db,job.id+'-chat-'+job.attempts,Date.now()+34_000,'development',13);
+  const budget=new ResearchBudget(db,job.id+'-chat-'+job.attempts,Date.now()+48_000,'development',16);
   const eventProfile=currentFacts.filter(f=>!['marked','note'].includes(f.kind)).map(f=>f.text).join('. ');
   const explainEventCards=async(search:NonNullable<ChatResearch['eventSearch']>,addComment:boolean)=>{
     if(!search.events.length)return;
@@ -452,7 +467,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
       const query=args&&typeof args==='object'&&'query' in args&&typeof args.query==='string'?args.query.slice(0,240):'';
       tools.used.add(name);
       personalContextRead=true;
-      const selected=await selectUserContext(db,job.owner,query||message,{config,limit:8});
+      const selected=await selectUserContext(db,job.owner,[message,query].filter(Boolean).join(' '),{config,allSources:true,limit:16});
       return {status:'ok',items:[],facts:selected.facts.map(({kind,text,source,historical,date,checkedAt,confidence})=>({kind,text,source,historical,date,checkedAt,confidence}))};
     }
     return tools.invoke(name,args);
@@ -618,10 +633,25 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
   if(wantsX&&tools.catalog().some(item=>item.name==='search_x')) {
     const post=seed.find(source=>/^https:\/\/(?:www\.)?(?:x|twitter)\.com\/[^/]+\/status\//i.test(source.url));
     const handleTopic=quotedTopic(message);
-    await (post?invoke('read_x_post',{source:post.id}):invoke('search_x',{query:handle?handleTopic:xTerms(message),handle}));
+    if(post)await invoke('read_x_post',{source:post.id});
+    else if(handle||handleTopic)await invoke('search_x',{query:handleTopic,handle});
   }
   const noEvidence=()=>![...tools.sources.values()].some(s=>s.text&&!s.lead);
   const canUsePublic=key && await scoped(db,job);
+  // Give follow-ups a way to reopen public evidence from the conversation.
+  // A historical excerpt is context; the reader can check the page for updates.
+  let historyChars=0;
+  const recent=publicTurns.map(({question,brief})=>{
+    const sources=brief.answer.evidence.slice(0,6).flatMap(evidence=>{
+      if(historyChars>=3000||!evidence.excerpt||!eventPageUrl(evidence.url))return [];
+      const link=tools.seed(evidence.url)[0];
+      if(!link)return [];
+      const excerpt=permittedText(evidence.excerpt).slice(0,300);
+      historyChars+=excerpt.length+link.url.length;
+      return [{source:link.id,url:link.url,excerpt,observed:evidence.observed_at}];
+    });
+    return {question:permittedText(question).slice(0,260),sources,detail:permittedText(brief.answer.detail).slice(0,420)};
+  }).reverse();
   const seen=(preferred:ChatSource[])=>[...new Map([...preferred,...tools.sources.values()].map(source=>[source.id,source])).values()]
     .filter(s=>!protectedLocal.has(s.id)).slice(0,16);
   const prompt=(preferred:ChatSource[]=[],personal=false)=>JSON.stringify({question:permittedText(message),
@@ -633,11 +663,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
     intent,hasProfile:memory.facts.length>0,
     memory:personal?memory.facts.map(({kind,text,source,historical,date,confidence})=>({kind,text,source,historical,date,confidence})):undefined,
     topic:topicBrief&&!job.connection_id?{title:topicBrief.title,subject:topicBrief.subject,kind:topicBrief.answer.topic_context?.kind}:undefined,
-    recent:job.connection_id?[]:contextHistory.recent.filter(turn=>!turn.privateSource).map(({question,brief})=>({
-      question:permittedText(question).slice(0,260),
-      answer:personal?permittedText(brief.answer.detail).slice(0,420):
-        brief.answer.evidence.filter(e=>e.url&&e.excerpt).slice(0,2).map(e=>permittedText(e.excerpt!)).join(' ').slice(0,420),
-    })),
+    recent:recent.map(({question,sources,detail})=>({question,sources,answer:personal?detail:undefined})),
     eventContext:focusRef||cardRefs.length?{focus:focusRef,list:cardRefs}:undefined,
     historyPeople:historyPeople.length?historyPeople.map(({name,organization})=>({name,organization})):undefined,
     historyEvents:historyEventRefs.length?historyEventRefs:undefined,
@@ -694,7 +720,10 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
   const inspected=await Promise.allSettled(selectedSources.map(async source=>{
     const url=eventPageUrl(source.url);
     if(!url)return;
-    return listedEvents.get(url) ?? tools.programmes.get(url) ?? (await tools.discoverEvent(source,''))[0]?.event;
+    const known=listedEvents.get(url) ?? tools.programmes.get(url);
+    if(known)return known;
+    const discovered=await tools.discoverEvent(source,'');
+    return resolveEventSource(discovered.map(item=>item.event),source);
   }));
   for(const result of inspected) {
     if(result.status!=='fulfilled'||!result.value)continue;
@@ -730,6 +759,16 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
       await invoke('search_x',{query:xTerms(message)});
   }
   let found=parseReply(reply,tools.sources,anchor,message,factsScope,Boolean(quotedPassages.length));
+  const team=selection.organization_lookup as {name?:unknown;source?:unknown}|undefined;
+  if(openModel&&key&&!personalContextRead&&!job.connection_id&&!found.people.length&&team&&
+    typeof team.name==='string'&&team.name&&typeof team.source==='string'&&Date.now()+6500<budget.deadline) {
+    const lookup=await invoke('search_organization_people',{organization:team.name,source:team.source});
+    if(lookup.items.some(item=>item.text&&!item.lead)) {
+      const additional=await responsesTurn(budget,key,prompt(lookup.items,true),[],invoke,fetcher);
+      const enriched=parseReply(additional,tools.sources,anchor,message,factsScope,Boolean(quotedPassages.length));
+      if(enriched.people.length&&enriched.reply.length) {found=enriched;mode='responses';}
+    }
+  }
   if(openModel&&key&&factsScope.current&&anchor.name&&!found.facts.length&&!found.candidates.length&&Date.now()+7000<budget.deadline) {
     const subject=publicNameQuery(found.person||anchor.name);
     const lookup=await invoke('search_exa',{query:[subject,anchor.company,'official biography current role'].filter(Boolean).join(' ')});
@@ -739,6 +778,16 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
       if(requested==='codex')fallback='codex_evidence_retry';
       found=parseReply(recovered,tools.sources,anchor,message,factsScope,Boolean(quotedPassages.length));
     }
+  }
+  const missingPeople=found.people.filter(p=>!found.reply.some(block=>block.kind!=='unconfirmed'&&normalized(block.text).includes(normalized(p.name))));
+  if(openModel&&key&&found.people.length&&!found.candidates.length&&
+    (missingPeople.length||(!personalContextRead&&currentFacts.length))&&Date.now()+2500<budget.deadline) {
+    const blocks=await summarizePeople(budget,key,{question:permittedText(message),people:found.people.map(p=>p.name),
+      previousQuestion:publicTurns[0]?permittedText(publicTurns[0].question).slice(0,280):undefined,
+      profile:currentFacts.slice(0,12).map(({kind,text})=>({kind,text})),facts:found.facts.map(f=>({source:f.source.id,quote:f.quote,kind:f.kind}))},fetcher);
+    const grounded=replyDrafts(blocks,found.facts,message,tools.sources,false);
+    if(grounded.some(b=>b.kind==='fact'||b.kind==='advice')&&missingPeople.every(p=>
+      grounded.some(b=>normalized(b.text).includes(normalized(p.name)))))found.reply=grounded;
   }
   const localFacts=[...tools.sources.values()].filter(s=>!s.lead&&s.text&&s.channel!=='profile') as ChatSource[];
   const programmeList=Boolean(programme&&!anchor.name);
@@ -803,7 +852,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
     if(existing)fact.evidence=existing.evidence;
   }
   const response=choices.length||needsHint?[]:found.reply.filter(item=>item.kind==='clarification'||item.kind==='unconfirmed'||item.kind==='discussion'||
-    usable&&(!advice||comparison||combined||item.kind==='advice'));
+    usable&&(!reuseForAdvice||comparison||combined||item.kind==='advice'));
   if(usable&&!response.length)response.push(...(advice&&intent
     ?localAdvice(intent,message,found.facts,found.person,goal,talk?.title)
     :found.facts.map(fact=>({kind:'fact' as const,text:reportedFact(fact,found.person,ru(message)),sources:[fact.source.id]}))));
@@ -814,7 +863,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
       reportedFact(earlier,anchor.name,ru(message)),sources:[earlier.source.id]},
   );
   const sameLanguage=found.followups.filter(item=>ru(item.text)===ru(message));
-  const followups=usable?selectFollowups(sameLanguage.length?sameLanguage:localFollowups(found.person,recommendations,message,!!talk),
+  const followups=usable?selectFollowups(Array.isArray(selection.followups)?sameLanguage:localFollowups(found.person,recommendations,message,!!talk),
     [...contextHistory.questions,message],covered):[];
   const focusedPerson=contextPerson ?? (!job.connection_id&&usable&&found.person&&
     found.facts.some(fact=>normalized(fact.quote).includes(normalized(found.person)))?{name:found.person,organization:found.organization||undefined}:undefined);
@@ -828,7 +877,7 @@ export async function researchChat(db:Pool,job:WorkItem,fetcher=fetch,config?:Be
     clarification:found.clarification,reason:combinedSearch?.search.events.length?'observed':reason,runtime:mode,
     event:combinedSearch||contextEvent&&!context.event_id?undefined:event,eventSearch:combinedSearch?.search,
     focus:focusedEvent||focusedPerson?{event:focusedEvent,person:focusedPerson}:undefined,
-    recommendations,reply:response,followups,covered,intent,memory:found.memory,
+    recommendations,people:usable&&found.people.length?found.people:undefined,reply:response,followups,covered,intent,memory:found.memory,
     threadTitle:name_chat?found.threadTitle:undefined,
     establishesSubject:usable&&!advice&&!subjectChanged&&!priorPerson&&(!programme||programmeList),
     requestedRuntime:requested,tools:[...tools.used],fallback};
