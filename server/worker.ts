@@ -5,6 +5,7 @@ import { runBeforehiOne } from './beforehi-work.ts';
 import { structuredLog } from './logs.ts';
 import { refreshProfileSources } from './profile-sources.ts';
 import { runPrivateRefresh } from './github-private.ts';
+import { runSourceDescription } from './automatic-profile.ts';
 import { beforehiConfig } from './config.ts';
 const db=database();
 if (process.env.BEFOREHI_SKIP_MIGRATE !== '1') await migrate(db);
@@ -28,6 +29,7 @@ async function refreshLoop(){
     try {
       await refreshProfileSources(db,refreshConfig);
       await runPrivateRefresh(db,refreshConfig);
+      await runSourceDescription(db,refreshConfig);
     } catch {structuredLog('warn','profile.refresh_unavailable');}
     if(!stopping)await setTimeout(30_000,undefined,{signal:shutdown.signal}).catch(()=>{});
   }

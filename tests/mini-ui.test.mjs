@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { applyTheme,keyboardLayout } from '../src/mini-ui.ts';
+import { applyTheme,keyboardLayout,profileUpdateLabel } from '../src/mini-ui.ts';
 import { launchTicket,pairingLink } from '../src/telegram-pairing.ts';
 
 test('the mini surface keeps onboarding and profile controls shared across hosts',()=>{
@@ -10,6 +10,21 @@ test('the mini surface keeps onboarding and profile controls shared across hosts
   assert.doesNotMatch(source,/setup=!plugin&&Boolean\(profileSetup&&profileSetup\.step!=='done'\)/);
   assert.doesNotMatch(source,/textarea name="about" maxlength="320" rows="2"'\+\(plugin\?' readonly'/);
   assert.doesNotMatch(source,/select name="runtime"'\+\(plugin\?' disabled'/);
+});
+
+test('profile updates use concise relative time and switch to a date after seven days', () => {
+  const updated = new Date(2026, 10, 29, 12).toISOString();
+  const start = Date.parse(updated);
+  const cases = [
+    [0, 'Updated recently'],
+    [5, 'Updated 5 minutes ago'],
+    [60, 'Updated 1 hour ago'],
+    [2 * 1440, 'Updated 2 days ago'],
+    [7 * 1440, 'Updated Nov 29, 2026'],
+  ];
+  for (const [minutes, label] of cases) {
+    assert.equal(profileUpdateLabel(updated, start + minutes * 60_000), label);
+  }
 });
 
 test('a pairing link round-trips the complete ticket through Telegram startapp',()=>{

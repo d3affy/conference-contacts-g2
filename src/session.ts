@@ -45,6 +45,10 @@ export class ConferenceSession {
 
   constructor(private repository: ConferenceRepository, private changed: (target?: 'hud') => void, private checkpoint?: SearchCheckpoint) {}
 
+  hasConferenceSearches() {
+    return this.events.length > 0 || Boolean(this.searchId);
+  }
+
   async start() {
     const sequence = this.searchSequence + 1;
     const job = this.repository.getSearch ? this.checkpoint?.read() : undefined;

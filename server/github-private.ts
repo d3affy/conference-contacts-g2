@@ -9,6 +9,8 @@ import { seal, unseal } from './secret-box.ts';
 import { permittedChatText } from './chat-title.ts';
 import { readmeExcerpts } from './professional-profile.ts';
 import { problem } from './input.ts';
+import { invalidateSourceDescription, scheduleSourceDescription } from './automatic-profile.ts';
+import { restoreImportedProjects } from './project-exclusions.ts';
 
 type Tokens={access_token:string;refresh_token?:string;expires_in?:number;expiresAt?:number};
 type Access={token:string;login:string;userId:string};
@@ -136,13 +138,13 @@ export async function allowedPrivateSources(db:Pool,owner:string,c:BeforehiConfi
     return new Set(rows.rows.filter(r=>allowed.has(r.installation_id+'/'+r.repo_id)).map(r=>r.id));
   } catch {return new Set();}
 }
-async function readPrivateRepo(db:Pool,owner:string,id:string,c:BeforehiConfig,claim:string){
+async function readPrivateRepo(db:Pool,owner:string,id:string,c:BeforehiConfig,claim:string,manual:boolean){
   const access=await authorization(db,owner,c);
   const row=(await bindings(db,owner)).rows.find(r=>r.id===id);
   if(!row||!access)throw problem(404,'Project unavailable.');
   const repo=(await accessibleRepos(c,access)).find(r=>r.id===Number(row.repo_id)&&r.installation===Number(row.installation_id));
   if(!repo){
-    await db.query("UPDATE profile_sources SET facts='[]',refresh_status='revoked',next_refresh_at=NULL WHERE owner=$1 AND id=$2 AND last_checked_at::text=$3",[owner,id,claim]);
+    await db.query("UPDATE profile_sources SET facts='[]',refresh_status='revoked',last_success_at=NULL,next_refresh_at=NULL WHERE owner=$1 AND id=$2 AND last_checked_at::text=$3",[owner,id,claim]);
     return {status:'revoked'};
   }
   const path='/repos/'+repo.full_name;
@@ -159,18 +161,33 @@ async function readPrivateRepo(db:Pool,owner:string,id:string,c:BeforehiConfig,c
     const date=rows.find(x=>String(x.author?.id)===access.userId)?.commit?.author?.date;
     if(date&&Number.isFinite(Date.parse(date)))facts.push({kind:'contribution',subject:repo.full_name,text:'Personal commit on '+date.slice(0,10),observedAt:date,private:true});
   }else if(![404,409].includes(commits.status))throw problem(502,'Could not read contribution dates.');
-  const saved=await db.query(`UPDATE profile_sources SET facts=$3,last_success_at=now(),refresh_status='ok',
-    next_refresh_at=now()+interval '1 day' WHERE owner=$1 AND id=$2 AND provider='github_private' AND last_checked_at::text=$4`,
-    [owner,id,JSON.stringify(facts),claim]);
-  return {status:saved.rowCount?'ok':'skipped'};
+  if(!facts.some(fact=>fact.text.trim()))throw problem(422,'Couldn’t import any details from this repository.');
+  const result=await transaction(db,async c=>{
+    // Lock the source while deciding whether this is its first successful index;
+    // this keeps the profile scheduling transition single-winner under races.
+    const current=await c.query<{last_success_at:Date|null}>(`SELECT last_success_at FROM profile_sources
+      WHERE owner=$1 AND id=$2 AND provider='github_private' AND last_checked_at::text=$3 FOR UPDATE`,[owner,id,claim]);
+    const saved=await c.query(`UPDATE profile_sources SET facts=$3,last_success_at=now(),refresh_status='ok',
+      next_refresh_at=now()+interval '1 day' WHERE owner=$1 AND id=$2 AND provider='github_private'
+      AND last_checked_at::text=$4 RETURNING id`,
+      [owner,id,JSON.stringify(facts),claim]);
+    if(!saved.rowCount)return 'skipped' as const;
+    const firstImport=Boolean(current.rows[0]&&!current.rows[0].last_success_at);
+    const project={name:repo.full_name.split('/').at(-1)!,url:'https://github.com/'+repo.full_name};
+    const restored=(firstImport||manual)&&await restoreImportedProjects(c,owner,[project]);
+    if(firstImport)await scheduleSourceDescription(c,owner);
+    else if(restored)await invalidateSourceDescription(c,owner);
+    return 'ok' as const;
+  });
+  return {status:result};
 }
 
-export async function refreshPrivateRepo(db:Pool,owner:string,id:string,c:BeforehiConfig){
+export async function refreshPrivateRepo(db:Pool,owner:string,id:string,c:BeforehiConfig,manual=true){
   const {rows:[row]}=await db.query(`UPDATE profile_sources SET last_checked_at=clock_timestamp(),next_refresh_at=now()+interval '10 minutes',refresh_status='refreshing'
     WHERE owner=$1 AND id=$2 AND provider='github_private' AND (refresh_status<>'refreshing' OR next_refresh_at<=now())
     RETURNING last_checked_at::text AS claim`,[owner,id]);
   if(!row)return {status:'skipped'};
-  try {return await readPrivateRepo(db,owner,id,c,row.claim);}
+  try {return await readPrivateRepo(db,owner,id,c,row.claim,manual);}
   catch(error){
     await db.query(`UPDATE profile_sources SET refresh_status='error',next_refresh_at=now()+interval '2 hours'
       WHERE owner=$1 AND id=$2 AND last_checked_at::text=$3`,[owner,id,row.claim]);
@@ -182,5 +199,5 @@ export async function runPrivateRefresh(db:Pool,c:BeforehiConfig){
   if(!githubPrivateEnabled(c))return;
   const {rows}=await db.query(`SELECT id,owner FROM profile_sources WHERE provider='github_private' AND next_refresh_at<=now()
     ORDER BY next_refresh_at,id LIMIT 2`);
-  await Promise.allSettled(rows.map(row=>refreshPrivateRepo(db,row.owner,row.id,c)));
+  await Promise.allSettled(rows.map(row=>refreshPrivateRepo(db,row.owner,row.id,c,false)));
 }

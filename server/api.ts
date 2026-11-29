@@ -54,30 +54,33 @@ export async function buildApi(db:Pool, stt=meteredStt(db), config: BeforehiConf
   });
   if (process.env.BEFOREHI_DIST) serveBuild(app,process.env.BEFOREHI_DIST);
   async function quota(key:string,limit:number) { if (!await allowUsage(db,key,limit)) throw problem(429,'Hourly limit reached. Try later.'); }
-  async function transcribe(body:unknown,scope:string) {
+  async function transcribe(body:unknown,scope:string,account?:string) {
     try {
       if (!Buffer.isBuffer(body)||!validWav(body)) throw problem(400,'Expected mono 16 kHz PCM WAV, up to one minute.');
       await quota('voice:'+scope,30); await quota('all:voice',300);
-      try { const text=await stt(body); if(!text.trim())throw Error(); return {text}; }
+      try { const text=await stt(body,account); if(!text.trim())throw Error(); return {text}; }
       catch { throw problem(503,'Transcription unavailable. Type or try again.'); }
     } finally { if(Buffer.isBuffer(body))body.fill(0); }
   }
   app.post('/api/sessions',async(req,reply)=>{ await quota('install:'+digest(req.ip),30); reply.code(201); return install(db); });
   await app.register(async v1 => beforehiApi(v1,db,config,
-    (audio,account)=>transcribe(audio,'account:'+account)),{prefix:'/api/v1'});
+    (audio,account)=>transcribe(audio,'account:'+account,account)),{prefix:'/api/v1'});
   await app.register(async api=>{
     api.decorateRequest('owner','');
+    api.decorateRequest('voiceAccount','');
     const owner=(r:unknown)=>(r as {owner:string}).owner;
     api.addHook('preHandler',async req=>{
       const match=/^Bearer ([\w-]{43})$/.exec(req.headers.authorization??'');
       if (!match) throw problem(401,'Session required.');
-      const row=await db.query('SELECT id FROM installations WHERE token_hash=$1',[digest(match[1])]);
+      const row=await db.query(`SELECT i.id,ai.account_id FROM installations i
+        LEFT JOIN account_installations ai ON ai.installation_id=i.id WHERE i.token_hash=$1`,[digest(match[1])]);
       if (!row.rowCount) throw problem(401,'Session expired.');
       (req as typeof req & {owner:string}).owner=row.rows[0].id;
+      (req as typeof req & {voiceAccount?:string}).voiceAccount=row.rows[0].account_id??undefined;
     });
     api.get('/profile',async(req)=>({text:(await db.query('SELECT profile FROM installations WHERE id=$1',[owner(req)])).rows[0].profile}));
     api.put('/profile',async(req)=>{const text=textBody(req.body,1600); await db.query('UPDATE installations SET profile=$2 WHERE id=$1',[owner(req),text]); return {text};});
-    api.post('/transcriptions',req=>transcribe(req.body,owner(req)));
+    api.post('/transcriptions',req=>transcribe(req.body,owner(req),(req as typeof req & {voiceAccount?:string}).voiceAccount));
     api.post('/searches',async(req,reply)=>{
       const options = req.body as { eventId?: unknown; mode?: unknown } | null;
       const mode = options?.mode ?? 'match';

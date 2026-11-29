@@ -39,11 +39,82 @@ export function publicProfessionalFacts($: CheerioAPI, person: Record<string, un
   return out.filter(x=>x.text && !seen.has([x.kind,x.text,x.from,x.to,x.url].join('|')) && (seen.add([x.kind,x.text,x.from,x.to,x.url].join('|')),true)).slice(0,200);
 }
 
-const allowed:Record<string,string> = { 'positions.csv':'experience','experience.csv':'experience','projects.csv':'project','education.csv':'education','honors.csv':'honor','honors and awards.csv':'honor','publications.csv':'publication','certifications.csv':'certification','licenses.csv':'certification','volunteer experience.csv':'volunteer','skills.csv':'skill','languages.csv':'language','patents.csv':'patent' };
+const linkedinSections:Record<string,string>={
+  about:'profile',experience:'experience',projects:'project',education:'education',
+  'honors & awards':'honor','honors and awards':'honor',publications:'publication',
+  'licenses & certifications':'certification',certifications:'certification',
+  volunteering:'volunteer',skills:'skill',languages:'language',patents:'patent',
+};
+const plainLinkedinText=(text:string)=>text.replace(/!?\[([^\]\r\n]*)\]\([^\r\n)]*\)/gu,'$1').replace(/<[^>]*>/gu,' ');
+export function boundedAbout(text:string,maxLength=320) {
+  const normalized=permittedChatText(plainLinkedinText(text),4000).replace(/\[(?:link|email|removed|phone)\]/gu,' ')
+    .replace(/[\p{Cc}\p{Cf}\s]+/gu,' ').trim();
+  let result='';
+  for(const {segment} of new Intl.Segmenter(undefined,{granularity:'sentence'}).segment(normalized)) {
+    const sentence=segment.trim();
+    const combined=result?result+' '+sentence:sentence;
+    if(combined.length>maxLength||/(?:…|\.{3})$/u.test(sentence))break;
+    result=combined;
+  }
+  return result;
+}
+const linkedinPeriod=/^([\p{L}]{3,9} \d{4}|\d{4})\s+[-–—]\s+(Present|[\p{L}]{3,9} \d{4}|\d{4})(?:\s|$)/iu;
+
+export function cachedLinkedinProfile(text:string) {
+  const [intro,...sections]=text.split(/^##[ \t]+/mu);
+  const [heading,tagline='']=intro.split(/\r?\n/u).map(line=>line.trim()).filter(Boolean);
+  const headline=/^(?:#|\[|https?:\/\/|\d+\s+(?:followers?|connections?))|\bcontact info\b/iu.test(tagline)?'':tagline;
+  if(!heading?.startsWith('# '))return;
+  const name=plainLinkedinText(heading.slice(2));
+  if(!name||/^(?:linkedIn|join|sign in|log in|page not found)\b/iu.test(name))return;
+  const facts:ProfessionalFact[]=[];
+  let aboutBody='';
+  for(const section of sections) {
+    const lines=section.split(/\r?\n/u);
+    const title=lines.shift()?.trim()??'';
+    const normalizedTitle=title.toLowerCase();
+    const kind=linkedinSections[normalizedTitle];
+    if(typeof kind!=='string')continue;
+    const body=lines.join('\n').trim();
+    if(kind==='profile') {
+      aboutBody=body;
+      const sentences=new Intl.Segmenter(undefined,{granularity:'sentence'}).segment(plainLinkedinText(body.split(/\r?\n/u).filter(line=>!/^https?:\/\/\S+$/iu.test(line.trim())).join('\n')));
+      for(const {segment} of sentences) {
+        const value=segment.trim();
+        if(value&&!/^https?:\/\//iu.test(value))facts.push({kind,text:value});
+      }
+      continue;
+    }
+    const entries=body.split(/\n(?=\s*(?:[*-]\s*)?###[ \t]+)/u);
+    for(const entry of entries) {
+      const match=/^\s*(?:[*-]\s*)?###[ \t]+([^\n]+)([\s\S]*)$/u.exec(entry);
+      if(!match)continue;
+      const subject=plainLinkedinText(match[1].trim());
+      if(!subject)continue;
+      const entryLines=match[2].split(/\r?\n/u).map(line=>line.trim().replace(/^#{3,6}\s+/u,'').replace(/\\-/gu,'-'))
+        .filter(line=>line&&!/^[-–—]$|^Department:/iu.test(line));
+      const periodLine=entryLines.find(line=>linkedinPeriod.test(line));
+      const period=periodLine?.match(linkedinPeriod);
+      const description=plainLinkedinText(entryLines.filter(line=>line!==periodLine).join(' '));
+      facts.push({kind,subject,text:[subject,description].filter(Boolean).join(' — '),from:period?.[1],to:period?.[2]});
+    }
+  }
+  if(!facts.length)return;
+  const aboutText=boundedAbout(aboutBody);
+  const summary=[plainLinkedinText(headline??''),aboutText].filter(Boolean).join(' — ');
+  return {name,summary,aboutText:aboutText||undefined,facts:facts.slice(0,100)};
+}
+
+const allowed:Record<string,string> = { 'positions.csv':'experience','experience.csv':'experience','projects.csv':'project','education.csv':'education','honors.csv':'honor','honors and awards.csv':'honor','publications.csv':'publication','certifications.csv':'certification','licenses.csv':'certification','volunteer experience.csv':'volunteer','skills.csv':'skill','languages.csv':'language','patents.csv':'patent','profile.csv':'profile','summary.csv':'profile','about.csv':'profile' };
 function archiveFact(kind:string,row:Record<string,unknown>):ProfessionalFact|undefined {
   const values=new Map(Object.entries(row).map(([key,value])=>[
     key.toLowerCase().replace(/[^a-z]/gu,''),clean(value,600),
   ]));
+  if(kind==='profile') {
+    const about=values.get('about')||values.get('summary');
+    const text=about&&permittedChatText(about,600).replace(/\[(?:link|email|removed|phone)\]/gu,' ').replace(/\s+/gu,' ').trim();
+    return text?{kind:'profile',text,private:true}:undefined;
+  }
   const get=(...names:string[])=>names.map(name=>values.get(name)).find(Boolean)||'';
   const subject=get('companyname','schoolname','school','organizationname','organization','title','name');
   const title=get('title','degree','name');

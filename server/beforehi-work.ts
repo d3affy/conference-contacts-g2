@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { runSourceDescription } from './automatic-profile.ts';
 import type { Pool,PoolClient } from 'pg';
 import { beforehiConfig } from './config.ts';
 import type { BeforehiConfig } from './config.ts';
@@ -474,7 +475,7 @@ async function deliveryJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
 
 export async function runBeforehiOne(db: Pool,config = beforehiConfig(),services = privateWork) {
   const job = await acquire(db);
-  if (!job) return false;
+  if (!job) return runSourceDescription(db,config);
   const started = performance.now();
   let outcome = 'complete';
   const heartbeat = setInterval(() => void db.query(`UPDATE work_jobs SET lease_until=now()+interval '90 seconds'

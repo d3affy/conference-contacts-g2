@@ -25,9 +25,11 @@ const checkpoint: SearchCheckpoint = {
   write(job) { writeTabState(searchKey, job ? JSON.stringify(job) : undefined); },
 };
 const session = new ConferenceSession(repository, draw, checkpoint);
-const assistant=repository instanceof HttpConferenceRepository ? new GlassesAssistant(repository,draw) : undefined;
+const assistant=repository instanceof HttpConferenceRepository ? new GlassesAssistant(repository,draw,{
+  available:()=>session.hasConferenceSearches(),
+  open:()=>{directoryOpen=true;},
+}) : undefined;
 const act: Act = (action, id, value) => {
-  if(action==='bh-select'&&id==='directory')directoryOpen=true;
   if(action.startsWith('bh-')) void assistant?.act(action as GlassesAction,id,value);
   else void session.act(action, id, value);
 };

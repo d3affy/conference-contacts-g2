@@ -10,7 +10,7 @@ import { isBriefWrite, lensTextPages, spokenControl, spokenDecision, spokenSelec
 export type GlassesAction = 'bh-open'|'bh-back'|'bh-select'|'bh-save'|'bh-question'|'bh-voice'|'bh-person'|'bh-person-notes';
 export type GlassesView = {
   active:boolean; title:string; info:string; busy:string; voice:string; error:string; badge:string;
-  rows:Row[]; hint?:string; brief?:Brief; saved:boolean; pairing?:Pairing;
+  rows:Row[]; hint?:string; homeVoiceHint?:boolean; brief?:Brief; saved:boolean; pairing?:Pairing;
 };
 type Action = (signal:AbortSignal)=>void|Promise<void>;
 type Speech = (text:string,signal:AbortSignal)=>void|Promise<void>;
@@ -18,6 +18,7 @@ type Item = Row & {run:Action; saveResult?:(signal:AbortSignal,upcoming:boolean)
 type Panel = {title:string;info?:string;hint?:string;items:Item[];voice?:Speech;input?:boolean;decision?:boolean;
   route?:GlassesRoute;brief?:Brief;saved?:boolean;pairing?:Pairing};
 type Screen = (signal:AbortSignal)=>Panel|Promise<Panel>;
+type ConferenceDirectory = {available:()=>boolean;open:()=>void};
 const item=(id:string,label:string,run:Action):Item=>({id,label,run});
 const emptyPersonal=()=>({version:0,marked:false,notes:[]});
 const future=(brief:Brief)=>Date.parse(brief.answer.event?.start ?? '')>=Date.now();
@@ -36,17 +37,23 @@ export class GlassesAssistant {
   private preparing?:Promise<Pairing>;
   private attachments=new Map<string,ChatAttachment[]>();
   private sessionIdentity='';
-  private work:GlassesView={active:false,title:'BeforeHi',info:'',busy:'',error:'',voice:'',badge:'',rows:[],saved:false};
+  private work:Omit<GlassesView,'rows'>={active:false,title:'BeforeHi',info:'',busy:'',error:'',voice:'',badge:'',saved:false};
 
-  constructor(repository:{beforehi:GlassesRequest},private readonly redraw:()=>void) {
+  constructor(repository:{beforehi:GlassesRequest},private readonly redraw:()=>void,private readonly directory?:ConferenceDirectory) {
     this.request=repository.beforehi.bind(repository);
     this.workflow=createBeforehiWorkflow(this.request);
     this.library=new GlassesLibrary(this.request);
     this.profile=new GlassesProfileClient(this.request);
   }
-  snapshot() {return this.work;}
+  snapshot():GlassesView {return {...this.work,rows:this.visibleItems().map(({id,label})=>({id,label}))};}
   route():GlassesRoute|undefined {return this.work.active&&!this.work.busy?this.panel?.route:undefined;}
-  private update(fields:Partial<GlassesView>) {this.work={...this.work,...fields};this.redraw();}
+  private visibleItems() {
+    const items=this.panel?.items??[];
+    return this.panel?.route?.kind==='home'&&!this.directory?.available()
+      ?items.filter(row=>row.id!=='directory')
+      :items;
+  }
+  private update(fields:Partial<typeof this.work>) {this.work={...this.work,...fields};this.redraw();}
   private stopTimer() {clearInterval(this.timer);this.timer=undefined;}
 
   private async run(action:Action,interrupt=false) {
@@ -72,21 +79,26 @@ export class GlassesAssistant {
     if(mode==='root')this.parents=[];
     this.current=screen;this.panel=panel;
     this.stopTimer();
-    this.update({title:panel.title,info:panel.info ?? '',hint:panel.hint,rows:panel.items.map(({id,label})=>({id,label})),
-      brief:panel.brief,saved:!!panel.saved,pairing:panel.pairing,error:'',voice:'',badge:''});
+    this.update({title:panel.title,info:panel.info ?? '',hint:panel.hint,
+      homeVoiceHint:panel.route?.kind==='home',brief:panel.brief,saved:!!panel.saved,pairing:panel.pairing,error:'',voice:'',badge:''});
     if(panel.pairing && !['expired','cancelled','linked'].includes(panel.pairing.status ?? '')) {
       this.timer=setInterval(()=>void this.pollPair(panel),1500);
     }
   }
   private async back(s:AbortSignal) {
     const parent=this.parents.pop();
-    if(!parent){this.openEventSearch();return;}
+    if(!parent) {
+      if(this.panel?.route?.kind!=='home'&&this.directory?.available())this.openEventSearch();
+      else await this.show(this.home,s,'root');
+      return;
+    }
     try {await this.show(parent,s,'replace');}
     catch(e){if(!s.aborted)this.parents.push(parent);throw e;}
   }
-  openEventSearch() {
+  private openEventSearch() {
     this.controller?.abort();this.stopTimer();this.parents=[];this.current=undefined;this.panel=undefined;
-    this.update({active:false,busy:'',error:'',voice:'',badge:'',rows:[],brief:undefined,pairing:undefined});
+    this.directory?.open();
+    this.update({active:false,busy:'',error:'',voice:'',badge:'',brief:undefined,pairing:undefined});
   }
   presentBrief(brief:Brief,threadId?:string,_saved=false) {
     if(this.panel?.brief?.id===brief.id&&this.panel.route?.kind==='brief'&&this.panel.route.threadId===threadId)return;
@@ -100,18 +112,19 @@ export class GlassesAssistant {
     const identity=JSON.stringify([session.linked,session.account_id]);
     if(identity!==this.sessionIdentity){this.attachments.clear();this.workflow.resetSession();this.sessionIdentity=identity;}
     const items=[
-      item('new','New chat',s=>this.show(this.newChat,s)),...(['upcoming','saved','history'] as const)
+      ...(['upcoming','saved','history'] as const)
         .map(lens=>item(lens,{upcoming:'Upcoming',saved:'Saved',history:'History'}[lens],s=>this.show(this.listScreen(lens),s))),
       item('profile','About me & my goal',s=>this.show(this.profileScreen,s)),
     ];
     if(recent.thread_id)items.push(item('recent','Continue last chat',s=>this.show(this.chatScreen(recent.thread_id!),s)));
-    items.push(item('directory','Conference directory',()=>this.openEventSearch()));
+    items.push(item('directory','Conference searches',()=>this.openEventSearch()));
     if(!session.linked)items.push(item('pair','Link Telegram',s=>this.newPair(s)));
-    return {title:'BeforeHi',info:'Hold to ask about a person, meeting or event.',items,
+    return {title:'BeforeHi',info:'Hold to ask about a person, meeting or event.',hint:'Tap to select · Hold to speak',items,
       voice:(text,s)=>this.fromHome(text,s),route:{kind:'home'}};
   };
   private newChat:Screen=()=>({title:'New chat',info:'Hold to ask your first question.',items:[],input:true,
     voice:(text,s)=>this.fromHome(text,s)});
+  private newChatItem=item('new','New chat',s=>this.show(this.newChat,s));
   private fromHome(text:string,s:AbortSignal) {
     return isBriefWrite(text)?this.show(this.targetScreen(text,'saved'),s):this.ask(text,s);
   }
@@ -138,7 +151,13 @@ export class GlassesAssistant {
       const items:Item[]=list.rows.map(({id,label,ref})=>({...item(id,label,s=>this.show(ref.kind==='thread'?
         this.chatScreen(ref.thread_id,ref):this.topicScreen(ref),s)),result:true}));
       if(list.nextCursor)items.push(item('next','More '+list.title.toLowerCase(),s=>this.show(this.listScreen(lens,list.nextCursor!),s)));
-      return {title:list.title,info:items.length?'':'Nothing here yet.',items,route:lens==='saved'?{kind:'saved'}:undefined};
+      let info = '';
+      if (!items.length) {
+        info = lens === 'saved'
+          ? 'Hold to find a person or event.\nOpen a result and choose Save in Brief.'
+          : 'Nothing here yet.';
+      }
+      return {title:list.title,info,items,route:lens==='saved'?{kind:'saved'}:undefined};
     };
   }
   private profileScreen:Screen=async()=>{
@@ -235,7 +254,7 @@ export class GlassesAssistant {
       if(turn.attachments?.length)items.push(item('attachments','Quoted context',s=>this.show(this.reader('Quoted context',
         turn.attachments!.map(a=>a.text).join('\n\n'),[],ask),s)));
       if(turn.topic_change)items.push(item('change','Change in Brief',s=>this.show(this.reader('Change in Brief',editText(turn.topic_change!),[],ask),s)));
-      items.push(item('messages','Chat messages',s=>this.show(this.chatScreen(thread),s)),item('new','New chat',s=>this.show(this.newChat,s)));
+      items.push(item('messages','Chat messages',s=>this.show(this.chatScreen(thread),s)),this.newChatItem);
       if(turn.topic_proposal&&!turn.topic_proposal.resolved) {
         const pending={jobId:turn.id,proposal:turn.topic_proposal};
         const lens=new GlassesBriefLens(this.request,thread,topic?.personal??emptyPersonal());
@@ -281,6 +300,7 @@ export class GlassesAssistant {
         this.show(this.answerScreen(turn,thread,topic),sig):this.show(this.reader('Question',turn.question+'\n'+turn.stage,[],ask),sig)));
       if(chat.next_cursor)items.push(item('older','Older messages',sig=>this.show(this.chatScreen(thread,ref,chat.next_cursor!),sig)));
       if(topic?.brief&&ref)items.push(item('brief','Open Brief',sig=>this.show(this.topicScreen(ref),sig)));
+      items.push(this.newChatItem);
       if(!before)items.push(item('delete','Delete this chat',sig=>this.show(this.confirmScreen('Delete this chat?',chat.thread_title||'Chat history',async a=>{
         await this.request('/threads/'+encodeURIComponent(thread),'DELETE');this.attachments.delete(thread);
         await this.show(this.home,a,'root');await this.show(this.listScreen('history'),a);
@@ -446,7 +466,10 @@ export class GlassesAssistant {
   }
   async act(action:GlassesAction,id?:string,value?:string) {
     if(action==='bh-voice'){this.update({voice:value??''});return;}
-    if(action==='bh-back')return this.run(s=>this.back(s),true);
+    if(action==='bh-back') {
+      if(this.panel?.route?.kind==='home'&&!this.work.busy&&!this.work.error&&!this.work.voice)return;
+      return this.run(s=>this.back(s),true);
+    }
     if(action==='bh-open')return this.run(s=>this.show(this.home,s,'root'),true);
     if(action==='bh-select'&&id==='retry-screen')return this.run(s=>this.show(this.current??this.home,s,'replace'));
     if((action==='bh-person'||action==='bh-person-notes')&&id&&value)return this.run(async s=>{
@@ -455,22 +478,23 @@ export class GlassesAssistant {
       if(action==='bh-person-notes')await this.show(this.notesScreen(ref),s);
     },true);
     const panel=this.panel;
+    const items=this.visibleItems();
     if(action==='bh-question'&&value?.trim())return this.run(async s=>{
       const text=value.trim();
       if(panel?.input||panel?.decision)return panel.voice!(text,s);
-      const indexed=panel?.items.filter(row=>row.result)??[];
-      const chosen=spokenSelection(text,indexed.length?indexed:panel?.items??[]);
-      const selected=chosen&&panel?.items.find(i=>i.id===chosen.row.id);
+      const indexed=items.filter(row=>row.result);
+      const chosen=spokenSelection(text,indexed.length?indexed:items);
+      const selected=chosen&&items.find(i=>i.id===chosen.row.id);
       if(selected&&chosen) {
         if(!chosen.save)return selected.run(s);
         if(selected.saveResult)return selected.saveResult(s,chosen.upcoming);
         throw Error('Open this item to see its available actions.');
       }
-      const control=spokenControl(text,panel?.items??[]);
-      if(control)return panel!.items.find(i=>i.id===control.id)!.run(s);
+      const control=spokenControl(text,items);
+      if(control)return items.find(i=>i.id===control.id)!.run(s);
       return panel?.voice?panel.voice(text,s):this.ask(text,s);
     });
-    const selected=panel?.items.find(row=>row.id===(action==='bh-save'?'save':id));
+    const selected=items.find(row=>row.id===(action==='bh-save'?'save':id));
     if(selected)return this.run(selected.run);
     if(action==='bh-select'&&id==='pair')return this.run(s=>this.newPair(s));
   }

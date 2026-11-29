@@ -50,6 +50,31 @@ const choose=async(hud,id)=>{
 };
 const say=async(hud,text)=>{await hud.act('bh-question',undefined,text);assert.equal(hud.snapshot().error,'');};
 
+test('the glasses home only offers conference searches when there is something to reopen',enabled,async()=>{
+  const {request}=await install();
+  let available=false;
+  let opened=0;
+  const hud=new GlassesAssistant({beforehi:request},()=>{},{
+    available:()=>available,
+    open:()=>{opened++;},
+  });
+  await hud.act('bh-open');
+  assert.ok(!hud.snapshot().rows.some(row=>row.id==='directory'));
+  await hud.act('bh-select','directory');
+  await hud.act('bh-back');
+  assert.equal(opened,0);
+  assert.equal(hud.snapshot().title,'BeforeHi');
+  assert.equal(hud.snapshot().active,true);
+
+  available=true;
+  assert.ok(hud.snapshot().rows.some(row=>row.id==='directory'&&row.label==='Conference searches'));
+  await hud.act('bh-back');
+  assert.equal(opened,0);
+  await choose(hud,'directory');
+  assert.equal(opened,1);
+  assert.equal(hud.snapshot().active,false);
+});
+
 test('standalone glasses dictate a goal, retain it across account linking and use it in personalization',enabled,async t=>{
   const {token,account,hud,request}=await install();
   const restore=process.env.BEFOREHI_PAID;

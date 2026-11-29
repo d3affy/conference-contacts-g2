@@ -21,8 +21,11 @@ import { applyTopicEdit, confirmTopicProposal, parseEdit, readTopicPersonal } fr
 import { addProfileSource,advanceProfileSetup,deleteProfileSource,finishGithubProfile,readProfileSetup,startGithubProfile } from './profile-sources.ts';
 import { importLinkedinArchive,refreshProfileSource } from './profile-sources.ts';
 import { registerGithubPrivateApi,registerGithubPrivatePublic } from './github-private-routes.ts';
-import { githubPrivateEnabled,refreshPrivateRepo } from './github-private.ts';
+import { refreshPrivateRepo } from './github-private.ts';
 import { listMemoryFacts,editMemoryFact } from './user-memory.ts';
+import { draftProfileDescription } from './profile-description.ts';
+import { excludeImportedProject } from './project-exclusions.ts';
+import { invalidateSourceDescription } from './automatic-profile.ts';
 
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
@@ -172,7 +175,12 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     });
     api.get('/preferences', req => readPreferences(db, principal(req).account));
     api.patch('/preferences',{bodyLimit:4096},req=>savePreferences(db,principal(req),req.body));
-    api.get('/profile/setup',async req=>({...await readProfileSetup(db,principal(req).account,config),github_private:githubPrivateEnabled(config)}));
+    api.get('/profile/setup',req=>readProfileSetup(db,principal(req).account,config));
+    api.post('/profile/description',{bodyLimit:1024},async req=>{
+      const p=principal(req);
+      await limit('profile:description:'+p.account,10);
+      return draftProfileDescription(db,p.account,fields(req.body??{}).language,config);
+    });
     api.get<{Querystring:{q?:string;offset?:string}}>('/profile/memory',req=>{
       const p=principal(req);
       const offset=Number(req.query.offset??0);
@@ -192,7 +200,7 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       if(typeof data!=='string'||!data.length||data.length>26_666_668||/[^a-z0-9+/=]/iu.test(data))throw problem(400,'Choose a ZIP archive up to 20 MB.');
       const bytes=Buffer.from(data,'base64');
       if(bytes.length>20_000_000)throw problem(413,'Choose a ZIP archive up to 20 MB.');
-      await importLinkedinArchive(db,p,bytes);
+      await importLinkedinArchive(db,p,bytes,fields(req.body).language);
       return reply.code(201).send({imported:true});
     });
     api.post<Id>('/profile/sources/:id/refresh',async req=>{
@@ -208,6 +216,17 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       const p=principal(req);
       await limit('profile:source:'+p.account,20);
       return reply.code(201).send(await addProfileSource(db,p,req.body,config));
+    });
+    api.delete<Id>('/profile/sources/:id/projects',{bodyLimit:12_000},async(req,reply)=>{
+      const p=principal(req), id=idField(req.params.id), body=fields(req.body);
+      const name=field(body.name,700,'project name');
+      if(typeof body.url!=='string'||body.url.length>8192)throw problem(400,'Invalid project link.');
+      const project={name,url:body.url};
+      await transaction(db,async c=>{
+        await lockPrincipal(c,p);
+        if(await excludeImportedProject(c,p.account,id,project))await invalidateSourceDescription(c,p.account);
+      });
+      return reply.code(204).send();
     });
     api.delete<Id>('/profile/sources/:id',async(req,reply)=>{
       await deleteProfileSource(db,principal(req),idField(req.params.id));

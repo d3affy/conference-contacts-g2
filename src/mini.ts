@@ -9,6 +9,7 @@ import settingsIcon from '@phosphor-icons/core/assets/regular/gear-six.svg?raw';
 import settingsActiveIcon from '@phosphor-icons/core/assets/fill/gear-six-fill.svg?raw';
 import prepIcon from '@phosphor-icons/core/assets/regular/calendar-check.svg?raw';
 import checkIcon from '@phosphor-icons/core/assets/regular/check.svg?raw';
+import boldCheckIcon from '@phosphor-icons/core/assets/bold/check-bold.svg?raw';
 import calendarIcon from '@phosphor-icons/core/assets/regular/calendar-blank.svg?raw';
 import lumaIcon from '@phosphor-icons/core/assets/regular/calendar-dot.svg?raw';
 import googleCalendarLogo from './assets/brand/google-calendar.svg?raw';
@@ -17,9 +18,16 @@ import githubIcon from '@phosphor-icons/core/assets/regular/github-logo.svg?raw'
 import linkedinIcon from '@phosphor-icons/core/assets/regular/linkedin-logo.svg?raw';
 import websiteIcon from '@phosphor-icons/core/assets/regular/globe-simple.svg?raw';
 import fileIcon from '@phosphor-icons/core/assets/regular/file-text.svg?raw';
+import clipboardIcon from '@phosphor-icons/core/assets/regular/clipboard-text.svg?raw';
 import pencilIcon from '@phosphor-icons/core/assets/regular/pencil-simple.svg?raw';
+import customerIcon from '@phosphor-icons/core/assets/regular/user-plus.svg?raw';
+import partnerIcon from '@phosphor-icons/core/assets/regular/handshake.svg?raw';
+import investorIcon from '@phosphor-icons/core/assets/regular/chart-line-up.svg?raw';
 import plusIcon from '@phosphor-icons/core/assets/regular/plus.svg?raw';
 import closeIcon from '@phosphor-icons/core/assets/regular/x.svg?raw';
+import trashIcon from '@phosphor-icons/core/assets/regular/trash.svg?raw';
+import arrowUpRightIcon from '@phosphor-icons/core/assets/regular/arrow-up-right.svg?raw';
+import refreshIcon from '@phosphor-icons/core/assets/regular/arrows-clockwise.svg?raw';
 import rightIcon from '@phosphor-icons/core/assets/regular/caret-right.svg?raw';
 import eventIcon from '@phosphor-icons/core/assets/regular/users-three.svg?raw';
 import briefIcon from '@phosphor-icons/core/assets/regular/book-open.svg?raw';
@@ -31,12 +39,12 @@ import stopIcon from '@phosphor-icons/core/assets/fill/stop-fill.svg?raw';
 import lockIcon from '@phosphor-icons/core/assets/regular/lock-simple.svg?raw';
 import caretDownIcon from '@phosphor-icons/core/assets/regular/caret-down.svg?raw';
 import caretUpIcon from '@phosphor-icons/core/assets/regular/caret-up.svg?raw';
-import { BeforehiError,beforehiRequest,beforehiTranscribe } from './beforehi-client';
-import type { Bookmark,BookmarkState,Brief,ChatAttachment,ChatContext,ChatHistory,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProgrammeItem,Started,OpenTopic,TopicRef,TopicPersonal,ProfileMemory,ProfileMemoryPage,GithubPrivateRepos } from './beforehi-client';
+import { BeforehiError,beforehiRequest,beforehiTranscribe,effectiveProfileAbout } from './beforehi-client';
+import type { Bookmark,BookmarkState,Brief,ChatAttachment,ChatContext,ChatHistory,ChatTurn,Connection,EventPerson,History,HomeEvent,Job,Meeting,Page,Pairing,Preferences,ProfileProvider,ProfileSetup,ProfileSourceStatus,ProgrammeItem,Started,OpenTopic,TopicRef,TopicPersonal,ProfileMemory,ProfileMemoryPage,GithubPrivateRepos } from './beforehi-client';
 import { createBeforehiWorkflow } from './beforehi-workflow';
 import { connectPluginHost } from './beforehi-plugin';
 import type { GlassesRoute } from './beforehi-plugin';
-import { applyTheme,escapeHtml as e,keyboardLayout,parseThemeMode,safeHref } from './mini-ui';
+import { applyTheme,escapeHtml as e,keyboardLayout,parseThemeMode,profileUpdateLabel,safeHref } from './mini-ui';
 import type { TelegramAppearance,Theme,ThemeMode } from './mini-ui';
 import { attachmentLabel,briefFacts,recommendationList,renderChatTurn } from './chat-ui';
 import { chatHome,historyItemKind } from './chat-home';
@@ -65,6 +73,7 @@ const dockGlow = root.querySelector<HTMLElement>('.dock-glow')!;
 const listMenu = root.querySelector<HTMLElement>('#list-actions-menu')!;
 const quoteAction = root.querySelector<HTMLButtonElement>('.quote-action')!;
 const bottomSheet = root.querySelector<HTMLDialogElement>('.bottom-sheet')!;
+new ResizeObserver(positionSheetToast).observe(bottomSheet);
 const feedback = root.querySelector<HTMLElement>('.mini-feedback')!;
 const feedbackStatus = feedback.querySelector<HTMLElement>('.feedback-status')!;
 const feedbackError = feedback.querySelector<HTMLElement>('.feedback-error')!;
@@ -122,12 +131,15 @@ let suggestedGoal='';
 let firstWelcome=false;
 let providerReturn:{provider:'calendar'|'github'|'github-private';expiresAt:number;previousGithub:string}|undefined;
 let providerTimer:number|undefined;
+let profileDescriptionTimer:number|undefined;
 let returning:Promise<void>|undefined;
 let signed = false;
 let ready = false;
 let notice = '';
 let error = '';
 let busy = '';
+const addingProfileSource = 'Adding source…';
+const updatingProfileDescription = 'Updating profile description…';
 let meetings:Meeting[] = [];
 let connections:Connection[] = [];
 let bookmarks:Bookmark[] = [];
@@ -221,11 +233,11 @@ const phoneVoice=createPhoneVoice(async (wav,signal)=>{
   }
   syncComposer();
 },text=>{
-  if(setup&&profileNoteOpen) {
-    const field=screen.querySelector<HTMLTextAreaElement>('#chat-message');
-    if(field)field.value=profileNote=text.slice(0,field.maxLength);
+  const field=activeComposer()?.querySelector<HTMLTextAreaElement>('textarea');
+  if(setup&&field?.form?.dataset.form==='profile-note') {
+    field.value=profileNote=text.slice(0,field.maxLength);
     syncComposer();
-  } else putChatDraft(text,undefined,false);
+  } else if(!setup)putChatDraft(text,undefined,false);
 });
 
 function clearHeldDictation() {
@@ -272,9 +284,9 @@ function updateDictationGesture(event:PointerEvent) {
   }
   return hold;
 }
-const action = (label:string,actionName:string,id='',kind='secondary',leadingIcon?:string) =>
+const action = (label:string,actionName:string,id='',kind='secondary',leadingIcon?:string,loading=false) =>
   '<button type="button" class="button '+kind+'" data-action="' + actionName + '" data-id="' + e(id) +
-  '"' + (busy ? ' disabled' : '') + '>' +
+  '"' + (busy||loading ? ' disabled' : '') + (loading ? ' aria-busy="true"' : '') + '>' +
   (leadingIcon?icon(leadingIcon)+'<span>'+e(label)+'</span>':e(label)) + '</button>';
 const date = (time:string) => new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(time));
 const input = (name:string,placeholder:string,value='',max=400) =>
@@ -308,9 +320,9 @@ function link(text:string,url:string) {
 
 function currentConnection(provider:string) { return connections.find(connection=>connection.provider===provider); }
 const profileSources={
-  github:{label:'GitHub',icon:githubIcon,description:'Import your public projects',placeholder:'https://github.com/your-name'},
+  github:{label:'GitHub',icon:githubIcon,description:'Import your public projects',placeholder:'@your-name'},
   linkedin:{label:'LinkedIn',icon:linkedinIcon,description:'Add your professional profile',placeholder:'https://linkedin.com/in/your-name'},
-  website:{label:'Website or portfolio',icon:websiteIcon,description:'Add a site or project page',placeholder:'https://your-project.com'},
+  website:{label:'Website or portfolio',icon:websiteIcon,description:'Add a site or project page',placeholder:'your-project.com'},
 };
 
 function setupOption(label:string,description:string,name:string,iconSource:string,id='') {
@@ -322,6 +334,10 @@ function sourcesForProvider(provider:ProfileProvider) {
   return profileSetup?.sources.filter(source=>source.provider===provider||provider==='linkedin'&&source.provider==='linkedin_archive')??[];
 }
 
+function sourceHasDetails(source:ProfileSourceStatus) {
+  return Boolean(source.last_success_at||source.summary||source.projects.length);
+}
+
 function profileOptions() {
   return (Object.keys(profileSources) as ProfileProvider[]).map(provider=>{
     const item=profileSources[provider];
@@ -329,8 +345,9 @@ function profileOptions() {
     const count=sources.reduce((total,source)=>total+source.projects.length,0);
     const pending=provider==='github'&&providerReturn?.provider==='github';
     const privateLogin=provider==='github'&&profileSetup?.github_private_login;
-    const status=sources.length?(count?count+' '+(count===1?'project':'projects')+' found':sources.some(source=>source.summary)?
-      'Profile added':sources.some(source=>source.provider==='linkedin_archive')?'Archive imported':'Link saved · details unavailable'):privateLogin?'@'+privateLogin:pending?'Waiting for GitHub':item.description;
+    const status=sources.length?(count?count+' '+(count===1?'project':'projects')+' found':
+      sources.some(source=>source.provider==='linkedin_archive')?'Archive imported':sources.some(sourceHasDetails)?'Profile added':
+      'No details imported'):privateLogin?'@'+privateLogin:pending?'Waiting for GitHub':item.description;
     const label=sources.length||privateLogin?item.label+' added':provider==='github'&&profileSetup?.github_oauth?'Connect GitHub':
       provider==='website'?'Add website or portfolio':'Add '+item.label;
     return setupOption(label,status,'profile-source',item.icon,provider);
@@ -345,34 +362,47 @@ function setupView() {
       currentConnection('google_calendar')?'setup-next':'calendar',googleCalendarLogo)+
     setupOption('Add a Luma event','Paste a public event link','setup-luma',lumaLogo)+'</div>'+
     action('Skip for now','setup-next','','quiet wide')+'</section>';
-  const about=preference?.about||profileSetup?.draft_about||'';
+  const about=profileAbout();
   const goalOptions=[
-    ['Find customers','I’m looking for customers'],['Find partners','I’m looking for partners'],
-    ['Meet investors','I’m looking for investors'],['Meet collaborators','I’m looking for collaborators'],
+    ['Find customers','I’m looking for customers',customerIcon],['Find partners','I’m looking for partners',partnerIcon],
+    ['Meet investors','I’m looking for investors',investorIcon],['Meet collaborators','I’m looking for collaborators',eventIcon],
   ];
   const chosenGoal=suggestedGoal||preference?.goal||'';
-  if(setupStep==='goal')return '<section class="onboarding">'+pageHeading('What are you looking for?',
+  const customGoal=chosenGoal&&!goalOptions.some(([,value])=>value===chosenGoal)?chosenGoal:'';
+  if(setupStep==='goal')return '<section class="onboarding goal-step">'+pageHeading('What are you looking for?',
     'Choose a goal to get more relevant people and event recommendations.')+
-    '<div class="setup-goals" aria-label="Your goal"><div>'+goalOptions.map(([label,value])=>
-      '<button type="button" class="button" data-action="setup-goal" data-id="'+e(value)+'" aria-pressed="'+
-      (!profileNoteOpen&&chosenGoal===value)+'">'+e(label)+'</button>').join('')+
-    (!profileNoteOpen?action('Write my own goal','setup-note','','setup-goal-custom',pencilIcon):'')+'</div></div>'+
-    (!profileNoteOpen&&chosenGoal&&!goalOptions.some(([,value])=>value===chosenGoal)?
-      '<p class="setup-selected">'+e(chosenGoal)+'</p>':'')+
-    (profileNoteOpen?'<div class="setup-note">'+renderComposer('','I’m looking for design partners in Berlin',false,'profile-note')+'</div>':'')+
+    '<div class="setup-goals" role="group" aria-label="Your goal">'+goalOptions.map(([label,value,glyph])=>{
+      const selected=!profileNoteOpen&&chosenGoal===value;
+      return '<button type="button" class="button goal-choice" data-action="setup-goal" data-id="'+e(value)+'" aria-pressed="'+selected+'"'+(busy?' disabled':'')+'>'+
+        icon(glyph)+(selected?'<span class="goal-check">'+icon(boldCheckIcon)+'</span>':'')+'<span class="goal-label">'+e(label)+'</span></button>';
+    }).join('')+
+    (!profileNoteOpen?'<button type="button" class="button goal-choice goal-custom" data-action="setup-note"'+(customGoal?' aria-current="true"':'')+(busy?' disabled':'')+'>'+
+      icon(pencilIcon)+'<span class="goal-label">Write my own goal</span>'+
+      (customGoal?'<span class="goal-check">'+icon(boldCheckIcon)+'</span><span class="goal-preview">'+e(customGoal)+'</span>':'')+
+      '</button>':'')+'</div>'+
+    (profileNoteOpen?'<div class="setup-note">'+renderComposer('','Find beta testers',false,'profile-note')+'</div>':'')+
     '<div class="setup-footer">'+(chosenGoal||profileNoteOpen?action('Continue to chat','finish-setup','','primary wide'):'')+
     action('Skip for now','skip-setup-goal','','quiet wide')+'</div></section>';
   const goal=suggestedGoal||preference?.goal||'';
-  const hasInfo=Boolean(about||goal||profileSetup?.sources.length||profileNote.trim());
-  const summary=about||goal?'<div class="setup-summary"><div><strong>Your profile</strong>'+(about?'<p>'+e(about)+'</p>':'')+
-    (goal?'<p>'+e(goal)+'</p>':'')+'</div>'+action('Edit','setup-note','','quiet')+'</div>':'';
+  const hasProfile=Boolean(about||goal);
+  const canContinue=hasProfile||Boolean(profileSetup?.sources.length);
+  const canDraft=Boolean(about||profileSetup?.sources.some(source=>source.last_success_at));
+  const descriptionStatus=profileSetup?.description_status;
+  const updating=busy===updatingProfileDescription||descriptionStatus==='pending';
+  const statusNotice=descriptionStatus==='failed'?'<p class="setup-sync" role="status">Couldn’t update your profile description. Try Update again or edit it yourself.</p>':'';
+  const summary=(hasProfile||descriptionStatus==='pending'||descriptionStatus==='failed')?'<div class="setup-summary"><div><strong>Your profile</strong>'+(about?'<p>'+e(about)+'</p>':'')+
+    (goal?'<p>'+e(goal)+'</p>':'')+'</div><div class="setup-summary-actions">'+action('Edit','setup-note','','secondary',pencilIcon)+
+    (canDraft||descriptionStatus==='pending'||descriptionStatus==='failed'?action(updating?'Updating…':'Update','profile-description-update','','secondary',refreshIcon,updating):'')+'</div></div>'+statusNotice:'';
+  const addDescription=summary?'':setupOption('Tell us in your own words','Type or dictate a short description','setup-note',microphoneIcon);
   return '<section class="onboarding">'+pageHeading('Tell us about your work','This helps BeforeHi understand your questions and tailor people and event recommendations throughout the app.')+
     (currentConnection('google_calendar')?.coverage==='pending'?'<p class="setup-sync" role="status">Importing your calendar in the background…</p>':'')+
-    '<div class="setup-options">'+profileOptions()+setupOption('Tell us in your own words','Type or dictate a short description','setup-note',microphoneIcon)+'</div>'+
-    (profileNoteOpen?'<div class="setup-note"><p>What are you working on?</p>'+
-      renderComposer('','I’m building …',false,'profile-note')+'</div>':'')+summary+
-    '<div class="setup-footer">'+(hasInfo||profileNoteOpen?action('Continue','finish-setup','','primary wide'):
+    '<div class="setup-options">'+profileOptions()+addDescription+'</div>'+
+    summary+'<div class="setup-footer">'+(canContinue?action('Continue','finish-setup','','primary wide'):
       action('Skip for now','finish-setup','','quiet wide'))+'</div></section>';
+}
+
+function profileAbout() {
+  return effectiveProfileAbout(preference,profileSetup);
 }
 
 const homeContext = () => chatHome(meetings,homeEvents,homeHistory);
@@ -501,22 +531,25 @@ function home() {
 
 function profileStarter() {
   const event=homeContext().cards[0];
-  const profile={about:preference?.about ?? '',goal:preference?.goal ?? '',source_about:profileSetup?.draft_about ?? preference?.source_about};
+  const profile={about:profileAbout(),goal:preference?.goal ?? '',source_about:profileSetup?.draft_about ?? preference?.source_about};
   const starter=firstProfileQuestion(profile,event,navigator.language);
   return starter&&{...starter,eventTitle:event?.title};
 }
 
-function renderComposer(prompts:string,placeholder:string,waiting=false,formMode:'chat'|'profile-note'='chat') {
+function renderComposer(prompts:string,placeholder:string,waiting=false,formMode:'chat'|'profile-note'='chat',aboutOnly=false) {
   const isNote=formMode==='profile-note';
+  const workDescription=isNote&&setupStep==='profile';
+  const fieldId=isNote?(setupStep==='goal'?'setup-goal-message':'setup-work-message'):'chat-message';
   const chips=formMode==='chat'&&chatAttachments.length?'<div class="composer-attachments" aria-label="Attachments">'+
     chatAttachments.map((item,index)=>'<span class="composer-chip"><button type="button" data-action="attachment-open" data-id="'+index+
       '" title="'+e(item.text)+'">'+e(attachmentLabel(item.kind))+'</button><button type="button" data-action="attachment-remove" data-id="'+index+
       '" aria-label="Remove '+e(attachmentLabel(item.kind).toLowerCase())+'">×</button></span>').join('')+'</div>':'';
   return '<div class="chat-controls">'+chips+(prompts?'<div class="chat-prompt-list">'+prompts+'</div>':'')+
     '<div class="voice-notice" role="status" hidden></div>'+
-    '<form class="composer" data-form="'+formMode+'" data-waiting="'+waiting+'"><label class="sr-only" for="chat-message">'+
+    '<form class="composer" data-form="'+formMode+'" data-waiting="'+waiting+'"'+(aboutOnly?' data-about-only':'')+
+    (workDescription?' data-work-description':'')+'><label class="sr-only" for="'+fieldId+'">'+
       (isNote?(setupStep==='goal'?'Your goal':'Describe your work'):'Message BeforeHi')+'</label>'+
-    '<textarea id="chat-message" name="message" rows="1" maxlength="'+(isNote?(setupStep==='goal'?320:640):800)+'" placeholder="'+e(placeholder)+'" required>'+
+    '<textarea id="'+fieldId+'" name="message" rows="1" maxlength="'+(isNote?(aboutOnly||setupStep==='goal'?320:640):800)+'" placeholder="'+e(placeholder)+'" required>'+
       e(isNote?profileNote:chatDraft)+'</textarea>'+
     '<div class="voice-feedback" inert><span class="voice-dot" aria-hidden="true"></span>'+
     '<span class="voice-timer" aria-hidden="true"></span><span class="voice-status" role="status"></span>'+
@@ -525,12 +558,24 @@ function renderComposer(prompts:string,placeholder:string,waiting=false,formMode
     '<button class="button primary composer-action" type="button">'+
     '<span class="composer-icon" data-icon="microphone" aria-hidden="true">'+icon(microphoneIcon)+'</span>'+
     '<span class="composer-icon" data-icon="stop" aria-hidden="true">'+icon(stopIcon)+'</span>'+
-    '<span class="composer-icon" data-icon="send" aria-hidden="true">'+icon(sendIcon)+'</span>'+
+    '<span class="composer-icon" data-icon="send" aria-hidden="true">'+
+    (workDescription?icon(boldCheckIcon)+'<span>Save description</span>':icon(sendIcon))+'</span>'+
     '<span class="composer-icon" data-icon="busy" aria-hidden="true"><span class="voice-spinner"></span></span></button></form></div>';
 }
 
+function fitWorkDescription(field:HTMLTextAreaElement) {
+  if(!field.form?.hasAttribute('data-work-description')||CSS.supports('field-sizing','content'))return;
+  field.style.height='auto';
+  field.style.height=(field.scrollHeight+field.offsetHeight-field.clientHeight)+'px';
+}
+
+function activeComposer() {
+  return (bottomSheet.open ? bottomSheet.querySelector<HTMLElement>('.chat-controls') : null) ??
+    screen.querySelector<HTMLElement>('.chat-controls');
+}
+
 function syncComposer() {
-  const controls=screen.querySelector<HTMLElement>('.chat-controls');
+  const controls=activeComposer();
   if(!controls)return;
   const form=controls.querySelector<HTMLFormElement>('.composer')!;
   const field=form.querySelector<HTMLTextAreaElement>('textarea')!;
@@ -561,7 +606,8 @@ function syncComposer() {
   button.disabled=form.dataset.waiting==='true'||mode==='transcribing'||
     (isNote?Boolean(busy):sending||mode==='send'&&turns.some(pendingTurn));
   field.inert=active;
-  field.readOnly=active;
+  field.readOnly=active||isNote&&Boolean(busy);
+  fitWorkDescription(field);
   if(prompts)prompts.inert=field.value.length>0;
   controls.toggleAttribute('data-voice-prompts-expanded',active&&voicePromptsExpanded);
   if(suggestions)suggestions.inert=active;
@@ -654,23 +700,61 @@ function syncBottomSheet() {
   const events=bottomSheet.querySelector<HTMLElement>('.source-events');
   if(events)events.innerHTML=sourceEvents();
   for(const control of bottomSheet.querySelectorAll<HTMLButtonElement|HTMLInputElement>('button,input'))control.disabled=Boolean(busy);
+  const adding=busy===addingProfileSource;
+  const addButton=bottomSheet.querySelector<HTMLButtonElement>('.source-add');
+  if(addButton)addButton.setAttribute('aria-busy',String(adding));
   const status=bottomSheet.querySelector<HTMLElement>('.bottom-sheet-status');
   if(status) {
-    status.textContent=error||busy;
+    status.textContent=error||(adding?'':busy);
     status.classList.toggle('bottom-sheet-error',Boolean(error));
   }
 }
 
-function showBottomSheet(title:string,content:string,topicKey='') {
+function showBottomSheet(title:string,content:string,topicKey='',closeLabel='Close') {
   bottomSheet.dataset.topic=topicKey;
   bottomSheet.dataset.tab=tab;
   bottomSheet.dataset.setup=setup?setupStep:'';
   bottomSheet.innerHTML='<div class="bottom-sheet-content"><div class="bottom-sheet-handle" aria-hidden="true"></div>'+
     '<div class="bottom-sheet-header"><h2 id="bottom-sheet-title">'+e(title)+'</h2>'+
-    '<button type="button" class="list-entry-action" data-action="sheet-close" aria-label="Close" autofocus>'+icon(closeIcon)+'</button></div>'+
-    content+'</div>';
+    '<button type="button" class="list-entry-action" data-action="sheet-close" aria-label="'+e(closeLabel)+'" autofocus>'+
+    icon(closeIcon)+'</button></div>'+
+    content+'</div><p class="bottom-sheet-toast" role="status"></p>';
   if(!bottomSheet.open)bottomSheet.showModal();
   else bottomSheet.querySelector<HTMLElement>('[autofocus]')?.focus({preventScroll:true});
+}
+
+function openWorkDescription(draft?:string) {
+  error='';notice='';cancelDictation();
+  const generated=draft!==undefined;
+  profileNoteBase=generated?preference?.about??'':
+    [profileAbout(),preference?.goal].filter(Boolean).join('. ');
+  profileNote=draft??profileNoteBase;
+  showBottomSheet(generated?'Review profile description':'Tell us in your own words','<div class="setup-note"><p>'+
+    (generated?'Review and edit the AI draft before saving.':'What are you working on?')+'</p>'+
+    renderComposer('','I’m building …',false,'profile-note',generated)+'</div><p class="bottom-sheet-status" role="status"></p>'+
+    '<dialog id="work-discard" class="bottom-sheet" aria-labelledby="work-discard-title" aria-describedby="work-discard-description">'+
+    '<div class="bottom-sheet-content"><div class="bottom-sheet-handle" aria-hidden="true"></div>'+
+    '<div class="bottom-sheet-header"><h2 id="work-discard-title">Discard changes?</h2></div>'+
+    '<p id="work-discard-description">Your edits to this description will be lost.</p>'+
+    '<div class="work-discard-actions">'+
+    '<button class="button quiet" type="button" data-action="work-keep-editing" autofocus>Keep editing</button>'+
+    action('Discard changes','work-discard','','quiet danger')+'</div></div></dialog>','','Cancel');
+  syncBottomSheet();
+  syncComposer();
+  renderFeedback();
+}
+
+function requestSheetClose() {
+  if(busy)return;
+  const confirmation=bottomSheet.querySelector<HTMLDialogElement>('#work-discard');
+  if(confirmation&&profileNote.trim()!==profileNoteBase.trim()) {
+    if(!confirmation.open) {
+      cancelDictation();
+      confirmation.showModal();
+    }
+    return;
+  }
+  bottomSheet.close();
 }
 
 function openSourceSheet(view:'add'|'events') {
@@ -691,10 +775,52 @@ function openSourceSheet(view:'add'|'events') {
 }
 
 function profileLinkForm(provider:ProfileProvider) {
-  return form('profile-source','<input type="hidden" name="provider" value="'+provider+'">'+
-    '<label for="profile-source-url">Public link</label><div class="source-paste">'+
-    '<input id="profile-source-url" name="url" type="url" inputmode="url" autocomplete="url" spellcheck="false" maxlength="500" placeholder="'+
-    e(profileSources[provider].placeholder)+'" required>'+action('Paste','profile-paste')+'</div>','Add source');
+  const github = provider === 'github';
+  const label = github ? 'GitHub username or profile link' : provider === 'website' ? 'Website address' : 'Public link';
+  const inputType = provider === 'linkedin' ? 'url' : 'text';
+  const inputMode = github ? 'text' : 'url';
+  const autocomplete = github ? 'off' : 'url';
+  const disabled = busy ? ' disabled' : '';
+  return '<form data-form="profile-source" class="form"><input type="hidden" name="provider" value="'+provider+'">'+
+    '<label for="profile-source-url">'+label+'</label><div class="source-paste"><div class="source-paste-field">'+
+    '<input id="profile-source-url" name="url" type="'+inputType+'" inputmode="'+inputMode+'" autocomplete="'+autocomplete+
+    '" autocapitalize="none" spellcheck="false" maxlength="500" aria-describedby="profile-source-error" placeholder="'+
+    e(profileSources[provider].placeholder)+'" required'+disabled+'>'+
+    '<button type="button" class="button quiet source-paste-button" data-action="profile-paste" aria-label="Paste" title="Paste"'+
+    disabled+'>'+icon(clipboardIcon)+'</button></div>'+
+    '<button type="submit" class="button primary source-add"'+disabled+'><span>Add</span></button></div>'+
+    sourceInlineError('','profile-source-error')+'</form>';
+}
+
+function sourceInlineError(message='',id='') {
+  return '<p class="source-inline-error" role="alert"'+(id?' id="'+id+'"':'')+'>'+e(message)+'</p>';
+}
+
+function setSourceError(container:Element|null,message:string) {
+  const alert=container?.querySelector('.source-inline-error');
+  if(!alert?.isConnected)return false;
+  alert.textContent=message;
+  container?.querySelector('input[aria-describedby]')?.setAttribute('aria-invalid',String(Boolean(message)));
+  return true;
+}
+
+function sourceRefreshError(source:ProfileSourceStatus) {
+  return sourceHasDetails(source)?'Couldn’t refresh this source. Using previously imported details.':
+    'Couldn’t import details from this source.';
+}
+
+function profileSourceHeader(label:string,url:string,details:string,source?:ProfileSourceStatus,removeLabel='Remove source') {
+  const name=link(label,url)||'<span class="profile-source-name">'+e(label)+'</span>';
+  const disabled=busy?' disabled':'';
+  const refresh=source&&source.provider!=='linkedin_archive'?
+    '<button type="button" class="button quiet profile-source-refresh" data-action="source-refresh" data-id="'+e(source.id)+
+    '" aria-label="'+e('Refresh '+label)+'" title="Refresh source"'+disabled+'>'+icon(refreshIcon)+'</button>':'';
+  const actions=source?'<div class="profile-source-actions">'+refresh+
+    '<button type="button" class="button quiet danger" data-action="profile-remove" data-id="'+e(source.id)+
+    '" aria-label="'+e(removeLabel)+'" title="'+e(removeLabel)+'"'+disabled+'>'+icon(trashIcon)+'</button></div>':'';
+  const status=source?sourceInlineError(source.refresh_status==='error'?sourceRefreshError(source):''):'';
+  return '<div class="profile-source-header"><div><strong>'+name+'</strong>'+
+    (details?'<small>'+e(details)+'</small>':'')+status+'</div>'+actions+'</div>';
 }
 
 function openGithubSheet() {
@@ -702,22 +828,24 @@ function openGithubSheet() {
   const privateLogin=profileSetup?.github_private_login;
   const hasPrivate=Boolean(profileSetup?.github_private);
   const manage=(login:string)=>action('Manage private repositories','github-private',login,'secondary github-button',githubIcon);
-  const accountHeader=(login:string,details:string,remove='')=>'<div class="github-account-header"><div><strong>'+
-    link('@'+login,'https://github.com/'+encodeURIComponent(login))+'</strong><small>'+e(details)+'</small></div>'+remove+'</div>';
+  const accountHeader=(login:string,details:string,source?:ProfileSourceStatus)=>
+    profileSourceHeader('@'+login,'https://github.com/'+encodeURIComponent(login),details,source,'Remove GitHub profile @'+login);
   const rows=sources.map(source=>{
     const login=new URL(source.url).pathname.slice(1).replace(/\/$/,'');
-    const details=[source.last_success_at?'Updated '+date(source.last_success_at):'',source.refresh_status==='error'?'Last update failed':
-      source.refresh_status==='missing'?'No public projects found':''].filter(Boolean).join(' · ')||'Public profile';
+    const count=source.projects.length;
+    const repos=count===1?'1 public repo':count+' public repos';
+    const details=sourceHasDetails(source)?[repos,source.last_success_at?profileUpdateLabel(source.last_success_at):''].filter(Boolean).join(' · '):
+      source.refresh_status==='error'?'':'No details imported';
     const canManage=hasPrivate&&(!privateLogin||privateLogin.toLowerCase()===login.toLowerCase());
-    return '<section class="github-account">'+accountHeader(login,details,action('Remove','profile-remove',source.id,'quiet danger'))+
-      (canManage?manage(login):'')+(source.refresh_status==='error'?action('Retry update','source-refresh',source.id,'quiet'):'')+'</section>';
+    return '<section class="profile-source-entry">'+accountHeader(login,details,source)+
+      profileProjectList(source,source.url)+(canManage?manage(login):'')+'</section>';
   });
   if(hasPrivate&&privateLogin&&!sources.some(source=>source.url.toLowerCase()==='https://github.com/'+privateLogin.toLowerCase())) {
-    rows.push('<section class="github-account">'+accountHeader(privateLogin,'Private repository access')+manage(privateLogin)+'</section>');
+    rows.push('<section class="profile-source-entry">'+accountHeader(privateLogin,'Private repository access')+manage(privateLogin)+'</section>');
   }
   const oauth=profileSetup?.github_oauth?action('Connect with GitHub','profile-github','','primary github-button',githubIcon):'';
   const manual=profileLinkForm('github');
-  const add=(oauth?oauth+'<details class="github-alternative"><summary>Use a public profile link</summary>'+manual+'</details>':manual);
+  const add=(oauth?oauth+'<details class="github-alternative"><summary>Enter manually</summary>'+manual+'</details>':manual);
   const connected=sources.some(source=>source.github_authorized_at);
   showBottomSheet('GitHub','<div class="github-source">'+rows.join('')+(connected?
     '<details class="github-alternative"><summary>Add another profile</summary><div class="github-add">'+add+'</div></details>':
@@ -726,25 +854,96 @@ function openGithubSheet() {
   syncBottomSheet();
 }
 
+function profileProjectList(source:ProfileSourceStatus,hideExternalUrl?:string) {
+  const count=source.projects.length;
+  if(!count)return '';
+  const sameUrl=(href:string)=>{
+    if(!hideExternalUrl)return false;
+    try {
+      const project=new URL(href),profile=new URL(hideExternalUrl);
+      return project.origin===profile.origin&&project.pathname.replace(/\/$/,'')===profile.pathname.replace(/\/$/,'')&&
+        project.search===profile.search&&project.hash===profile.hash;
+    } catch { return false; }
+  };
+  return '<details class="github-alternative" data-project-list="'+e(source.id)+'"><summary>'+count+(count===1?' imported project':' imported projects')+
+    '</summary><ul class="website-projects" role="list">'+source.projects.map(project=>{
+      const href=safeHref(project.url);
+      const title=e(project.name);
+      const description=project.description?'<details name="website-projects-'+e(source.id)+'"><summary class="website-project-title">'+title+
+        '</summary><p class="website-project-description">'+e(project.description)+'</p></details>':
+        '<span class="website-project-title">'+title+'</span>';
+      const open=href&&!sameUrl(href)?'<a class="website-project-open" href="'+e(href)+'" target="_blank" rel="noopener noreferrer" data-external'+
+        ' aria-label="'+e('Open '+project.name)+'" title="'+e('Open '+project.name)+'">'+icon(arrowUpRightIcon)+'</a>':'';
+      const remove='<button type="button" class="button quiet danger website-project-remove" data-action="project-remove" data-id="'+e(source.id)+
+        '" data-project-name="'+e(project.name)+'" data-project-url="'+e(project.url??'')+'" aria-label="'+e('Exclude '+project.name+' from recommendations')+'" title="Exclude from recommendations"'+(busy?' disabled':'')+'>'+icon(trashIcon)+'</button>';
+      return '<li class="website-project">'+description+'<div class="website-project-actions">'+open+remove+'</div></li>';
+    }).join('')+'</ul></details>';
+}
+
+function openWebsiteSheet() {
+  const sources=sourcesForProvider('website');
+  const rows=sources.map(source=>{
+    const site=new URL(source.url);
+    const address=site.hostname+site.pathname.replace(/\/$/,'');
+    const details=source.last_success_at?profileUpdateLabel(source.last_success_at):
+      sourceHasDetails(source)?'Site details imported':source.refresh_status==='error'?'':'No details imported';
+    const summary=source.summary.replace(source.label+' — ','');
+    const projectList=profileProjectList(source);
+    return '<section class="profile-source-entry">'+profileSourceHeader(address,source.url,details,source,'Remove website '+address)+
+      (summary&&summary!==source.label?'<p class="source-paste-hint">'+e(summary)+'</p>':'')+projectList+'</section>';
+  }).join('');
+  const form=profileLinkForm('website');
+  showBottomSheet('Website or portfolio','<div class="profile-source-list">'+rows+
+    (sources.some(source=>!source.summary&&!source.projects.length)?action('Add a description','website-description','','secondary',pencilIcon):'')+
+    (sources.length?'<details class="github-alternative"><summary>Add another website</summary>'+form+'</details>':
+      '<p class="source-paste-hint">Import details about your work and projects from a public site.</p>'+form)+
+    '</div><p class="bottom-sheet-status" role="status"></p>');
+  syncBottomSheet();
+}
+
 function openProfileSourceSheet(provider:ProfileProvider) {
   if(provider==='github') {openGithubSheet();return;}
+  if(provider==='website') {openWebsiteSheet();return;}
   const item=profileSources[provider];
   const sources=sourcesForProvider(provider);
   const saved=sources.map(source=>{
     const archive=source.provider==='linkedin_archive';
-    const health=[source.refresh_status==='error'?'Last check failed':source.refresh_status==='missing'?'No public details available':'',
-      source.last_success_at?'Updated '+date(source.last_success_at):''].filter(Boolean).join(' · ');
-    return '<div class="memory-fact"><strong>'+e(source.label)+'</strong><small>'+e(health)+'</small><div class="memory-actions">'+
-      action('Remove','profile-remove',source.id,'quiet danger')+(archive?'':link('View source',source.url)+action('Refresh','source-refresh',source.id,'quiet'))+'</div></div>';
+    const details=source.cached?'Cached public profile':source.last_success_at?profileUpdateLabel(source.last_success_at):
+      !archive&&!sourceHasDetails(source)&&source.refresh_status!=='error'?'No details imported':'';
+    return '<section class="profile-source-entry">'+
+      profileSourceHeader(source.label,source.url,details,source,'Remove '+(archive?'LinkedIn archive':'LinkedIn profile '+source.label))+
+      profileProjectList(source,source.url)+
+      '</section>';
   }).join('');
-  const external=provider==='linkedin'?
-    '<a class="button secondary" href="https://www.linkedin.com/in/me/" data-external target="_blank" rel="noopener noreferrer">Open LinkedIn</a>':'';
-  const guidance=provider==='linkedin'?'Open your profile in LinkedIn, copy the public profile link and paste it here.':
-    'Paste the address of your site, portfolio or project.';
-  showBottomSheet(item.label,saved+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+profileLinkForm(provider)+
-    (provider==='linkedin'?'<hr><p><strong>LinkedIn archive</strong><br><small>Import professional sections for personalized recommendations. Upload a newer export to update them.</small></p>'+form('linkedin-archive','<label for="linkedin-archive-file">Archive file</label><input id="linkedin-archive-file" name="file" type="file" accept=".zip" required><small>ZIP only · Up to 20 MB</small>','Upload archive'):'')+
-    '<p class="bottom-sheet-status" role="status"></p>');
+  const external='<a class="button secondary" href="https://www.linkedin.com/in/me/" data-external target="_blank" rel="noopener noreferrer">Open LinkedIn</a>';
+  const guidance='Open your profile in LinkedIn, copy the public profile link and paste it here.';
+  showBottomSheet(item.label,'<div class="profile-source-list">'+saved+external+'<p class="source-paste-hint">'+e(guidance)+'</p>'+profileLinkForm(provider)+
+    '<details class="github-alternative"><summary>Import LinkedIn archive</summary><div class="linkedin-archive-content">'+
+    '<p class="source-paste-hint">Import professional details from your LinkedIn export. Upload a newer export to update them.</p>'+
+    form('linkedin-archive','<label for="linkedin-archive-file">Archive file</label><input id="linkedin-archive-file" name="file" type="file" accept=".zip" required aria-describedby="linkedin-archive-error"><small>ZIP only · Up to 20 MB</small>'+
+      sourceInlineError('','linkedin-archive-error'),'Upload archive')+
+    '</div></details></div><p class="bottom-sheet-status" role="status"></p>');
   syncBottomSheet();
+}
+
+function redrawProfileSourceSheet(provider:ProfileProvider) {
+  const previous=bottomSheet.querySelector<HTMLInputElement>('#profile-source-url');
+  const expanded=previous&&!previous.closest('details:not([open])');
+  const focused=previous===document.activeElement;
+  openProfileSourceSheet(provider);
+  if(!previous?.value)return;
+  const field=bottomSheet.querySelector<HTMLInputElement>('#profile-source-url');
+  if(!field)return;
+  field.value=previous.value;
+  if(expanded) {
+    for(const section of bottomSheet.querySelectorAll('details')) {
+      if(section.contains(field))section.open=true;
+    }
+  }
+  if(focused) {
+    field.focus({preventScroll:true});
+    if(previous.selectionStart!==null)field.setSelectionRange(previous.selectionStart,previous.selectionEnd,previous.selectionDirection??undefined);
+  }
 }
 
 async function openPrivateRepos(login:string) {
@@ -753,7 +952,7 @@ async function openPrivateRepos(login:string) {
   if(!bottomSheet.open||bottomSheet.firstElementChild!==content)return;
   if(repos.login&&repos.login.toLowerCase()!==login.toLowerCase()) {
     await refresh();
-    if(bottomSheet.open&&bottomSheet.firstElementChild===content)openGithubSheet();
+    if(bottomSheet.open&&bottomSheet.firstElementChild===content)redrawProfileSourceSheet('github');
     return;
   }
   showPrivateRepos(login,repos);
@@ -956,7 +1155,7 @@ function settings() {
     '<small>Applies on this device.</small></div>'+selectControl('<select id="appearance-theme">'+
     [['telegram','System'],['light','BeforeHi Light'],['dark','BeforeHi Dark']].map(([value,label])=>
       '<option value="'+value+'"'+(themeMode===value?' selected':'')+'>'+label+'</option>').join('')+'</select>')+'</div>');
-  const profileFields='<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(preference?.about ?? '')+'</textarea></label>'+
+  const profileFields='<label>What I do<textarea name="about" maxlength="320" rows="2">'+e(profileAbout())+'</textarea></label>'+
       '<label>What I’m looking for<textarea name="goal" maxlength="320" rows="2">'+e(preference?.goal ?? '')+'</textarea></label>'+
       '<label>Agent runtime'+selectControl('<select name="runtime">'+
         [['default','Automatic'],['codex','Codex CLI · Terra 6.1'],['responses','Responses API · Terra 6.1']].map(([value,text])=>
@@ -1146,14 +1345,28 @@ function positionFeedback() {
   if(top!==undefined)feedback.style.setProperty('--feedback-top',top+'px');
 }
 
+function positionSheetToast() {
+  const toast=bottomSheet.querySelector<HTMLElement>('.bottom-sheet-toast:not(:empty)');
+  if(!bottomSheet.open||!toast)return;
+  toast.style.setProperty('--bottom-sheet-height',bottomSheet.offsetHeight+'px');
+  toast.style.setProperty('--bottom-sheet-toast-height',toast.offsetHeight+'px');
+}
+
 function renderFeedback() {
   const kind=error?'error':notice?'notice':'progress';
   const message=error||notice||busy;
+  const toast=bottomSheet.querySelector<HTMLElement>('.bottom-sheet-toast');
+  const toastMessage=bottomSheet.open&&kind==='notice'?notice:'';
+  if(toast&&toast.textContent!==toastMessage) {
+    toast.textContent=toastMessage;
+    positionSheetToast();
+  }
   const key=kind+'\n'+message;
   if(key!==displayedFeedback) {
     displayedFeedback=key;
     window.clearTimeout(feedbackTimer);
     feedback.dataset.kind=kind;
+    feedback.classList.toggle('sr-only',kind==='progress'&&(busy===updatingProfileDescription||busy===addingProfileSource));
     feedbackStatus.textContent=kind==='notice'?message:'';
     feedbackError.textContent=kind==='error'?message:'';
     if(message) {
@@ -1249,7 +1462,8 @@ function render() {
   hideQuoteAction();
   rememberTopicReading();
   const chatFeedTop=keyboardChatFeed()?.scrollTop;
-  const composer=document.activeElement instanceof HTMLTextAreaElement && document.activeElement.id==='chat-message'?document.activeElement:undefined;
+  const composer=document.activeElement instanceof HTMLTextAreaElement &&
+    document.activeElement.form?.matches('.composer')?document.activeElement:undefined;
   const selection=composer?[composer.selectionStart,composer.selectionEnd,composer.selectionDirection] as const:undefined;
   controlsSize?.disconnect();
   scrollFadeSize?.disconnect();
@@ -1290,8 +1504,8 @@ function render() {
     homeScrollTop=homeList.scrollTop;
     trackScrollFade(homeList,()=>{homeScrollTop=homeList.scrollTop;});
   }
-  if(selection&&!keepEditor) {
-    const field=root.querySelector<HTMLTextAreaElement>('#chat-message');
+  if(selection&&!keepEditor&&composer&&!composer.isConnected) {
+    const field=screen.querySelector<HTMLTextAreaElement>('#'+composer.id);
     field?.focus({preventScroll:true});
     field?.setSelectionRange(...selection);
   }
@@ -1326,10 +1540,34 @@ async function refresh(apply=()=>true) {
   if(setup&&profile?.step&&profile.step!=='done')setupStep=profile.step;
   if(setup&&profile?.step==='done') {setup=false;firstWelcome=!turns.length;}
   tabLoadedAt.settings=Date.now();
+  scheduleProfileDescriptionPoll();
+}
+
+function scheduleProfileDescriptionPoll() {
+  window.clearTimeout(profileDescriptionTimer);
+  profileDescriptionTimer=undefined;
+  if(!signed||!profileSetup||profileSetup.description_status!=='pending')return;
+  const session=token;
+  profileDescriptionTimer=window.setTimeout(()=>{
+    if(document.visibilityState!=='visible'||!signed||token!==session){scheduleProfileDescriptionPoll();return;}
+    const previous=profileSetup;
+    request<ProfileSetup>('/profile/setup').then(next=>{
+      if(!signed||token!==session||profileSetup!==previous)return;
+      profileSetup=next;
+      if(next.description_status==='pending')scheduleProfileDescriptionPoll();
+      if(next.description_status===previous?.description_status&&next.draft_about===previous?.draft_about)return;
+      if(setup&&setupStep==='profile')render();
+      else if(!setup&&tab==='settings') {
+        const field=screen.querySelector<HTMLTextAreaElement>('textarea[name="about"]');
+        if(field&&field!==document.activeElement&&field.value===field.defaultValue)field.value=field.defaultValue=profileAbout();
+      }
+    }).catch(()=>{if(signed&&token===session)scheduleProfileDescriptionPoll();});
+  },2000);
 }
 
 async function advanceSetup(step:'profile'|'goal'|'done') {
   profileSetup=await request<ProfileSetup>('/profile/setup','PATCH',{step});
+  scheduleProfileDescriptionPoll();
   if(profileSetup.step==='done') {
     setup=false;
     firstWelcome=!turns.length;
@@ -1345,7 +1583,7 @@ async function saveSetupNote() {
     profileNote=profileNoteBase=suggestedGoal='';
     return;
   }
-  const edited=profileNoteOpen&&profileNote.trim()!==profileNoteBase.trim();
+  const edited=profileNote.trim()!==profileNoteBase.trim();
   const note=edited?describeProfileNote(profileNote):undefined;
   if(note||suggestedGoal)preference=await request<Preferences>('/preferences','PATCH',{
     about:note?.about,goal:note?.goal||suggestedGoal||undefined,
@@ -1389,7 +1627,7 @@ function refreshAfterProvider() {
         notice='';providerReturn=undefined;
       }
     }
-    if(githubSheet?.isConnected&&bottomSheet.open&&beforeGithub!==githubAuthorizationStamp())openGithubSheet();
+    if(githubSheet?.isConnected&&bottomSheet.open&&beforeGithub!==githubAuthorizationStamp())redrawProfileSourceSheet('github');
     if(privateSheet?.isConnected&&privateSheet.dataset.privateLogin&&bottomSheet.open&&
       (returningFromInstall||authorizingPrivate&&profileSetup?.github_private_login))await openPrivateRepos(privateSheet.dataset.privateLogin);
     render();
@@ -1641,7 +1879,7 @@ function loseSession() {
   ++homeContextRevision;
   homeEvents=[];homeHistory=[];homeScrollTop=0;
   profileSetup=undefined;githubPrivate=undefined;profileNoteOpen=false;profileNote=profileNoteBase=suggestedGoal='';
-  firstWelcome=false;providerReturn=undefined;window.clearTimeout(providerTimer);
+  firstWelcome=false;providerReturn=undefined;window.clearTimeout(providerTimer);window.clearTimeout(profileDescriptionTimer);profileDescriptionTimer=undefined;
   eventBookmarks.clear();
   sessionStorage.removeItem(sessionKey);
   sessionStorage.removeItem(pairAuthKey);
@@ -1767,7 +2005,7 @@ async function sendChat(message:string,context?:ChatContext) {
   } finally { if(revision===chatRevision){sending=false;render();} }
 }
 
-async function operation(name:string,fn:()=>Promise<void>) {
+async function operation(name:string,fn:()=>Promise<void>,reportError?:(message:string)=>boolean) {
   if (busy) return;
   error='';
   notice='';
@@ -1784,12 +2022,13 @@ async function operation(name:string,fn:()=>Promise<void>) {
     await fn();
   }
   catch (err) {
-    error=err instanceof Error ? err.message : 'Could not complete the request.';
+    const message=err instanceof Error ? err.message : 'Could not complete the request.';
     if (err instanceof BeforehiError && err.status===401) {
+      error=message;
       pendingRestart='';
       sessionStorage.removeItem(restartKey);
       loseSession();
-    }
+    } else if(!reportError?.(message))error=message;
   } finally { busy='';render(); }
 }
 
@@ -1816,13 +2055,16 @@ function updateBriefPersonal(edit:Record<string,unknown>,done?:(change:ChatTurn[
 root.addEventListener('input',event=>{
   tabRevision++;
   if(event.target instanceof HTMLTextAreaElement&&event.target.id==='topic-note-input')topicNoteText=event.target.value;
-  if(event.target instanceof HTMLTextAreaElement&&event.target.id==='chat-message') {
-    if(setup&&profileNoteOpen)profileNote=event.target.value;
+  if(event.target instanceof HTMLTextAreaElement&&event.target.form?.matches('.composer')) {
+    if(event.target.form.dataset.form==='profile-note')profileNote=event.target.value;
     else chatDraft=event.target.value;
+    if(error&&bottomSheet.contains(event.target)) {error='';syncBottomSheet();renderFeedback();}
     cancelDictation();
   } else if(error&&event.target instanceof HTMLInputElement&&bottomSheet.contains(event.target)) {
     error='';syncBottomSheet();renderFeedback();
   }
+  if(event.target instanceof HTMLInputElement&&event.target.matches('#profile-source-url,#linkedin-archive-file'))
+    setSourceError(event.target.form,'');
 });
 root.addEventListener('change',event=>{
   const control=event.target;
@@ -1854,15 +2096,25 @@ root.addEventListener('submit', event => {
   }
   if(mode==='profile-note') {
     profileNote=String(values.get('message') ?? '');
-    void operation('Saving…',saveSetupNote);return;
+    void operation('Saving…',async()=>{
+      if(target.hasAttribute('data-about-only')) {
+        preference=await request<Preferences>('/preferences','PATCH',{about:profileNote.trim()});
+      } else await saveSetupNote();
+      profileSetup=await request<ProfileSetup>('/profile/setup');
+      scheduleProfileDescriptionPoll();
+      if(bottomSheet.open&&bottomSheet.contains(target))bottomSheet.close();
+    });
+    return;
   }
   if(mode==='memory-search') { openMemorySheet(0,String(values.get('q')||'').trim()); return; }
-  void operation('Preparing…',async()=>{
+  const isProfileImport=mode==='profile-source'||mode==='linkedin-archive';
+  if(isProfileImport)setSourceError(target,'');
+  void operation(mode==='profile-source'?addingProfileSource:'Preparing…',async()=>{
     if(mode==='memory-edit-submit') { const id=String(values.get('id')||''); const text=String(values.get('text')||'').trim(); await request('/profile/memory/'+encodeURIComponent(id),'PATCH',{text}); bottomSheet.close(); notice='Memory updated.'; openMemorySheet(); return; }
     if(mode==='linkedin-archive') {
       if(!(file instanceof File)||file.size>20_000_000||!file.name.toLowerCase().endsWith('.zip'))throw new Error('Choose a .zip LinkedIn archive smaller than 20 MB.');
       const bytes=new Uint8Array(await file.arrayBuffer()); let binary=''; for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
-      await request('/profile/linkedin/archive','POST',{data:btoa(binary)}); await refresh(); bottomSheet.close(); notice='LinkedIn archive uploaded.'; return;
+      await request('/profile/linkedin/archive','POST',{data:btoa(binary),language:navigator.language}); await refresh(); bottomSheet.close(); notice='LinkedIn archive uploaded.'; return;
     }
     if (mode==='luma') {
       const url=String(values.get('url') ?? '').trim();
@@ -1879,14 +2131,24 @@ root.addEventListener('submit', event => {
       await runStarted(started);
       await Promise.all([refresh(),loadHomeContext()]);
     } else if(mode==='profile-source') {
-      const result=await request<{summary:string;projects:unknown[]}>('/profile/sources','POST',{
-        provider:values.get('provider'),url:String(values.get('url') ?? '').trim(),
+      const provider=values.get('provider');
+      if(provider!=='github'&&provider!=='linkedin'&&provider!=='website')return;
+      await request('/profile/sources','POST',{
+        provider,url:String(values.get('url') ?? '').trim(),language:navigator.language,
       });
       await refresh();
-      bottomSheet.close();
-      notice=result.summary||result.projects.length?'Source added.':'Link saved. You can describe your work in your own words.';
+      if(bottomSheet.open&&bottomSheet.contains(target)) {
+        openProfileSourceSheet(provider);
+        bottomSheet.scrollTop=0;
+      }
+      notice=provider==='website'?'Site details imported.':'Source added.';
     } else if(mode==='preferences') {
-      preference=await request<Preferences>('/preferences','PATCH',{about:values.get('about'),goal:values.get('goal'),runtime:values.get('runtime')});
+      const about=String(values.get('about')||'').trim(),goal=String(values.get('goal')||'').trim(),runtime=values.get('runtime');
+      const changes:Record<string,unknown>={goal,runtime};
+      if(about!==target.querySelector<HTMLTextAreaElement>('[name="about"]')?.defaultValue.trim())changes.about=about;
+      preference=await request<Preferences>('/preferences','PATCH',changes);
+      profileSetup=await request<ProfileSetup>('/profile/setup');
+      scheduleProfileDescriptionPoll();
       notice='Preferences saved.';
     } else if (mode==='pairing') {
       await confirmGlasses({code:String(values.get('code') ?? '').trim()});
@@ -1901,7 +2163,7 @@ root.addEventListener('submit', event => {
       if(setup)await advanceSetup('profile');
       notice='File imported.';
     }
-  });
+  },isProfileImport?message=>setSourceError(target,message):undefined);
 });
 
 function putChatDraft(text:string,context?:ChatContext,focus=true,anchor?:string) {
@@ -2067,8 +2329,21 @@ root.addEventListener('keydown',event=>{
   else if(heldDictation||phoneVoice.state().phase!=='idle') {event.preventDefault();cancelDictation();}
   else if(!quoteAction.hidden) {window.getSelection()?.removeAllRanges();hideQuoteAction();}
 });
-bottomSheet.addEventListener('cancel',event=>{if(busy)event.preventDefault();});
-bottomSheet.addEventListener('click',event=>{if(event.target===bottomSheet&&!busy)bottomSheet.close();});
+bottomSheet.addEventListener('cancel',event=>{
+  if(event.target!==bottomSheet)return;
+  event.preventDefault();
+  requestSheetClose();
+});
+bottomSheet.addEventListener('click',event=>{if(event.target===bottomSheet)requestSheetClose();});
+bottomSheet.addEventListener('close',()=>{
+  if(bottomSheet.open||!bottomSheet.querySelector('#setup-work-message'))return;
+  bottomSheet.querySelector<HTMLDialogElement>('#work-discard')?.close();
+  bottomSheet.replaceChildren();
+  profileNote=profileNoteBase='';
+  error='';
+  cancelDictation();
+  renderFeedback();
+});
 
 root.addEventListener('click',event=>{
   const pairingAnchor=(event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-pair-launch]');
@@ -2183,20 +2458,29 @@ root.addEventListener('click',event=>{
   if(kind==='finish-setup') {
     cancelDictation();
     void operation('Saving…',async()=>{
-      await saveSetupNote();
       if(setupStep==='profile') await advanceSetup('goal');
-      else await advanceSetup('done');
+      else {
+        await saveSetupNote();
+        await advanceSetup('done');
+      }
     });
     return;
   }
   if(kind==='setup-note') {
+    if(setupStep==='profile') {openWorkDescription();return;}
     if(!profileNoteOpen) {
-      profileNote=profileNoteBase=setupStep==='goal'?(suggestedGoal||preference?.goal||''):
-        [preference?.about||profileSetup?.draft_about,suggestedGoal||preference?.goal].filter(Boolean).join('. ');
+      profileNote=profileNoteBase='';
       profileNoteOpen=true;
       render();
-      if(profileNote)screen.querySelector<HTMLTextAreaElement>('#chat-message')?.focus({preventScroll:true});
+      screen.querySelector<HTMLTextAreaElement>('#setup-goal-message')?.focus({preventScroll:true});
     }
+    return;
+  }
+  if(kind==='profile-description-update'&&setup&&setupStep==='profile') {
+    void operation(updatingProfileDescription,async()=>{
+      const {description}=await request<{description:string}>('/profile/description','POST',{language:navigator.language});
+      if(setup&&setupStep==='profile')openWorkDescription(description);
+    });
     return;
   }
   if(kind==='setup-goal') {
@@ -2205,10 +2489,21 @@ root.addEventListener('click',event=>{
     profileNote=profileNoteBase='';
     suggestedGoal=id;
     render();
+    screen.querySelector<HTMLButtonElement>('.goal-choice[aria-pressed="true"]')?.focus({preventScroll:true});
     return;
   }
   if(kind==='profile-source'&&(id==='github'||id==='linkedin'||id==='website')) {
     openProfileSourceSheet(id);
+    return;
+  }
+  if(kind==='website-description') {
+    if(setup&&setupStep==='profile')openWorkDescription();
+    else {
+      bottomSheet.close();
+      const field=screen.querySelector<HTMLTextAreaElement>('#settings_profile textarea[name="about"]');
+      field?.scrollIntoView({block:'center'});
+      field?.focus({preventScroll:true});
+    }
     return;
   }
   if(kind==='profile-paste') {
@@ -2216,7 +2511,13 @@ root.addEventListener('click',event=>{
     if(!field)return;
     field.focus();
     void (async()=>{
-      try {const clipboard=await navigator.clipboard?.readText();if(clipboard)field.value=clipboard.trim().slice(0,field.maxLength);} catch {}
+      try {
+        const clipboard=await navigator.clipboard?.readText();
+        if(clipboard&&field.isConnected&&!field.disabled) {
+          field.value=clipboard.trim().slice(0,field.maxLength);
+          field.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+      } catch {}
     })();
     return;
   }
@@ -2249,13 +2550,38 @@ root.addEventListener('click',event=>{
   }
   if(kind==='memory-more'&&profileMemoryNext!==null) { const q=bottomSheet.querySelector<HTMLInputElement>('[name="q"]')?.value||''; openMemorySheet(profileMemoryNext,q); return; }
   if(kind==='source-refresh'){
+    const row=button.closest('.profile-source-entry');
     void operation('Refreshing…',async()=>{
       const source=profileSetup?.sources.find(s=>s.id===id);
-      const result=await request<{status:string}>('/profile/sources/'+encodeURIComponent(id)+'/refresh','POST');
+      if(!source||source.provider==='linkedin_archive')return;
+      const content=bottomSheet.firstElementChild;
+      button.setAttribute('aria-busy','true');
+      try {
+        const result=await request<{status:string}>('/profile/sources/'+encodeURIComponent(id)+'/refresh','POST');
+        await refresh();
+        const sameSheet=bottomSheet.open&&bottomSheet.firstElementChild===content;
+        if(sameSheet)redrawProfileSourceSheet(source.provider);
+        if(result.status!=='error')notice=result.status==='ok'?'Source updated.':'Refresh already in progress.';
+        else if(!sameSheet)error=sourceRefreshError(source);
+      } finally {button.removeAttribute('aria-busy');}
+    },message=>setSourceError(row,message));return;
+  }
+  if(kind==='project-remove') {
+    const source=profileSetup?.sources.find(item=>item.id===id);
+    const name=button.dataset.projectName, url=button.dataset.projectUrl;
+    if(!source||name===undefined||url===undefined||busy)return;
+    const content=bottomSheet.firstElementChild;
+    void operation('Removing…',async()=>{
+      await request('/profile/sources/'+encodeURIComponent(id)+'/projects','DELETE',{name,url});
       await refresh();
-      if(source&&source.provider!=='linkedin_archive')openProfileSourceSheet(source.provider);
-      notice=result.status==='ok'?'Source updated.':result.status==='error'?'Could not update. Your last import is available.':'Refresh already in progress.';
-    });return;
+      const provider=source.provider==='linkedin_archive'?'linkedin':source.provider;
+      if(bottomSheet.open&&bottomSheet.firstElementChild===content) {
+        redrawProfileSourceSheet(provider);
+        bottomSheet.querySelector<HTMLDetailsElement>('details[data-project-list="'+CSS.escape(id)+'"]')?.setAttribute('open','');
+      }
+      notice=source.provider==='linkedin_archive'?'Project excluded. Reimport the archive to restore it.':'Project excluded. Refresh the source to restore it.';
+    },message=>setSourceError(button.closest('.profile-source-entry'),message));
+    return;
   }
   if(kind==='github-private'||kind==='github-install-return') {
     void operation('Loading…',()=>openPrivateRepos(id));return;
@@ -2270,9 +2596,16 @@ root.addEventListener('click',event=>{
   }
   if(kind==='github-private-connect') { void operation('Connecting…',async()=>{const result=await request<{authorization_url:string}>('/profile/github-private/connect','POST',{login:id});openProvider(result.authorization_url,'https://github.com','github-private');}); return; }
   if(kind==='github-private-disconnect') { void operation('Disconnecting…',async()=>{await request('/profile/github-private/connect','DELETE');githubPrivate=undefined;await refresh();openGithubSheet();notice='Private GitHub disconnected.';}); return; }
-  if(kind==='github-private-save') { void operation('Saving…',async()=>{const ids=[...bottomSheet.querySelectorAll<HTMLInputElement>('[data-private-repo]:checked')].map(x=>Number(x.dataset.privateRepo));githubPrivate=await request<GithubPrivateRepos>('/profile/github-private/repos','POST',{ids,allow_readme:true});bottomSheet.close();notice='Private repository selection saved.';render();}); return; }
+  if(kind==='github-private-save') { void operation('Saving…',async()=>{const ids=[...bottomSheet.querySelectorAll<HTMLInputElement>('[data-private-repo]:checked')].map(x=>Number(x.dataset.privateRepo));githubPrivate=await request<GithubPrivateRepos>('/profile/github-private/repos','POST',{ids,allow_readme:true});await refresh();bottomSheet.close();notice='Private repository selection saved.';render();}); return; }
   if(kind==='source-add'||kind==='source-events') {openSourceSheet(kind==='source-add'?'add':'events');return;}
-  if(kind==='sheet-close') {bottomSheet.close();return;}
+  if(kind==='sheet-close') {requestSheetClose();return;}
+  if(kind==='work-keep-editing'||kind==='work-discard') {
+    const confirmation=bottomSheet.querySelector<HTMLDialogElement>('#work-discard');
+    if(!confirmation?.open)return;
+    confirmation.close();
+    if(kind==='work-discard')bottomSheet.close();
+    return;
+  }
   if(kind==='source-mode'&&(id==='luma'||id==='file')) {setSourceMode(id);syncBottomSheet();renderFeedback();return;}
   if(kind==='source-event') {
     const event=homeEvents.find(item=>item.url===id);
@@ -2402,9 +2735,13 @@ root.addEventListener('click',event=>{
       const auth=await request<{authorization_url:string}>('/profile/github/connect','POST');
       openProvider(auth.authorization_url,'https://github.com','github');
     } else if(kind==='profile-remove') {
+      const source=profileSetup?.sources.find(item=>item.id===id);
+      const content=bottomSheet.firstElementChild;
       await request('/profile/sources/'+encodeURIComponent(id),'DELETE');
       await refresh();
-      bottomSheet.close();
+      if(source&&bottomSheet.open&&bottomSheet.firstElementChild===content) {
+        redrawProfileSourceSheet(source.provider==='linkedin_archive'?'linkedin':source.provider);
+      }
       notice='Source removed.';
     } else if (kind==='disconnect') {
       await request('/connections/'+encodeURIComponent(id),'DELETE');
@@ -2452,7 +2789,7 @@ root.addEventListener('click',event=>{
       notice=result.status==='linked'?'Glasses linked.':result.status==='cancelled'?'Kept separate.':'Confirm on your glasses to finish.';
       await refresh();
     }
-  });
+  },kind==='profile-remove'?message=>setSourceError(button.closest('.profile-source-entry'),message):undefined);
 });
 
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
@@ -2483,6 +2820,8 @@ function updateViewport() {
   if(viewportWidth!==window.innerWidth) {
     viewportWidth=window.innerWidth;
     restingViewportHeight=layoutHeight;
+    const description=bottomSheet.open&&bottomSheet.querySelector<HTMLTextAreaElement>('[data-work-description] textarea');
+    if(description)fitWorkDescription(description);
   }
   const {open,height,bottom}=keyboardLayout(mobileViewport?restingViewportHeight:layoutHeight,layoutHeight,viewport,
     keyboardOpen||editing&&!field.disabled&&!field.readOnly);

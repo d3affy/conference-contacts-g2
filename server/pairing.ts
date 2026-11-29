@@ -7,6 +7,7 @@ import { problem } from './input.ts';
 import type { BeforehiConfig } from './config.ts';
 import { seal, unseal } from './secret-box.ts';
 import { sourceMemoryAliases } from './user-memory.ts';
+import { invalidateSourceDescription, scheduleSourceDescription } from './automatic-profile.ts';
 
 type Pairing = {
   id: string;
@@ -98,11 +99,13 @@ async function transferSnapshot(c: PoolClient, account: string) {
            (SELECT count(*)::int FROM topic_notes WHERE owner=$1) AS notes,
            ((SELECT count(*)::int FROM topic_personal WHERE owner=$1 AND version>0) +
             (SELECT count(*)::int FROM memory_overrides WHERE owner=$1) +
+            (SELECT count(*)::int FROM profile_project_exclusions WHERE owner=$1) +
             (SELECT count(*)::int FROM chat_preferences WHERE owner=$1 AND (about<>'' OR goal<>'' OR runtime<>'default'))) AS personal,
            EXISTS(SELECT 1 FROM work_jobs WHERE owner=$1 AND state IN ('queued','running','waiting_input')) AS busy,
            md5(CONCAT(
              (SELECT md5(jsonb_build_array(about,goal,runtime)::text) FROM chat_preferences WHERE owner=$1),
              (SELECT md5(string_agg(jsonb_build_array(fact_id,replacement)::text,',' ORDER BY fact_id)) FROM memory_overrides WHERE owner=$1),
+             (SELECT md5(string_agg(jsonb_build_array(project_name,COALESCE(project_url,''))::text,',' ORDER BY project_name,COALESCE(project_url,''))) FROM profile_project_exclusions WHERE owner=$1),
              (SELECT concat(github_id,login) FROM github_private_oauth WHERE owner=$1),
              (SELECT string_agg(CONCAT(id,version),',' ORDER BY id) FROM bookmarks WHERE owner=$1),
              (SELECT string_agg(id::text,',' ORDER BY id) FROM threads WHERE owner=$1),
@@ -253,7 +256,13 @@ export async function chooseTransfer(db: Pool, principal: Principal, id: string,
     await c.query(`DELETE FROM profile_sources old USING profile_sources canonical
       WHERE old.owner=$1 AND canonical.owner=$2 AND old.provider=canonical.provider AND old.url=canonical.url`,
     [current.id,pair.proposed_account_id]);
-    await c.query(`UPDATE profile_sources SET owner=$2 WHERE owner=$1`,[current.id,pair.proposed_account_id]);
+    const transferred=await c.query(`UPDATE profile_sources SET owner=$2 WHERE owner=$1`,[current.id,pair.proposed_account_id]);
+    if(transferred.rowCount)await scheduleSourceDescription(c,pair.proposed_account_id);
+    const exclusions=await c.query(`INSERT INTO profile_project_exclusions(owner,project_name,project_url)
+      SELECT $2,project_name,project_url FROM profile_project_exclusions WHERE owner=$1 ON CONFLICT DO NOTHING`,
+      [current.id,pair.proposed_account_id]);
+    if(exclusions.rowCount)await invalidateSourceDescription(c,pair.proposed_account_id);
+    await c.query('DELETE FROM profile_project_exclusions WHERE owner=$1',[current.id]);
     await c.query(`UPDATE memory_overrides SET owner=$2 WHERE owner=$1
       AND NOT EXISTS (SELECT 1 FROM memory_overrides x WHERE x.owner=$2 AND x.fact_id=memory_overrides.fact_id)`,
     [current.id,pair.proposed_account_id]);

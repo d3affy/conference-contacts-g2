@@ -8,6 +8,22 @@ export function safeHref(value:string) {
   } catch { return ''; }
 }
 
+const relativeUpdateTime = new Intl.RelativeTimeFormat('en');
+const absoluteUpdateDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium' });
+
+export function profileUpdateLabel(value: string, now = Date.now()) {
+  const date = new Date(value);
+  const minutes = Math.floor((now - date.getTime()) / 60_000);
+  if (!Number.isFinite(minutes)) return '';
+  if (minutes < 1) return 'Updated recently';
+  if (minutes < 60) return 'Updated ' + relativeUpdateTime.format(-minutes, 'minute');
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return 'Updated ' + relativeUpdateTime.format(-hours, 'hour');
+  const days = Math.floor(hours / 24);
+  if (days < 7) return 'Updated ' + relativeUpdateTime.format(-days, 'day');
+  return 'Updated ' + absoluteUpdateDate.format(date);
+}
+
 export function keyboardLayout(restingHeight:number,layoutHeight:number,
   viewport:Pick<VisualViewport,'height'|'offsetTop'|'scale'>|null,editing:boolean) {
   const unzoomed=viewport?.scale===1;

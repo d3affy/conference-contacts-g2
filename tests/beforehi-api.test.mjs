@@ -6,6 +6,7 @@ import { buildApi } from '../server/api.ts';
 import { digest, migrate } from '../server/db.ts';
 import { meteredStt } from '../server/deepgram.ts';
 import { runBeforehiOne } from '../server/beforehi-work.ts';
+import { refreshProfileSources } from '../server/profile-sources.ts';
 import { ResearchBudget, reserve, settle } from '../server/budget.ts';
 import { pcm16MonoWav } from '../src/voice.ts';
 
@@ -90,10 +91,18 @@ test('onboarding progress and public project sources follow the Telegram account
   }});
   try {
     const added=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
-      payload:{provider:'website',url:'https://project.example.com/editor?utm_source=share'}});
+      payload:{provider:'website',url:'project.example.com/editor?utm_source=share'}});
     assert.equal(added.statusCode,201,added.body);
     const {id}=added.json();
-    assert.match((await request('GET','/profile/setup',owner)).json().draft_about,/visual editor/);
+    assert.equal(added.json().url,'https://project.example.com/editor');
+    for(const url of ['https://project.example.com/editor','https://www.project.example.com/editor/?utm_source=share#demo']) {
+      const duplicate=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+        payload:{provider:'website',url}});
+      assert.equal(duplicate.statusCode,409,duplicate.body);
+      assert.equal(duplicate.json().error,'This website is already added.');
+    }
+    assert.deepEqual((await request('GET','/profile/setup',owner)).json().sources.map(source=>source.id),[id]);
+    assert.equal((await request('GET','/profile/setup',owner)).json().description_status,'pending');
     assert.match((await request('GET','/preferences',owner)).json().source_about,/ClearFrame/);
     assert.deepEqual((await request('GET','/profile/setup',other)).json().sources,[]);
     assert.equal((await request('DELETE','/profile/sources/'+id,other)).statusCode,404);
@@ -104,6 +113,282 @@ test('onboarding progress and public project sources follow the Telegram account
     assert.equal((await request('PATCH','/profile/setup',owner,{step:'profile'})).json().step,'done');
     assert.equal((await request('DELETE','/profile/sources/'+id,owner)).statusCode,204);
     assert.equal((await request('GET','/preferences',owner)).json().source_about,'');
+  } finally {await fixture.close();}
+});
+
+test('removing an imported project is owner-scoped and restores after explicit source recovery', enabled, async t => {
+  const token = await telegram(8095110);
+  const other = await telegram(8095111);
+  const oldPaid = process.env.BEFOREHI_PAID, oldKey = process.env.OPENAI_API_KEY;
+  process.env.BEFOREHI_PAID = '1';
+  process.env.OPENAI_API_KEY = 'fixture-project-removal';
+  let refreshFails = false, includeEditor = true;
+  t.after(() => {
+    if (oldPaid === undefined) delete process.env.BEFOREHI_PAID; else process.env.BEFOREHI_PAID = oldPaid;
+    if (oldKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = oldKey;
+  });
+  const sourceUrl = 'https://projects.example.com';
+  const importConfig = { ...config, fetcher: async (input, options) => {
+    const target = new URL(input);
+    if (target.hostname === 'api.openai.com') {
+      assert.doesNotMatch(options.body, /Alpha Editor|Collaborative editing|\/alpha/);
+      return Response.json({ status: 'completed', usage: { input_tokens: 10, output_tokens: 10 },
+      output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify({ description: 'I build planning tools.' }) }] }] });
+    }
+    assert.equal(target.origin, sourceUrl);
+    if (refreshFails) throw new Error('Synthetic source outage');
+    if (target.pathname === '/') return new Response(
+      '<title>Project Studio</title><meta name="description" content="I build useful software.">' +
+      '<main>' + (includeEditor ? '<article><a class="project-card" href="/alpha">Alpha Editor</a><p>Collaborative editing for teams.</p></article>' : '') +
+      '<article><a class="project-card" href="/beta">Beta Planner</a><p>Planning tools for product teams.</p></article></main>',
+      { headers: { 'content-type': 'text/html' } });
+    throw new Error('Unexpected project fetch: ' + target.href);
+  } };
+  const fixture = await buildApi(db, async () => '', importConfig);
+  try {
+    const headers = { authorization: 'Bearer ' + token };
+    const added = await fixture.inject({ method: 'POST', url: prefix + '/profile/sources', headers,
+      payload: { provider: 'website', url: sourceUrl } });
+    assert.equal(added.statusCode, 201, added.body);
+    const source = added.json();
+    assert.deepEqual(source.projects.map(project => project.name), ['Alpha Editor', 'Beta Planner']);
+
+    const forbidden = await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + source.id + '/projects',
+      headers: { authorization: 'Bearer ' + other }, payload: { name: 'Alpha Editor', url: sourceUrl + '/alpha' } });
+    assert.equal(forbidden.statusCode, 404, forbidden.body);
+
+    const removed = await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + source.id + '/projects',
+      headers, payload: { name: 'Alpha Editor', url: sourceUrl + '/alpha' } });
+    assert.equal(removed.statusCode, 204, removed.body);
+    const invented = await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + source.id + '/projects',
+      headers, payload: { name: 'Never Imported', url: sourceUrl + '/never-imported' } });
+    assert.equal(invented.statusCode, 404, invented.body);
+    const repeated = await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + source.id + '/projects',
+      headers, payload: { name: 'Alpha Editor', url: sourceUrl + '/alpha' } });
+    assert.equal(repeated.statusCode, 204, repeated.body);
+
+    const setup = (await fixture.inject({ method: 'GET', url: prefix + '/profile/setup', headers })).json();
+    assert.deepEqual(setup.sources[0].projects.map(project => project.name), ['Beta Planner']);
+    const memory = (await fixture.inject({ method: 'GET', url: prefix + '/profile/memory?q=Editor', headers })).json();
+    assert.equal(memory.items.some(item => /Alpha Editor|Collaborative editing/.test(item.text)), false);
+    assert.ok((await fixture.inject({ method: 'GET', url: prefix + '/profile/memory?q=Planner', headers })).json().items
+      .some(item => item.text.includes('Planning tools')));
+
+    const description = await fixture.inject({ method: 'POST', url: prefix + '/profile/description', headers,
+      payload: { language: 'en-GB' } });
+    assert.equal(description.statusCode, 200, description.body);
+
+    refreshFails = true;
+    const failedRefresh = await fixture.inject({ method: 'POST', url: prefix + '/profile/sources/' + source.id + '/refresh', headers });
+    assert.equal(failedRefresh.json().status, 'error', failedRefresh.body);
+    const afterFailedRefresh = (await fixture.inject({ method: 'GET', url: prefix + '/profile/setup', headers })).json();
+    assert.deepEqual(afterFailedRefresh.sources[0].projects.map(project => project.name), ['Beta Planner']);
+    assert.equal((await fixture.inject({ method: 'GET', url: prefix + '/profile/memory?q=Editor', headers })).json().items
+      .some(item => /Alpha Editor|Collaborative editing/.test(item.text)), false);
+
+    refreshFails = false;
+    includeEditor = false;
+    const missing = await fixture.inject({ method: 'POST', url: prefix + '/profile/sources/' + source.id + '/refresh', headers });
+    assert.equal(missing.json().status, 'ok', missing.body);
+    includeEditor = true;
+    const {rows:[{owner}]} = await db.query('SELECT owner FROM profile_sources WHERE id=$1', [source.id]);
+    const background = await refreshProfileSources(db, importConfig, {owner, force:true});
+    assert.equal(background[0].status, 'ok');
+    const beforeManual = (await fixture.inject({ method: 'GET', url: prefix + '/profile/setup', headers })).json();
+    assert.deepEqual(beforeManual.sources[0].projects.map(project => project.name), ['Beta Planner']);
+    const refreshed = await fixture.inject({ method: 'POST', url: prefix + '/profile/sources/' + source.id + '/refresh', headers });
+    assert.equal(refreshed.json().status, 'ok', refreshed.body);
+    const afterRefresh = (await fixture.inject({ method: 'GET', url: prefix + '/profile/setup', headers })).json();
+    assert.deepEqual(afterRefresh.sources[0].projects.map(project => project.name), ['Alpha Editor', 'Beta Planner']);
+    assert.ok((await fixture.inject({ method: 'GET', url: prefix + '/profile/memory?q=Editor', headers })).json().items
+      .some(item => item.text.includes('Collaborative editing')));
+
+    const removedAgain = await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + source.id + '/projects',
+      headers, payload: { name: 'Alpha Editor', url: sourceUrl + '/alpha' } });
+    assert.equal(removedAgain.statusCode, 204, removedAgain.body);
+
+    assert.equal((await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + source.id, headers })).statusCode, 204);
+    const readded = await fixture.inject({ method: 'POST', url: prefix + '/profile/sources', headers,
+      payload: { provider: 'website', url: sourceUrl } });
+    assert.equal(readded.statusCode, 201, readded.body);
+    assert.deepEqual(readded.json().projects.map(project => project.name), ['Alpha Editor', 'Beta Planner']);
+    const afterReadd = (await fixture.inject({ method: 'GET', url: prefix + '/profile/setup', headers })).json();
+    assert.deepEqual(afterReadd.sources[0].projects.map(project => project.name), ['Alpha Editor', 'Beta Planner']);
+    assert.ok((await fixture.inject({ method: 'GET', url: prefix + '/profile/memory?q=Editor', headers })).json().items
+      .some(item => item.text.includes('Collaborative editing')));
+  } finally { await fixture.close(); }
+});
+
+test('project exclusions are owner-wide when the same project is imported by multiple sources', enabled, async () => {
+  const token = await telegram(8095112);
+  const fixture = await buildApi(db, async () => '', { ...config, fetcher: async input => {
+    const target = new URL(input);
+    if (target.hostname === 'portfolio.example.com') return new Response(
+      '<main><article><a class="project-card" href="/project">Shared Project</a><p>Same work.</p></article>' +
+      '<article><a class="project-card" href="/other">Portfolio Only</a><p>Portfolio work.</p></article></main>',
+      { headers: { 'content-type': 'text/html' } });
+    throw new Error('Unexpected project source: ' + target.href);
+  } });
+  try {
+    const headers = { authorization: 'Bearer ' + token };
+    const portfolio = await fixture.inject({ method: 'POST', url: prefix + '/profile/sources', headers,
+      payload: { provider: 'website', url: 'https://portfolio.example.com' } });
+    assert.equal(portfolio.statusCode, 201, portfolio.body);
+    const owner = (await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1', [8095112])).rows[0].id;
+    const linkedinId = randomUUID(), profileLink = 'https://www.linkedin.com/in/exclusion-fixture';
+    await db.query(`INSERT INTO profile_sources(id,owner,provider,url,label,summary,projects,facts)
+      VALUES($1,$2,'linkedin','https://www.linkedin.com/in/exclusion-fixture','Fixture LinkedIn','', $3, '[]')`,
+      [linkedinId, owner, JSON.stringify([{ name: 'Shared Project', description: 'Same work.', url: profileLink },
+        { name: 'LinkedIn Only', description: 'LinkedIn work.', url: profileLink }])]);
+    assert.ok(portfolio.json().projects.some(project => project.name === 'Shared Project'));
+    const removed = await fixture.inject({ method: 'DELETE', url: prefix + '/profile/sources/' + linkedinId + '/projects', headers,
+      payload: { name: 'Shared Project', url: profileLink } });
+    assert.equal(removed.statusCode, 204, removed.body);
+    const setup = (await fixture.inject({ method: 'GET', url: prefix + '/profile/setup', headers })).json();
+    assert.ok(setup.sources.every(item => !item.projects.some(project => project.name === 'Shared Project')));
+    assert.ok(setup.sources.some(item => item.projects.some(project => project.name === 'Portfolio Only')));
+    assert.ok(setup.sources.some(item => item.projects.some(project => project.name === 'LinkedIn Only')));
+  } finally { await fixture.close(); }
+});
+
+test('AI profile description uses only the caller’s work context and saves nothing by itself',enabled,async t=>{
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',OPENAI_API_KEY:'fixture-profile-description'})) {
+    const previous=process.env[key];
+    process.env[key]=value;
+    t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous;});
+  }
+  const token=await telegram(8095220),other=await telegram(8095221);
+  const about='I design interactive visual tools.';
+  const goal='I want to meet design partners.';
+  await request('PATCH','/preferences',token,{about,goal});
+  await request('PATCH','/preferences',other,{about:'I run a private unrelated consultancy.'});
+  const {rows:[{id:owner}]}=await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[8095220]);
+  await db.query(`INSERT INTO profile_sources(id,owner,provider,url,label,summary,projects)
+    VALUES($1,$2,'website','https://example.com','Portfolio','Visual tools for product teams.',$3)`,
+  [randomUUID(),owner,JSON.stringify([{name:'Prototype Editor',description:'Collaborative visual editing.',url:'https://example.com/editor'}])]);
+  const description='I design visual tools for product teams and build collaborative editors for reviewing prototypes.';
+  let calls=0;
+  const fixture=await buildApi(db,async()=>'',{...config,fetcher:async(input,options)=>{
+    assert.equal(new URL(input).href,'https://api.openai.com/v1/responses');
+    const body=JSON.parse(options.body), context=JSON.parse(body.input);
+    assert.equal(body.text.format.name,'profile_description');
+    assert.equal(body.store,false);
+    assert.equal(body.tools,undefined);
+    assert.equal(context.language,'en-GB');
+    assert.ok(context.facts.some(fact=>fact.text===about));
+    assert.ok(context.facts.some(fact=>fact.text.includes('Collaborative visual editing')));
+    assert.doesNotMatch(body.input,/design partners|private unrelated consultancy|example\.com/);
+    calls++;
+    return Response.json({status:'completed',usage:{input_tokens:100,output_tokens:30},
+      output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({description})}]}]});
+  }});
+  try {
+    const response=await fixture.inject({method:'POST',url:prefix+'/profile/description',headers:{authorization:'Bearer '+token},
+      payload:{language:'en-GB'}});
+    assert.equal(response.statusCode,200,response.body);
+    assert.deepEqual(response.json(),{description});
+    assert.equal(calls,1);
+    const saved=(await request('GET','/preferences',token)).json();
+    assert.equal(saved.about,about);
+    assert.equal(saved.goal,goal);
+  } finally {await fixture.close();}
+});
+
+test('adding a first and subsequent source updates the profile and stale generation cannot replace manual edits',enabled,async t=>{
+  const {runSourceDescription}=await import('../server/automatic-profile.ts');
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',OPENAI_API_KEY:'fixture-auto-profile'})) {
+    const old=process.env[key];
+    process.env[key]=value;
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const token=await telegram(8095230);
+  const owner=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[8095230])).rows[0].id;
+  const headers={authorization:'Bearer '+token};
+  const bio='I design accessible interfaces.';
+  const project='A calendar for research interviews.';
+  const result='I design accessible interfaces and build a calendar for research interviews.';
+  const inputs=[];
+  let pause;
+  const configWithSources={...config,fetcher:async(input,options)=>{
+    const url=new URL(input);
+    if(url.hostname==='api.openai.com') {
+      inputs.push(JSON.parse(JSON.parse(options.body).input));
+      if(pause)await pause();
+      return Response.json({status:'completed',usage:{input_tokens:10,output_tokens:10},output:[{
+        type:'message',content:[{type:'output_text',text:JSON.stringify({description:result})}]}]});
+    }
+    assert.equal(url.hostname,'portfolio.example.com');
+    const html=url.pathname==='/about'?'<main><h2>About me</h2><p>'+bio+'</p></main>':
+      '<title>Project</title><meta name="description" content="'+project+'">';
+    return new Response(html,{headers:{'content-type':'text/html'}});
+  }};
+  const fixture=await buildApi(db,async()=>'',configWithSources);
+  t.after(()=>fixture.close());
+  const add=(path,auth=headers)=>fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:auth,
+    payload:{provider:'website',url:'portfolio.example.com/'+path}});
+  const profile=async()=> (await request('GET','/profile/setup',token)).json();
+  assert.equal((await add('about')).statusCode,201);
+  assert.equal((await profile()).draft_about,bio);
+  assert.equal(await runSourceDescription(db,configWithSources,owner),false);
+  assert.equal((await add('calendar')).statusCode,201);
+  assert.equal((await profile()).description_status,'pending');
+  await Promise.all([runSourceDescription(db,configWithSources,owner),runSourceDescription(db,configWithSources,owner)]);
+  assert.equal(inputs.length,1);
+  assert.ok(inputs[0].facts.some(f=>f.text.includes(project)));
+  assert.ok(inputs[0].facts.some(f=>f.text===bio));
+  assert.equal((await profile()).draft_about,result);
+  assert.equal((await add('about')).statusCode,409);
+  assert.equal(await runSourceDescription(db,configWithSources,owner),false);
+  assert.equal((await add('more')).statusCode,201);
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers();
+  pause=async()=>{entered.resolve();await resume.promise;};
+  const working=runSourceDescription(db,configWithSources,owner);
+  await entered.promise;
+  try {
+    assert.equal((await request('PATCH','/preferences',token,{about:'I run my own studio.'})).statusCode,200);
+  } finally {resume.resolve();await working;}
+  const edited=await profile();
+  assert.equal(edited.description_status,'manual');
+  assert.equal(edited.draft_about,'');
+  assert.equal((await request('GET','/preferences',token)).json().about,'I run my own studio.');
+
+  // As the first source, the same project page needs synthesis without an About section.
+  const other=await telegram(8095231);
+  const otherId=(await db.query('SELECT id FROM accounts WHERE telegram_user_id=$1',[8095231])).rows[0].id;
+  assert.equal((await add('calendar',{authorization:'Bearer '+other})).statusCode,201);
+  await runSourceDescription(db,configWithSources,otherId);
+  assert.equal((await request('GET','/profile/setup',other)).json().description_status,'ready');
+  assert.ok(inputs.at(-1).facts.every(f=>!f.text.includes(bio)));
+});
+
+test('website import follows public project sections and reads linked case studies',enabled,async()=>{
+  const owner=await telegram(8095106);
+  const pages=new Map([
+    ['/', '<title>Portfolio</title><meta name="description" content="I build interactive products."><main><h1>About me</h1><a href="/work">Work</a><a class="project-card" href="https://external.example.com/work">External</a></main>'],
+    ['/work', '<main></main><div hidden id="S:0"><h1>Projects</h1><a class="project-card" aria-label="Open Visual Editor" href="/work/editor"></a></div><div hidden><a class="project-card" href="/other">Hidden link</a></div>'],
+    ['/work/editor', '<title>Visual Editor</title><main><p>A tool for reviewing interface prototypes.</p></main>'],
+  ]);
+  const paths=[];
+  const fixture=await buildApi(db,async()=>'',{...config,fetcher:async input=>{
+    const target=new URL(input);
+    assert.equal(target.origin,'https://portfolio.example.com');
+    paths.push(target.pathname);
+    const page=pages.get(target.pathname);
+    assert.ok(page,target.href);
+    return new Response(page,{headers:{'content-type':'text/html'}});
+  }});
+  try {
+    const response=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+      payload:{provider:'website',url:'portfolio.example.com'}});
+    assert.equal(response.statusCode,201,response.body);
+    assert.equal(response.json().summary,'Portfolio — I build interactive products.');
+    assert.deepEqual(response.json().projects,[{name:'Visual Editor',description:'A tool for reviewing interface prototypes.',
+      url:'https://portfolio.example.com/work/editor'}]);
+    assert.deepEqual(paths,['/','/work','/work/editor']);
+    const caseStudy=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+      payload:{provider:'website',url:'portfolio.example.com/work/editor'}});
+    assert.equal(caseStudy.statusCode,201,caseStudy.body);
+    assert.equal((await request('GET','/profile/setup',owner)).json().sources.length,2);
   } finally {await fixture.close();}
 });
 
@@ -129,6 +414,11 @@ test('LinkedIn imports professional context from the submitted public profile',e
     const source=added.json();
     assert.equal(source.label,'Jo Rivera');
     assert.equal(source.url,profileUrl);
+    const duplicate=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+      payload:{provider:'linkedin',url:'https://linkedin.com/in/example-designer?trk=public_profile'}});
+    assert.equal(duplicate.statusCode,409,duplicate.body);
+    assert.equal(duplicate.json().error,'This LinkedIn profile is already added.');
+    assert.deepEqual((await request('GET','/profile/setup',owner)).json().sources.map(item=>item.id),[source.id]);
     assert.match(source.summary,/Design engineer.*ClearFrame.*Building visual editors/);
     assert.doesNotMatch(source.summary,/jo@example\.com|Another Person/);
     assert.match((await request('GET','/profile/setup',owner)).json().draft_about,/visual editors/);
@@ -178,23 +468,209 @@ test('agent reads private profile locally after discovery and cannot pass it to 
   assert.deepEqual(steps.slice(0,3),['discovery','read','blocked']);
 });
 
-test('LinkedIn saves the link when the public page requires sign-in',enabled,async()=>{
+test('public profile imports leave no source when no usable details are available',enabled,async()=>{
   const owner=await telegram(8095105);
   const url='https://www.linkedin.com/in/example-private';
-  let requests=0;
   const fixture=await buildApi(db,async()=>'',{...config,fetcher:async(input)=>{
-    assert.equal(new URL(input).href,url);
-    requests++;
-    return Response.redirect('https://www.linkedin.com/authwall',302);
+    const target=new URL(input);
+    if(target.href===url)return Response.redirect('https://www.linkedin.com/authwall',302);
+    if(target.hostname==='empty-portfolio.example.com')
+      return new Response('<title>Portfolio</title><main></main>',{headers:{'content-type':'text/html'}});
+    if(target.pathname==='/users/empty-account/repos')return Response.json([]);
+    if(target.pathname==='/search/issues')return Response.json({items:[]});
+    assert.equal(target.pathname,'/users/empty-account');
+    return Response.json({login:'empty-account',bio:null});
   }});
   try {
-    const added=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
-      payload:{provider:'linkedin',url}});
-    assert.equal(added.statusCode,201,added.body);
-    assert.equal(requests,1);
-    assert.equal(added.json().url,url);
-    assert.equal(added.json().summary,'');
+    for(const [provider,address,expected] of [
+      ['linkedin',url,/LinkedIn.*archive/i],
+      ['website','https://empty-portfolio.example.com',/public details.*website/i],
+      ['github','empty-account',/public details.*GitHub/i],
+    ]) {
+      const added=await fixture.inject({method:'POST',url:prefix+'/profile/sources',headers:{authorization:'Bearer '+owner},
+        payload:{provider,url:address}});
+      assert.equal(added.statusCode,422,added.body);
+      assert.match(added.json().error,expected);
+      assert.deepEqual((await request('GET','/profile/setup',owner)).json().sources,[]);
+    }
   } finally {await fixture.close();}
+});
+
+test('blocked LinkedIn import uses only the exact cached profile and keeps its professional details',enabled,async t=>{
+  for(const [key,value] of Object.entries({BEFOREHI_PAID:'1',EXA_API_KEY:'fixture-exa'})){
+    const old=process.env[key];process.env[key]=value;t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const token=await telegram(8095107);
+  const url='https://www.linkedin.com/in/cached-profile';
+  const content=`# Morgan Sample
+
+Product Engineer
+
+## About
+
+I build visual editors for technical teams.
+
+## Experience
+
+### Senior Engineer - Example Studio
+
+Aug 2022 - May 2024
+
+Led development of the visual workflow editor.
+
+## Projects
+
+### Prototype Kit
+
+A toolkit for reviewing prototypes.
+
+## Contact Info
+
+private@example.com
+
+## People Also Viewed
+
+### Another Person
+
+Unrelated profile information.`;
+  let exact=false,cacheReads=0,exaAvailable=true,parallelAvailable=true;
+  const fixture=await buildApi(db,async()=>'',{...config,fetcher:async(input,options)=>{
+    const target=new URL(input);
+    if(target.href===url)return new Response(null,{status:999});
+    if(target.hostname==='search.parallel.ai') {
+      if(!parallelAvailable)return new Response(null,{status:429});
+      if(options.method!=='POST')return new Response(null,{status:405});
+      const rpc=JSON.parse(options.body);
+      if(rpc.method==='notifications/initialized')return new Response(null,{status:202});
+      if(rpc.method==='initialize')return Response.json({jsonrpc:'2.0',id:rpc.id,result:{
+        protocolVersion:rpc.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'test',version:'1'},
+      }});
+      assert.equal(rpc.params.name,'web_fetch');
+      assert.deepEqual(rpc.params.arguments.urls,[url]);
+      assert.equal(rpc.params.arguments.allow_live_fetch,false);
+      const page={url:exact?url:url+'-other',acquired_at:'2026-09-29T00:00:00Z',
+        full_content:'# Morgan Sample\n\n## Projects\n\n* ### Workflow Studio\n\n  Built a typed node editor.'};
+      return Response.json({jsonrpc:'2.0',id:rpc.id,result:{content:[],structuredContent:{results:[page]}}});
+    }
+    assert.equal(target.href,'https://api.exa.ai/contents');
+    const body=JSON.parse(options.body);
+    assert.deepEqual(body.urls,[url]);
+    assert.equal(body.maxAgeHours,-1);
+    cacheReads++;
+    if(!exaAvailable)return new Response(null,{status:503});
+    return Response.json({results:[{url:exact?url+'/':'https://www.linkedin.com/in/someone-else',text:content,
+      publishedDate:'2026-11-08T11:39:25.000Z'}],costDollars:{total:.001}});
+  }});
+  const headers={authorization:'Bearer '+token};
+  const add=()=>fixture.inject({method:'POST',url:prefix+'/profile/sources',headers,payload:{provider:'linkedin',url}});
+  try {
+    assert.equal((await add()).statusCode,422);
+    exact=true;
+    const added=await add();
+    assert.equal(added.statusCode,201,added.body);
+    const source=added.json();
+    assert.equal(source.label,'Morgan Sample');
+    assert.ok(source.facts.some(f=>f.kind==='experience'&&f.text.includes('Example Studio')));
+    assert.ok(source.projects.some(p=>p.name==='Prototype Kit'));
+    assert.ok(source.projects.some(p=>p.name==='Workflow Studio'));
+    assert.doesNotMatch(JSON.stringify(source),/private@example|Another Person|Unrelated profile/);
+    assert.equal((await request('GET','/profile/setup',token)).json().sources[0].cached,true);
+    const updated=await fixture.inject({method:'POST',url:prefix+'/profile/sources/'+source.id+'/refresh',headers});
+    assert.equal(updated.json().status,'ok');
+    assert.equal((await request('GET','/profile/setup',token)).json().sources[0].cached,true);
+    assert.equal(cacheReads,3);
+    exaAvailable=false;
+    const refresh=()=>fixture.inject({method:'POST',url:prefix+'/profile/sources/'+source.id+'/refresh',headers});
+    assert.equal((await refresh()).json().status,'ok');
+    const retained=(await request('GET','/profile/setup',token)).json().sources[0];
+    assert.deepEqual(retained.projects,source.projects);
+    parallelAvailable=false;
+    assert.equal((await refresh()).json().status,'error');
+    assert.deepEqual((await request('GET','/profile/setup',token)).json().sources[0].projects,source.projects);
+    exaAvailable=true;
+    await db.query("UPDATE profile_sources SET summary='',projects='[]',facts='[]',last_success_at=NULL WHERE id=$1",[source.id]);
+    const recovered=await fixture.inject({method:'POST',url:prefix+'/profile/sources/'+source.id+'/refresh',headers});
+    assert.equal(recovered.json().status,'ok');
+    assert.equal((await request('GET','/profile/setup',token)).json().sources[0].cached,true);
+    assert.equal(cacheReads,6);
+  } finally {await fixture.close();}
+});
+
+test('manual GitHub imports reject duplicates across equivalent usernames and profile links', enabled, async () => {
+  const token = (await api.inject({ method: 'POST', url: '/api/sessions' })).json().token;
+  let repoReads = 0;
+  const fixture = await buildApi(db, async () => '', { ...config, fetcher: async input => {
+    const url = new URL(input);
+    assert.equal(url.hostname, 'api.github.com');
+    if (url.pathname === '/search/issues') return Response.json({ items: [] });
+    if (url.pathname === '/users/clearframe-studio') return Response.json({ bio:'Building collaborative editors.' });
+    assert.equal(url.pathname, '/users/clearframe-studio/repos');
+    repoReads++;
+    return Response.json([]);
+  } });
+  const add = url => fixture.inject({ method: 'POST', url: prefix + '/profile/sources',
+    headers: { authorization: 'Bearer ' + token }, payload: { provider: 'github', url } });
+  try {
+    const inputs = ['ClearFrame-Studio', ' @ClearFrame-Studio ', 'github.com/ClearFrame-Studio',
+      'www.github.com/ClearFrame-Studio/', 'http://github.com/ClearFrame-Studio', 'https://github.com/ClearFrame-Studio?tab=repositories'];
+    const imported = await add(inputs[0]);
+    assert.equal(imported.statusCode, 201, imported.body);
+    assert.equal(imported.json().url, 'https://github.com/clearframe-studio');
+    assert.equal(imported.json().summary,'Building collaborative editors.');
+    const setup=(await request('GET','/profile/setup',token)).json();
+    assert.equal(setup.description_status,'ready');
+    assert.equal(setup.draft_about,'Building collaborative editors.');
+    assert.ok(imported.json().facts.some(fact => fact.text === 'Building collaborative editors.'));
+    const sourceId = imported.json().id;
+    for (const input of inputs.slice(1)) {
+      const duplicate = await add(input);
+      assert.equal(duplicate.statusCode, 409, duplicate.body);
+      assert.equal(duplicate.json().error, 'This GitHub account is already added.');
+    }
+    for (const input of ['github.com/clearframe-studio/editor', 'https://github.com.example.test/clearframe-studio',
+      'https://github.com@other.example.test/clearframe-studio', '@not a login']) {
+      assert.equal((await add(input)).statusCode, 400, input);
+    }
+    assert.equal(repoReads, 1);
+    assert.deepEqual((await request('GET', '/profile/setup', token)).json().sources.map(source => source.id), [sourceId]);
+
+    const other = (await api.inject({ method: 'POST', url: '/api/sessions' })).json().token;
+    const concurrent = await Promise.all(inputs.slice(1, 3).map(url => fixture.inject({
+      method: 'POST', url: prefix + '/profile/sources', headers: { authorization: 'Bearer ' + other },
+      payload: { provider: 'github', url },
+    })));
+    assert.deepEqual(concurrent.map(result => result.statusCode).sort(), [201, 409]);
+    assert.equal((await request('GET', '/profile/setup', other)).json().sources.length, 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('manual GitHub imports report missing profiles without saving them', enabled, async () => {
+  const token = (await api.inject({ method: 'POST', url: '/api/sessions' })).json().token;
+  const fixture = await buildApi(db, async () => '', { ...config, fetcher: async input => {
+    const url = new URL(input);
+    assert.equal(url.hostname, 'api.github.com');
+    if (url.pathname === '/users/missing-preview-profile/repos') return Response.json({}, { status: 404 });
+    assert.equal(url.pathname, '/users/rate-limited-profile/repos');
+    return Response.json({}, { status: 403 });
+  } });
+  const add = url => fixture.inject({ method: 'POST', url: prefix + '/profile/sources',
+    headers: { authorization: 'Bearer ' + token }, payload: { provider: 'github', url } });
+  try {
+    const missing = await add('@missing-preview-profile');
+    assert.equal(missing.statusCode, 404, missing.body);
+    assert.equal(missing.json().error, 'Couldn’t find that GitHub account.');
+    const typo = await add('invalid[username');
+    assert.equal(typo.statusCode, 400, typo.body);
+    assert.equal(typo.json().error, missing.json().error);
+    const unavailable = await add('@rate-limited-profile');
+    assert.equal(unavailable.statusCode, 422, unavailable.body);
+    assert.match(unavailable.json().error, /try again/i);
+    assert.deepEqual((await request('GET', '/profile/setup', token)).json().sources, []);
+  } finally {
+    await fixture.close();
+  }
 });
 
 for(const channel of ['telegram','glasses'])test(channel+' GitHub onboarding OAuth reads public projects and consumes state once',enabled,async()=>{
@@ -276,6 +752,9 @@ test('private GitHub authorization follows the selected account before repositor
     assert.equal((await fixture.inject(callback)).statusCode,400);
     const setup=await fixture.inject({url:prefix+'/profile/setup',headers});
     assert.equal(setup.json().github_private_login,'Octocat');
+    assert.equal(setup.json().github_private,true);
+    const nextStep=await fixture.inject({method:'PATCH',url:prefix+'/profile/setup',headers,payload:{step:'profile'}});
+    assert.equal(nextStep.json().github_private,true);
     const list=await fixture.inject({url:prefix+'/profile/github-private/repos',headers});
     assert.equal(list.statusCode,200,list.body);
     assert.deepEqual(list.json(),{connected:true,login:'Octocat',repositories:[],install_url:'https://github.com/apps/beforehi-test/installations/new'});
@@ -296,7 +775,7 @@ test('the phone composer can transcribe WAV with a Telegram session', enabled, a
   assert.equal(result.json().text,'Who is next?');
 });
 
-test('Deepgram automatically chooses between Russian and English voice recordings', enabled, async t => {
+test('dictation supports language switches and gives the provider only the current account’s visible project names', enabled, async t => {
   const settings={BEFOREHI_PAID:'1',DEEPGRAM_API_KEY:'synthetic-token'};
   for(const [key,value] of Object.entries(settings)) {
     const previous=process.env[key];
@@ -306,14 +785,37 @@ test('Deepgram automatically chooses between Russian and English voice recording
     });
     process.env[key]=value;
   }
+  const owner=randomUUID(),other=randomUUID();
+  await db.query('INSERT INTO accounts(id) VALUES($1),($2)',[owner,other]);
+  for (const [account,provider,name,description] of [
+    [owner,'website','Atlas Lab','An editor for SkyMarket.'],[owner,'github_private','PrivateStudio',''],
+    [owner,'github','RemovedLab',''],[other,'website','OtherStudio',''],[owner,'website','HiddenLab',''],
+  ]) {
+    const url='https://example.test/'+name.replaceAll(' ','');
+    const sourceId=randomUUID();
+    await db.query(`INSERT INTO profile_sources(id,owner,provider,url,label,projects) VALUES($1,$2,$3,$4,$5,$6)`,
+      [sourceId,account,provider,url,name,JSON.stringify([{name,description,url}])]);
+    if(name==='HiddenLab')await db.query('INSERT INTO memory_overrides(owner,fact_id) VALUES($1,$2)',
+      [owner,digest([sourceId,'project',name,name].join('/'))]);
+  }
+  await db.query('INSERT INTO profile_project_exclusions(owner,project_name,project_url) VALUES($1,$2,$3)',
+    [owner,'RemovedLab','https://example.test/RemovedLab']);
   let target;
   const transcript='Найди инвесторов в Берлине.';
   const transcribe=meteredStt(db,async url=>{
     target=new URL(url);
     return Response.json({results:{channels:[{alternatives:[{transcript}]}]}});
   });
-  assert.equal(await transcribe(Buffer.from(pcm16MonoWav(new Uint8Array(3200)))),transcript);
-  assert.deepEqual(target.searchParams.getAll('detect_language'),['ru','en']);
+  const wav=()=>Buffer.from(pcm16MonoWav(new Uint8Array(3200)));
+  assert.equal(await transcribe(wav(),owner),transcript);
+  assert.equal(target.searchParams.get('language'),'multi');
+  assert.deepEqual(target.searchParams.getAll('language_hint'),['ru','en']);
+  assert.equal(target.searchParams.has('detect_language'),false);
+  assert.deepEqual(target.searchParams.getAll('keyterm'),['Atlas Lab','SkyMarket']);
+  assert.equal(target.searchParams.get('redact_usage'),'true');
+  assert.equal(target.searchParams.get('mip_opt_out'),'true');
+  assert.equal(await transcribe(wav()),transcript);
+  assert.deepEqual(target.searchParams.getAll('keyterm'),[]);
 });
 
 test('the chat home lists explicit imports and excludes lookup-only and revoked events', enabled, async () => {

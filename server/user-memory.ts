@@ -7,11 +7,12 @@ import { lockPrincipal, type Principal } from './accounts.ts';
 import { problem } from './input.ts';
 import { beforehiConfig, type BeforehiConfig } from './config.ts';
 import { allowedPrivateSources } from './github-private.ts';
+import { excludedTextFilter, listProjectExclusions, visibleSource } from './project-exclusions.ts';
 
 type Confidence='stated'|'sourced'|'observed'|'inferred';
-type Fact = {id:string;kind:string;text:string;source:string;private:boolean;confidence:Confidence;date?:string;checkedAt?:string;historical?:boolean};
+type Fact = {id:string;kind:string;text:string;source:string;private:boolean;confidence:Confidence;date?:string;checkedAt?:string;historical?:boolean;sourceId?:string};
 type Candidate = Fact & {weight:number};
-type Options = {limit?:number;includePrivate?:boolean;config?:BeforehiConfig;basic?:boolean};
+type Options = {limit?:number;includePrivate?:boolean;config?:BeforehiConfig;basic?:boolean;kinds?:readonly string[];allSources?:boolean;dedicatedProfile?:boolean;onSources?:(ids:string[])=>void};
 type Declaration = {kind:'project'|'goal'|'interest'|'correction';text:string;quote:string;subject:'self'};
 const clean=(value:unknown,max=600)=>typeof value==='string'?permittedChatText(value,max).replace(/[\p{Cc}\p{Cf}\s]+/gu,' ').trim():'';
 const tokens=(value:string)=>new Set([
@@ -44,14 +45,14 @@ export function declaredTurnMemory(message:string,recorded?:unknown):Declaration
 }
 
 type ImportedFact={kind:string;text:string;subject?:string;from?:string;to?:string;observedAt?:string;private?:boolean};
-type ImportedRow={id:string;provider:string;label:string;summary:string;projects:{name:string;description:string}[];facts:ImportedFact[];last_success_at:Date|null};
+type ImportedRow={id:string;provider:string;label:string;url:string;summary:string;projects:{name:string;description:string;url:string}[];facts:ImportedFact[];last_success_at:Date|null};
 type SourceContent=Pick<ImportedRow,'summary'|'projects'|'facts'>;
 function profileFacts(source:SourceContent,basic=false):ImportedFact[] {
   if(source.facts.length&&!basic)return source.facts;
   return [...source.projects.map(p=>({kind:'project',text:p.description||p.name,subject:p.name})),
     {kind:'profile',text:source.summary}];
 }
-function profileFactKey(sourceId:string,item:ImportedFact) {
+export function profileFactKey(sourceId:string,item:ImportedFact) {
   return [sourceId,item.kind,clean(item.subject,150),clean(item.text)].join('/');
 }
 export function sourceMemoryAliases(source:SourceContent,oldId:string,newId:string) {
@@ -62,9 +63,9 @@ export function sourceMemoryAliases(source:SourceContent,oldId:string,newId:stri
 type Signal={id:string;kind:string;text:string;date:Date;thread?:string;memory?:Declaration[];title?:string};
 
 async function collect(db:Pool,owner:string,options:Options) {
-  const [preferences,sources,turns,signals,overrides]=await Promise.all([
+  const [preferences,sources,turns,signals,overrides,exclusions]=await Promise.all([
     db.query<{goal:string;about:string;goal_updated_at:Date|null;about_updated_at:Date|null}>('SELECT goal,about,goal_updated_at,about_updated_at FROM chat_preferences WHERE owner=$1',[owner]),
-    db.query<ImportedRow>('SELECT id,provider,label,summary,projects,facts,last_success_at FROM profile_sources WHERE owner=$1 ORDER BY created_at DESC,id',[owner]),
+    db.query<ImportedRow>('SELECT id,provider,label,url,summary,projects,facts,last_success_at FROM profile_sources WHERE owner=$1 ORDER BY created_at DESC,id',[owner]),
     db.query<Signal>(`WITH visible AS (
       SELECT t.id,t.question AS text,t.thread_id AS thread,t.created_at AS date,t.memory
       FROM turns t JOIN threads h ON h.id=t.thread_id AND h.owner=$1 JOIN briefs b ON b.id=t.brief_id AND b.owner=h.owner
@@ -103,17 +104,19 @@ async function collect(db:Pool,owner:string,options:Options) {
        AND (COALESCE(m.connection_id,b.connection_id) IS NULL OR ${grantActive}) ORDER BY h.created_at DESC LIMIT 200)
       ) s ORDER BY date DESC`,[owner]),
     db.query<{fact_id:string;replacement:string|null}>('SELECT fact_id,replacement FROM memory_overrides WHERE owner=$1',[owner]),
+    listProjectExclusions(db,owner),
   ]);
+  const filterText=excludedTextFilter(exclusions);
   const edits=new Map(overrides.rows.map(row=>[row.fact_id,row.replacement]));
   const facts:Candidate[]=[];
-  function add(key:string,kind:string,value:string,source:string,isPrivate:boolean,weight:number,date?:string,historical=false,checkedAt?:string) {
+  function add(key:string,kind:string,value:string,source:string,isPrivate:boolean,weight:number,date?:string,historical=false,checkedAt?:string,sourceId?:string) {
     const id=digest(key),replacement=edits.get(id);
     if(replacement===null)return;
-    const text=clean(replacement??value);
+    const text=clean(filterText(replacement??value));
     const confidence:Confidence=replacement||['Your chat','Your goal','Your profile'].includes(source)?'stated':
       kind==='inferred'?'inferred':['upcoming','calendar','note','marked','saved','import'].includes(kind)?'observed':'sourced';
     if(!text)return;
-    const fact={id,kind,text,source,private:isPrivate||!!replacement,confidence,weight:replacement?14:weight,date,checkedAt,historical};
+    const fact={id,kind,text,source,private:isPrivate||!!replacement,confidence,weight:replacement?14:weight,date,checkedAt,historical,sourceId};
     facts.push(fact);
     return fact;
   }
@@ -126,7 +129,7 @@ async function collect(db:Pool,owner:string,options:Options) {
     if(source.provider==='github_private'&&!permittedRepos.has(source.id))continue;
     const confidential=['github_private','linkedin_archive'].includes(source.provider);
     if(options.basic&&confidential)continue;
-    const evidence=profileFacts(source,options.basic);
+    const evidence=profileFacts(visibleSource(source,exclusions,true),options.basic);
     const lastContribution=new Map<string,string>();
     for(const item of evidence){
       if(!item.subject||!item.observedAt||!['contribution','commit','pull_request'].includes(item.kind))continue;
@@ -143,7 +146,7 @@ async function collect(db:Pool,owner:string,options:Options) {
       const projectDate=['project','readme','topic'].includes(item.kind)?lastContribution.get(subject.toLowerCase()):undefined;
       const date=item.observedAt??item.to??item.from??projectDate;
       const active=(projectDate||['contribution','commit','pull_request'].includes(item.kind))&&date&&Date.now()-Date.parse(date)<45*86400_000;
-      add(profileFactKey(source.id,item),item.kind,value+(when?' ('+when+')':''),source.label,confidential||!!item.private,ended?2:active?11:6,date,ended,source.last_success_at?.toISOString());
+      add(profileFactKey(source.id,item),item.kind,value+(when?' ('+when+')':''),source.label,confidential||!!item.private,ended?2:active?11:6,date,ended,source.last_success_at?.toISOString(),source.id);
     }
   }
   const threadLast=new Map<string,string>(),repeat=new Map<string,Set<string>>();
@@ -194,20 +197,55 @@ function orderFacts(facts:Candidate[],query:string) {
   return ranked.map(x=>x.fact);
 }
 
+function balancedSourceFacts(ordered:Candidate[],limit:number) {
+  const groups=new Map<string,Candidate[]>();
+  for(const fact of ordered){
+    const key=fact.sourceId??fact.source;
+    const group=groups.get(key)??[];
+    group.push(fact);
+    groups.set(key,group);
+  }
+  const selected:Candidate[]=[];
+  for(let depth=0;selected.length<limit&&(groups.size===1||depth<8);depth++){
+    let added=false;
+    for(const group of groups.values()){
+      const fact=group[depth];
+      if(!fact)continue;
+      selected.push(fact);
+      added=true;
+      if(selected.length>=limit)break;
+    }
+    if(!added)break;
+  }
+  return selected;
+}
+
 export function useOwnProfile(question:string) {
   return !forSomeone.test(question)&&!/(?:without (?:using )?my profile|ignore my (?:profile|interests)|без уч[её]та моих|не учитывай мой профиль)/iu.test(question);
 }
 
+export function fullProfileMemoryEnabled(owner:string) {
+  const allow=process.env.BEFOREHI_MEMORY_ACCOUNTS?.trim();
+  return allow==='*'||(allow?allow.split(',').some(id=>id.trim()===owner):process.env.NODE_ENV!=='production');
+}
+
 export async function selectUserContext(db:Pool,owner:string,question:string,options:Options={}) {
   if(!useOwnProfile(question))return {facts:[] as Fact[],summary:'',publicSummary:''};
-  const allow=process.env.BEFOREHI_MEMORY_ACCOUNTS?.trim();
-  const enabled=allow==='*'||(allow?allow.split(',').some(id=>id.trim()===owner):process.env.NODE_ENV!=='production');
-  const collected=await collect(db,owner,{...options,basic:!enabled});
+  const enabled=fullProfileMemoryEnabled(owner);
+  const collected=await collect(db,owner,{...options,basic:options.dedicatedProfile?false:!enabled});
   const basicKinds=['about','goal','profile','interest','project','calendar','saved','upcoming','import'];
-  const candidates=enabled?collected:collected.filter(f=>basicKinds.includes(f.kind));
-  const limit=Math.max(1,Math.min(40,options.limit??12));
-  const facts=orderFacts(candidates.filter(f=>options.includePrivate!==false||!f.private),question).slice(0,limit)
-    .map(({weight,...fact})=>fact);
+  const candidates=enabled||options.dedicatedProfile?collected:collected.filter(f=>basicKinds.includes(f.kind));
+  const limit=Math.max(1,Math.min(options.allSources?36:40,options.limit??(options.allSources?36:12)));
+  const relevant=candidates.filter(f=>(options.includePrivate!==false||!f.private)&&(!options.kinds||options.kinds.includes(f.kind)));
+  const ordered=orderFacts(relevant,question);
+  // Profile synthesis must not silently drop an otherwise eligible connected
+  // source just because another source happened to rank higher. Keep a small,
+  // bounded, round-robin slice per source, then use the remaining budget for
+  // relevance-ranked evidence.
+  const selected=options.allSources?balancedSourceFacts(ordered,limit):ordered.slice(0,limit);
+  options.onSources?.([...new Set(selected.flatMap(fact=>fact.sourceId?[fact.sourceId]:[]))]);
+  const facts=selected
+    .map(({weight,sourceId,...fact}):Fact=>options.dedicatedProfile?{...fact,sourceId}:fact);
   const describe=(fact:Fact)=>(fact.historical?'Past · ':'')+fact.kind+' · '+fact.text+(fact.date?' ['+fact.date.slice(0,10)+']':'');
   return {facts,summary:facts.map(describe).join('\n'),publicSummary:facts.filter(f=>!f.private).map(describe).join('\n')};
 }
@@ -216,7 +254,7 @@ export async function listMemoryFacts(db:Pool,owner:string,config:BeforehiConfig
   const needle=query.trim().toLocaleLowerCase();
   const rows=orderFacts((await collect(db,owner,{config})).filter(f=>!needle||
     [f.text,f.source,f.kind].some(value=>value.toLocaleLowerCase().includes(needle))),'');
-  return {items:rows.slice(offset,offset+30).map(({weight,...fact})=>fact),next:rows.length>offset+30?offset+30:null};
+  return {items:rows.slice(offset,offset+30).map(({weight,sourceId,...fact})=>fact),next:rows.length>offset+30?offset+30:null};
 }
 
 export async function editMemoryFact(db:Pool,p:Principal,id:string,replacement:string|null,config?:BeforehiConfig){
@@ -227,5 +265,8 @@ export async function editMemoryFact(db:Pool,p:Principal,id:string,replacement:s
     await lockPrincipal(c,p);
     await c.query(`INSERT INTO memory_overrides(owner,fact_id,replacement) VALUES($1,$2,$3)
       ON CONFLICT(owner,fact_id) DO UPDATE SET replacement=EXCLUDED.replacement`,[p.account,id,replacement===null?null:clean(replacement)]);
+    if(found.sourceId||found.kind==='about'||found.kind==='correction')await c.query(`UPDATE source_descriptions SET
+      description='',private_ids='{}',status='pending',revision=gen_random_uuid(),attempts=0,run_after=now()
+      WHERE owner=$1 AND status<>'manual'`,[p.account]);
   });
 }

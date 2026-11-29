@@ -12,10 +12,12 @@ import { validTimezone } from './chat-context.ts';
 import { readChatAttachments,type ChatAttachment } from './chat-attachments.ts';
 import type { TopicProposal } from './topic-chat.ts';
 import { readTopicPersonal,type TopicEdit } from './topic-personal.ts';
+import { listProjectExclusions, visibleSource } from './project-exclusions.ts';
+import type { Source } from './profile-sources.ts';
 
 export type RuntimePreference = 'default'|'responses'|'codex';
 type Queryable = Pool|PoolClient;
-type Preferences = { about:string; goal:string; runtime:RuntimePreference };
+type Preferences = { about:string; goal:string; runtime:RuntimePreference; source_about?:string };
 export type ChatContext = { event_id?:string; brief_id?:string; meeting_id?:string; event_url?:string };
 export type ChatInput = { message:string; context:ChatContext; runtime:RuntimePreference; name_chat?:boolean; timezone?:string; attachments?:ChatAttachment[] };
 
@@ -29,12 +31,20 @@ export function runtimeStatus() {
 }
 
 export async function readPreferences(db:Queryable,owner:string) {
-  const {rows:[row]}=await db.query<Preferences&{source_about:string}>(`
-    SELECT COALESCE(p.about,'') AS about,COALESCE(p.goal,'') AS goal,COALESCE(p.runtime,'default') AS runtime,
-      COALESCE((SELECT left(string_agg(summary,' ' ORDER BY created_at,id),320)
-        FROM profile_sources WHERE owner=a.id AND provider IN ('github','website','linkedin') AND summary<>''),'') AS source_about
-    FROM accounts a LEFT JOIN chat_preferences p ON p.owner=a.id WHERE a.id=$1`,[owner]);
-  return {...(row ?? {about:'',goal:'',runtime:'default' as const,source_about:''}),available:runtimeStatus()};
+  const [{rows:[row]},exclusions]=await Promise.all([
+    db.query<Preferences>(`SELECT COALESCE(p.about,'') AS about,COALESCE(p.goal,'') AS goal,COALESCE(p.runtime,'default') AS runtime,
+      COALESCE((SELECT left(string_agg(summary,' ' ORDER BY created_at,id),320) FROM profile_sources
+        WHERE owner=a.id AND provider IN ('github','website','linkedin') AND summary<>''),'') AS source_about
+      FROM accounts a LEFT JOIN chat_preferences p ON p.owner=a.id WHERE a.id=$1`,[owner]),
+    listProjectExclusions(db,owner),
+  ]);
+  let source_about=row?.source_about??'';
+  if(exclusions.length) {
+    const {rows}=await db.query<Pick<Source,'provider'|'url'|'summary'|'projects'>>(`SELECT provider,url,summary,projects
+      FROM profile_sources WHERE owner=$1 AND provider IN ('github','website','linkedin') AND summary<>'' ORDER BY created_at,id`,[owner]);
+    source_about=rows.map(source=>visibleSource(source,exclusions).summary).filter(Boolean).join(' ').slice(0,320);
+  }
+  return {...(row ?? {about:'',goal:'',runtime:'default' as const}),source_about,available:runtimeStatus()};
 }
 
 export async function savePreferences(db:Pool,p:Principal,value:unknown) {
@@ -53,6 +63,8 @@ export async function savePreferences(db:Pool,p:Principal,value:unknown) {
         goal_updated_at=CASE WHEN chat_preferences.goal IS DISTINCT FROM excluded.goal THEN now() ELSE chat_preferences.goal_updated_at END,
         about_updated_at=CASE WHEN chat_preferences.about IS DISTINCT FROM excluded.about THEN now() ELSE chat_preferences.about_updated_at END`,[p.account,about,goal,runtime]);
     const changed=['goal','about'].filter(key=>key==='goal'?goal!==old.goal:about!==old.about);
+    if(body.about!==undefined)await c.query(`UPDATE source_descriptions SET status='manual',description='',private_ids='{}',
+      revision=gen_random_uuid() WHERE owner=$1`,[p.account]);
     if(changed.length)await c.query('DELETE FROM memory_overrides WHERE owner=$1 AND fact_id=ANY($2::text[])',
       [p.account,changed.map(key=>digest('preferences:'+key))]);
     return {about,goal,runtime,source_about:old.source_about,available:old.available};

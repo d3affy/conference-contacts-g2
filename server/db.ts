@@ -137,6 +137,31 @@ export async function migrate(db: Pool) {
         END IF;
       END $$;
     `);
+    const descriptions=await c.query('INSERT INTO beforehi_schema_migrations VALUES (16) ON CONFLICT DO NOTHING RETURNING version');
+    if(descriptions.rowCount)await c.query(await readFile(new URL('./schema-source-descriptions.sql',import.meta.url),'utf8'));
+    const projectExclusions=await c.query('INSERT INTO beforehi_schema_migrations VALUES (17) ON CONFLICT DO NOTHING RETURNING version');
+    if(projectExclusions.rowCount)await c.query(`
+      CREATE TABLE profile_project_exclusions (
+        owner uuid NOT NULL REFERENCES accounts ON DELETE CASCADE,
+        project_name text NOT NULL,
+        project_url text NOT NULL DEFAULT ''
+      );
+      CREATE UNIQUE INDEX profile_project_exclusions_identity ON profile_project_exclusions(owner,md5(project_name),md5(project_url));
+      DO $$ BEGIN
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_api') THEN
+          GRANT SELECT,INSERT,DELETE ON profile_project_exclusions TO beforehi_api;
+        END IF;
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_worker') THEN
+          GRANT SELECT ON profile_project_exclusions TO beforehi_worker;
+        END IF;
+      END $$;
+    `);
+    const restorePrivateProjects=await c.query('INSERT INTO beforehi_schema_migrations VALUES (18) ON CONFLICT DO NOTHING RETURNING version');
+    if(restorePrivateProjects.rowCount)await c.query(`DO $$ BEGIN
+      IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_worker') THEN
+        GRANT DELETE ON profile_project_exclusions TO beforehi_worker;
+      END IF;
+    END $$`);
   });
 }
 

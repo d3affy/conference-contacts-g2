@@ -61,3 +61,21 @@ test('context selects late projects, respects corrections, ownership and removal
     await db.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end();
   }
 });
+
+test('profile context balances multiple connected sources by source identity', {skip:!process.env.TEST_DATABASE_URL}, async()=>{
+  const schema='test_memory_sources_'+randomUUID().replaceAll('-','');
+  const admin=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL});
+  await admin.query('CREATE SCHEMA '+schema);
+  const url=new URL(process.env.TEST_DATABASE_URL);url.searchParams.set('options','-c search_path='+schema);
+  const db=new pg.Pool({connectionString:url.href});
+  try {
+    await migrate(db);
+    const owner=randomUUID();await db.query('INSERT INTO accounts(id) VALUES($1)',[owner]);
+    for(const [provider,count] of [['github',1],['linkedin_archive',50]])
+      await db.query(`INSERT INTO profile_sources(id,owner,provider,url,label,summary,projects,facts)
+        VALUES($1,$2,$3,'https://example.test',$4,'','[]',$5)`,[randomUUID(),owner,provider,'Same label',JSON.stringify(Array.from({length:count},(_,i)=>({kind:'project',text:provider==='github'?'small-source':'large-source project '+i})))]);
+    const result=await selectUserContext(db,owner,'current work projects experience',{allSources:true,dedicatedProfile:true,limit:36,kinds:['project']});
+    assert.ok(result.facts.some(f=>f.text.includes('small-source')));
+    assert.ok(result.facts.some(f=>f.text.includes('large-source')));
+  } finally { await db.end();await admin.query('DROP SCHEMA '+schema+' CASCADE');await admin.end(); }
+});
