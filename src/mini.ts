@@ -496,15 +496,17 @@ function eventRow(card:HomeCard) {
 function homeSourceHint(hasUpcoming:boolean) {
   if(!tabLoadedAt.settings)return '';
   const hasCalendar=Boolean(currentConnection('google_calendar'));
-  const hasLumaAccount=Boolean(currentConnection('luma_account'));
-  if(hasUpcoming&&(hasCalendar||hasLumaAccount))return '';
-  const title=hasUpcoming?'Add your meetings':'No upcoming events';
-  const description=hasUpcoming?'See calendar meetings alongside your Luma events.':
-    hasCalendar||hasLumaAccount?'Add a public Luma event to get a brief before you go.':'Add a Luma event or pull in meetings from Google Calendar.';
+  const luma=currentConnection('luma_account');
+  if(hasUpcoming&&(hasCalendar||luma))return '';
+  const title=hasUpcoming?'Sync your upcoming events':'No upcoming events';
+  const description=luma?lumaAccountStatus(luma):'Connect Luma to sync events you’re attending or hosting.';
+  const actions=(!hasCalendar?action('Connect calendar','calendar','','secondary',googleCalendarLogo):'')+
+    (!luma?action('Connect Luma','luma-account','','secondary',lumaLogo):'')+
+    (luma&&hasCalendar?action('Add event by link','source-add','','secondary',lumaLogo):'');
   return '<div class="home-source-slot"><div><section class="home-source-hint" aria-labelledby="home-source-title"><div class="home-source-copy">'+
     icon(calendarIcon)+'<div><h2 id="home-source-title">'+title+'</h2><p>'+description+'</p></div></div>'+
-    '<div class="home-source-actions">'+(!hasCalendar?action('Connect calendar','calendar','','secondary',googleCalendarLogo):'')+
-    (!hasUpcoming?action('Add Luma event','source-add','','secondary',lumaLogo):'')+'</div></section></div></div>';
+    '<div class="home-source-actions">'+actions+'</div>'+
+    (!luma?'<p class="muted">'+lumaDisclosure+'</p>':'')+'</section></div></div>';
 }
 
 function renderFollowups(fallback:Followup[]=[],brief?:Brief) {
