@@ -38,7 +38,7 @@ export class GlassesLibrary {
         let ref:TopicRef={kind:'event',event_id:eventId,url:item.eventUrl};
         if(item.kind==='calendar')ref={kind:'meeting',meeting_id:item.id.slice(8)};
         else if(savedBrief)ref={kind:'brief',brief_id:savedBrief};
-        return {id:item.id,label:item.title,ref};
+        return {id:item.id,label:item.registrationLabel?item.registrationLabel+' · '+item.title:item.title,ref};
       });
       return {title:'Upcoming',rows};
     }

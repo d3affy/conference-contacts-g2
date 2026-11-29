@@ -13,7 +13,7 @@ export async function listHomeEvents(db: Pool, owner: string) {
         AND (j.connection_id IS NULL OR ${grantActive})
       ORDER BY j.created_at DESC LIMIT 20
     )
-    SELECT COALESCE(known.id,legacy.id) AS event_id,COALESCE(known.info,legacy.info) AS info,b.title,i.url,i.seen_at
+    , candidates AS (SELECT COALESCE(known.id,legacy.id) AS event_id,COALESCE(known.info,legacy.info) AS info,b.title,i.url,i.seen_at
     FROM imports i
     LEFT JOIN events known ON known.id=i.event_id
     LEFT JOIN LATERAL (
@@ -25,7 +25,10 @@ export async function listHomeEvents(db: Pool, owner: string) {
     SELECT e.id,e.info,NULL,e.info->>'url',b.saved_at FROM bookmarks b
     JOIN events e ON e.id=b.event_id JOIN briefs r ON r.id=b.brief_id AND r.owner=b.owner
     LEFT JOIN connections c ON c.id=r.connection_id
-    WHERE b.owner=$1 AND b.upcoming AND (r.connection_id IS NULL OR (c.owner=$1 AND ${grantActive}))
+    WHERE b.owner=$1 AND b.upcoming AND (r.connection_id IS NULL OR (c.owner=$1 AND ${grantActive})))
+    SELECT * FROM candidates x WHERE NOT EXISTS (SELECT 1 FROM meetings m JOIN connections l
+      ON l.id=m.connection_id AND l.owner=m.owner AND l.provider='luma_account' AND l.active
+      WHERE m.owner=$1 AND (m.event_url=x.url OR m.luma_event_id=x.event_id OR x.info->'source_urls' ? m.event_url))
     ORDER BY seen_at DESC`,[owner]);
 
   const items = new Map();

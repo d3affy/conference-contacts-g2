@@ -198,8 +198,8 @@ export async function chooseTransfer(db: Pool, principal: Principal, id: string,
       JOIN memory_overrides target ON target.owner=$2 AND target.fact_id=source.fact_id
       WHERE source.owner=$1 AND target.replacement IS DISTINCT FROM source.replacement`, [current.id, pair.proposed_account_id]);
     if (memoryConflict.rowCount) throw problem(409, 'Both accounts have different edits for the same memory; resolve them before linking.');
-    const calendarConflict = await c.query(`SELECT 1 FROM connections WHERE provider='google_calendar' AND active
-      AND owner IN ($1,$2) HAVING count(*)>1`,[current.id,pair.proposed_account_id]);
+    const calendarConflict = await c.query(`SELECT 1 FROM connections WHERE provider IN ('google_calendar','luma_account') AND active
+      AND owner IN ($1,$2) GROUP BY provider HAVING count(*)>1`,[current.id,pair.proposed_account_id]);
     if(calendarConflict.rowCount)throw problem(409,'Both accounts have a connected calendar. Disconnect one before linking.');
     const phone = principal.channel === 'telegram' || pair.acknowledged_phone;
     const glasses = principal.channel === 'glasses' || pair.acknowledged_glasses;
@@ -280,10 +280,10 @@ export async function chooseTransfer(db: Pool, principal: Principal, id: string,
     await c.query(`UPDATE work_jobs old SET input_key='transfer:'||old.id::text WHERE old.owner=$1 AND EXISTS
       (SELECT 1 FROM work_jobs dest WHERE dest.owner=$2 AND dest.kind=old.kind AND dest.input_key=old.input_key)`,
       [current.id,pair.proposed_account_id]);
-    const google = await c.query<{id:string;credential:string|null}>(`SELECT id,credential FROM connections
-      WHERE owner=$1 AND provider='google_calendar' AND credential IS NOT NULL`, [current.id]);
-    if (google.rowCount && !config?.encryptionKey) throw problem(503, 'Encryption configuration is required to transfer calendar access.');
-    for (const row of google.rows) {
+    const calendars = await c.query<{id:string;credential:string}>(`SELECT id,credential FROM connections
+      WHERE owner=$1 AND provider IN ('google_calendar','luma_account') AND credential IS NOT NULL FOR UPDATE`, [current.id]);
+    if (calendars.rowCount && !config?.encryptionKey) throw problem(503, 'Encryption configuration is required to transfer calendar access.');
+    for (const row of calendars.rows) {
       const token = unseal(row.credential!, current.id + ':' + row.id, config!.encryptionKey, config!.previousEncryptionKey);
       await c.query('UPDATE connections SET credential=$2 WHERE id=$1', [row.id, seal(token, pair.proposed_account_id + ':' + row.id, config!.encryptionKey)]);
     }

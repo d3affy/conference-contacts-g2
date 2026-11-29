@@ -129,7 +129,7 @@ let profileNote='';
 let profileNoteBase='';
 let suggestedGoal='';
 let firstWelcome=false;
-let providerReturn:{provider:'calendar'|'github'|'github-private';expiresAt:number;previousGithub:string}|undefined;
+let providerReturn:{provider:'calendar'|'github'|'github-private'|'luma-account';expiresAt:number;previousGithub:string}|undefined;
 let providerTimer:number|undefined;
 let profileDescriptionTimer:number|undefined;
 let returning:Promise<void>|undefined;
@@ -354,14 +354,20 @@ function profileOptions() {
   }).join('');
 }
 
+const lumaDisclosure='Luma also requests permission to manage events. BeforeHi only uses the connection to read your events.';
 function setupView() {
-  if(setupStep==='calendar')return '<section class="onboarding">'+pageHeading('Start with your calendar',
-    'Bring in your next meetings so BeforeHi can help you prepare.')+'<div class="setup-options">'+
-    setupOption(currentConnection('google_calendar')?'Continue':'Connect Google Calendar',
-      currentConnection('google_calendar')?'Google Calendar connected':'Read-only access to upcoming meetings',
-      currentConnection('google_calendar')?'setup-next':'calendar',googleCalendarLogo)+
-    setupOption('Add a Luma event','Paste a public event link','setup-luma',lumaLogo)+'</div>'+
-    action('Skip for now','setup-next','','quiet wide')+'</section>';
+  if(setupStep==='calendar') {
+    const luma=currentConnection('luma_account'),google=currentConnection('google_calendar');
+    return '<section class="onboarding">'+pageHeading('Bring in your events','See your upcoming events and meetings in BeforeHi.')+
+      '<div class="setup-options">'+
+      (luma?'<div class="setup-option">'+icon(lumaLogo)+'<span><strong>Luma connected</strong><small>'+e(lumaAccountStatus(luma))+'</small></span></div>':
+        setupOption('Connect Luma','Sync events you’re attending or hosting','luma-account',lumaLogo))+
+      (google?'<div class="setup-option">'+icon(googleCalendarLogo)+'<span><strong>Google Calendar connected</strong></span></div>':
+        setupOption('Connect Google Calendar','Read-only access to upcoming meetings','calendar',googleCalendarLogo))+'</div>'+
+      (!luma?'<p class="muted">'+lumaDisclosure+'</p>':'')+
+      action('Add event by link','setup-luma','','quiet wide')+
+      action(luma||google?'Continue':'Skip for now','setup-next','',luma||google?'primary wide':'quiet wide')+'</section>';
+  }
   const about=profileAbout();
   const goalOptions=[
     ['Find customers','I’m looking for customers',customerIcon],['Find partners','I’m looking for partners',partnerIcon],
@@ -490,10 +496,11 @@ function eventRow(card:HomeCard) {
 function homeSourceHint(hasUpcoming:boolean) {
   if(!tabLoadedAt.settings)return '';
   const hasCalendar=Boolean(currentConnection('google_calendar'));
-  if(hasUpcoming&&hasCalendar)return '';
+  const hasLumaAccount=Boolean(currentConnection('luma_account'));
+  if(hasUpcoming&&(hasCalendar||hasLumaAccount))return '';
   const title=hasUpcoming?'Add your meetings':'No upcoming events';
   const description=hasUpcoming?'See calendar meetings alongside your Luma events.':
-    hasCalendar?'Add a public Luma event to get a brief before you go.':'Add a Luma event or pull in meetings from Google Calendar.';
+    hasCalendar||hasLumaAccount?'Add a public Luma event to get a brief before you go.':'Add a Luma event or pull in meetings from Google Calendar.';
   return '<div class="home-source-slot"><div><section class="home-source-hint" aria-labelledby="home-source-title"><div class="home-source-copy">'+
     icon(calendarIcon)+'<div><h2 id="home-source-title">'+title+'</h2><p>'+description+'</p></div></div>'+
     '<div class="home-source-actions">'+(!hasCalendar?action('Connect calendar','calendar','','secondary',googleCalendarLogo):'')+
@@ -644,21 +651,33 @@ function sourceLabel(title:string,subtitle:string,svg:string) {
   return icon(svg)+'<span class="row-copy"><strong>'+e(title)+'</strong><small>'+e(subtitle)+'</small></span>';
 }
 
+function lumaAccountStatus(connection:Connection) {
+  if (connection.sync_status==='syncing'||connection.coverage==='pending') return 'Syncing upcoming events…';
+  if (connection.sync_status==='error'||connection.coverage==='partial') return 'Couldn’t sync with Luma. Try refreshing.';
+  const count=connection.upcoming_count??0;
+  return count ? count+' upcoming event'+(count===1?'':'s') : 'New registrations will appear in Upcoming';
+}
+
 function sourcesSettings() {
+  const lumaAccount=currentConnection('luma_account');
   const google=currentConnection('google_calendar');
   const calendar=sourceLabel('Google Calendar',google?'Connected · Read-only':'Read-only',calendarIcon);
   const googleActions=google?sourceMenu('Google Calendar',action('Reconnect','calendar','','quiet')+
     action('Disconnect','disconnect',google.id,'quiet danger')):action('Connect','calendar','','quiet');
-  const files=connections.filter(item=>item.provider!=='google_calendar'&&item.provider!=='luma').map(item=>{
+  const files=connections.filter(item=>item.provider!=='google_calendar'&&item.provider!=='luma'&&item.provider!=='luma_account').map(item=>{
     const name=({ics:'Calendar file',program:'Imported programme',organizer_csv:'Organizer roster'} as Record<string,string>)[item.provider]
       ?? 'Connected source';
     return '<div class="source-row">'+sourceLabel(name,item.coverage.replaceAll('_',' '),fileIcon)+
       sourceMenu(name,action('Remove','disconnect',item.id,'quiet danger'))+'</div>';
   }).join('');
+  const lumaStatus=lumaAccount ? [lumaAccountStatus(lumaAccount),lumaAccount.synced_at?'Last synced '+date(lumaAccount.synced_at):''].filter(Boolean).join(' · ') : 'Sync events you’re attending or hosting';
+  const lumaActions=lumaAccount ? action('Refresh','luma-sync',lumaAccount.id,'quiet',refreshIcon,lumaAccount.sync_status==='syncing')+action('Disconnect','disconnect',lumaAccount.id,'quiet danger') : action('Connect','luma-account','','quiet');
   return '<section id="settings_sources" class="group sources-group" aria-labelledby="sources-heading"><h2 id="sources-heading">Sources</h2>'+
     '<div class="panel sources-list"><div class="source-row">'+calendar+googleActions+'</div>'+
+    '<div class="source-row">'+sourceLabel('Luma account',lumaStatus,lumaIcon)+'<span class="source-actions">'+lumaActions+'</span></div>'+
     '<button type="button" class="source-row source-select" data-action="source-events" aria-haspopup="dialog"'+(busy?' disabled':'')+'>'+
-    sourceLabel('Luma','Public events',lumaIcon)+icon(rightIcon)+'</button>'+files+'</div>'+
+    sourceLabel('Luma events','Manual public links',lumaIcon)+icon(rightIcon)+'</button>'+files+'</div>'+
+    (lumaAccount?'':'<p class="muted">'+lumaDisclosure+'</p>')+
     '<button type="button" class="button source-add" data-action="source-add" aria-haspopup="dialog"'+(busy?' disabled':'')+'>+ Add source</button></section>';
 }
 
@@ -1631,6 +1650,9 @@ function refreshAfterProvider() {
         notice='';providerReturn=undefined;
       } else if(approver.provider==='github-private'&&profileSetup?.github_private_login) {
         notice='';providerReturn=undefined;
+      } else if(approver.provider==='luma-account'&&currentConnection('luma_account')&&
+        currentConnection('luma_account')!.coverage!=='pending'&&currentConnection('luma_account')!.sync_status!=='syncing') {
+        notice='';providerReturn=undefined;
       }
     }
     if(githubSheet?.isConnected&&bottomSheet.open&&beforeGithub!==githubAuthorizationStamp())redrawProfileSourceSheet('github');
@@ -1641,10 +1663,10 @@ function refreshAfterProvider() {
   return returning;
 }
 
-function openProvider(url:string,origin:string,provider:'calendar'|'github'|'github-private') {
+function openProvider(url:string,origin:string,provider:'calendar'|'github'|'github-private'|'luma-account') {
   const authorization=new URL(url);
   if(authorization.origin!==origin)throw Error('Unexpected authorization link.');
-  providerReturn={provider,expiresAt:Date.now()+120_000,previousGithub:githubAuthorizationStamp()};
+  providerReturn={provider,expiresAt:Date.now()+(provider==='luma-account'?600_000:120_000),previousGithub:githubAuthorizationStamp()};
   if(telegram?.openLink)telegram.openLink(authorization.href);
   else {
     const popup=window.open('about:blank','_blank');
@@ -1652,7 +1674,7 @@ function openProvider(url:string,origin:string,provider:'calendar'|'github'|'git
       popup.opener=null;
       popup.location.replace(authorization.href);
     } else {
-      const name=provider==='calendar'?'Google':'GitHub';
+      const name=provider==='calendar'?'Google':provider==='luma-account'?'Luma':'GitHub';
       showBottomSheet('Connect with '+name,link('Continue to '+name,authorization.href));
     }
   }
@@ -2453,6 +2475,10 @@ root.addEventListener('click',event=>{
   if(kind==='voice-cancel') {cancelDictation();return;}
   if(kind==='setup-next') {void operation('Loading…',async()=>{if(setupStep==='profile')await advanceSetup('goal');else await advanceSetup('profile');});return;}
   if(kind==='setup-luma') {openSourceSheet('add');return;}
+  if(kind==='luma-account') { void operation('Opening Luma…',async()=>{
+    const auth=await request<{authorization_url:string}>('/connections/luma/start','POST',{return_to:setup?'onboarding':'settings'});
+    openProvider(auth.authorization_url,'https://luma.com','luma-account');
+  });return; }
   if(kind==='skip-setup-goal'&&setupStep==='goal') {
     cancelDictation();
     void operation('Saving…',async()=>{
@@ -2740,8 +2766,12 @@ root.addEventListener('click',event=>{
     return;
   }
   void operation('Loading…',async()=>{
-    if (kind==='calendar') {
-      const auth=await request<{authorization_url:string}>('/calendar/connect');
+    if (kind==='luma-sync') {
+      await request('/connections/'+encodeURIComponent(id)+'/sync','POST');
+      providerReturn={provider:'luma-account',expiresAt:Date.now()+120_000,previousGithub:''};
+      await refresh();scheduleProviderRefresh();
+    } else if (kind==='calendar') {
+      const auth=await request<{authorization_url:string}>(setup?'/calendar/connect?stay=1':'/calendar/connect');
       openProvider(auth.authorization_url,'https://accounts.google.com','calendar');
     } else if(kind==='profile-github') {
       const auth=await request<{authorization_url:string}>('/profile/github/connect','POST');
@@ -2942,6 +2972,10 @@ async function boot() {
     }
     signed=true;
     await Promise.all([refresh(),loadCards(),loadHomeContext()]);
+    if(currentConnection('luma_account')?.sync_status==='syncing'&&!providerReturn) {
+      providerReturn={provider:'luma-account',expiresAt:Date.now()+120_000,previousGithub:''};
+      scheduleProviderRefresh();
+    }
     if(incomingTicket&&!plugin) {
       setup=false;tab='settings';ready=true;render();showPairingPrompt();return;
     }

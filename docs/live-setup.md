@@ -24,6 +24,8 @@ For a pilot, set `BEFOREHI_MEMORY_ACCOUNTS` to comma-separated test account UUID
 
 ## Mini App research
 
+Personal Luma sync uses the public HTTPS origin in `BEFOREHI_ORIGIN` for its OAuth client metadata and callback. Serve `/api/v1/connections/luma/client.json` and `/api/v1/connections/luma/callback` on that origin. The API and calendar worker must share `DATA_ENCRYPTION_KEY`. The worker calls Luma’s read-only `list_events` tool after consent and every 15 minutes. To check a release on a phone, open the staging Telegram Mini App, connect an account with a known registration, and compare its title and date in Upcoming with Luma.
+
 Set `BEFOREHI_ORIGIN` to the public HTTPS origin and configure the Telegram bot token, webhook secret and Mini App menu. Build with the public `VITE_API_BASE_URL` and `VITE_TELEGRAM_BOT_USERNAME`. With PostgreSQL migrated, the worker can research free-form messages for authenticated Telegram users and G2 installations when `BEFOREHI_PAID=1`. Configure `OPENAI_API_KEY` for Terra 6.1 and hosted Web Search, `EXA_API_KEY` for public searches and source excerpts, and `GETXAPI_API_KEY` for public X. The licensed People Data Labs lookup also requires `PDL_API_KEY` and the contracted cost per match in `BEFOREHI_PDL_MICRO_USD`.
 
 `BEFOREHI_RESEARCH_RUNTIME=responses` defaults to the direct Responses loop. For Codex, set it to `codex` and set `BEFOREHI_CODEX_SOCKET=/run/beforehi-agent/runner.sock`. Both use the application tool registry, the same validation and one spend ledger. The Mini App setting overrides the deployment default. Codex may hand the turn to Responses when its runner fails. The chat shows the runtime that answered.

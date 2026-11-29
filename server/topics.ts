@@ -69,14 +69,20 @@ async function eventTopic(c:PoolClient,ref:EventRef):Promise<Descriptor> {
 
 async function meetingTopic(c:PoolClient,owner:string,id:string):Promise<Descriptor> {
   const row=(await c.query<{title:string;starts_at:Date;subject:string|null;organization:string|null;event_url:string|null;
-      connection_id:string;provider:string}>(`SELECT m.title,m.starts_at,m.subject,m.organization,m.event_url,m.connection_id,c.provider
+      connection_id:string;provider:string}>(`SELECT m.title,m.starts_at,m.subject,m.organization,
+      CASE WHEN m.public_event_url OR EXISTS(SELECT 1 FROM events e WHERE e.info->>'url'=m.event_url OR (e.info->'source_urls') ? m.event_url)
+        THEN m.event_url END AS event_url,m.connection_id,c.provider
     FROM meetings m JOIN connections c ON c.id=m.connection_id AND c.owner=m.owner
     WHERE m.owner=$1 AND m.id=$2 AND ${grantActive}`,[owner,id])).rows[0];
   if(!row)throw problem(404,'Meeting not found.');
   const url=lumaUrl(row.event_url ?? '');
-  if(url)return eventTopic(c,{kind:'event',url});
+  if(url) {
+    const descriptor=await eventTopic(c,{kind:'event',url});
+    if(row.provider==='luma_account')descriptor.topic={...descriptor.topic,title:row.title,starts_at:row.starts_at.toISOString()};
+    return descriptor;
+  }
   return {key:id,topic:{kind:'meeting',title:row.title,starts_at:row.starts_at.toISOString(),
-    source:row.provider==='google_calendar'?'Google Calendar':row.provider==='ics'?'Calendar file':'Calendar'},
+    source:row.provider==='luma_account'?'Luma':row.provider==='google_calendar'?'Google Calendar':row.provider==='ics'?'Calendar file':'Calendar'},
     context:{meeting_id:id},connection:row.connection_id,name:row.subject ?? undefined,organization:row.organization ?? undefined};
 }
 

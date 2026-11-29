@@ -32,6 +32,7 @@ export type Answer = {
   events?:Array<EventInfo & {brief_id:string;why?:string}>;
   event_links?:Array<{url:string;label:string}>;
   event_choices?:EventInfo[];
+  upcoming_choices?:import('./chat-upcoming.ts').UpcomingChoices;
   focus?:ChatFocus;
   topic_context?: {kind:'person'|'talk'; source?:string; biography_language?:'en'|'ru'};
 };

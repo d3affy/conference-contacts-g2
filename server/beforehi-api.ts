@@ -12,6 +12,7 @@ import { bookmarkVersion, briefView, deleteBookmark, listBookmarks, listChatHist
 import { field, fields, idField, problem } from './input.ts';
 import { receiveUpdate } from './telegram-bot.ts';
 import { disconnect, finishCalendar, listConnections, listMeetings, startCalendar } from './calendar.ts';
+import { finishLuma,lumaClientMetadata,requestLumaSync,startLuma } from './luma-oauth.ts';
 import { importData } from './imports.ts';
 import { directorySearch, selectCandidate, startBrief, viewJob } from './briefs.ts';
 import { chatTurns,readPreferences,recentChat,savePreferences,startChat } from './chat.ts';
@@ -30,10 +31,12 @@ import { invalidateSourceDescription } from './automatic-profile.ts';
 type Id = {Params: {id: string}};
 type Page = {Querystring: {limit?: string; cursor?: string}};
 
-function providerReturnPage(provider:string,message:string,username='') {
-  const back=/^[a-z0-9_]{5,32}$/i.test(username)?'<p><a href="https://t.me/'+username+'?startapp=onboarding">Open BeforeHi in Telegram</a></p>':'';
+function providerReturnPage(provider:string,message:string,username='',startParam='onboarding',autoReturn=false) {
+  const url=/^[a-z0-9_]{5,32}$/i.test(username)?'https://t.me/'+username+'?startapp='+encodeURIComponent(startParam):'';
+  const back=url?'<p><a href="'+url+'">Open BeforeHi in Telegram</a></p>':'';
+  const redirect=url&&autoReturn?'<meta http-equiv="refresh" content="0;url='+url+'">':'';
   return '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'+
-    '<title>BeforeHi · '+provider+'</title><p>'+message+'</p>'+back+'</html>';
+    redirect+'<title>BeforeHi · '+provider+'</title><p>'+message+'</p>'+back+'</html>';
 }
 
 export async function beforehiApi(app: FastifyInstance, db: Pool, config: BeforehiConfig,
@@ -47,6 +50,15 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
     if (!await allowUsage(db, key, maximum)) throw problem(429, 'Too many attempts. Try later.');
   }
   registerGithubPrivatePublic(app,db,config);
+  app.get('/connections/luma/client.json', (_req,reply) =>
+    reply.header('Cache-Control','public, max-age=300').send(lumaClientMetadata(config)));
+  app.get<{Querystring:{state?:string;code?:string;error?:string;iss?:string}}>('/connections/luma/callback', async(req,reply)=>{
+    const {connected,telegram,startParam}=await finishLuma(db,config,req.query);
+    return reply.header('Cache-Control','no-store').header('Referrer-Policy','no-referrer')
+      .header('Content-Security-Policy',"default-src 'none'; base-uri 'none'").type('text/html; charset=utf-8')
+      .send(providerReturnPage('Luma',connected?'Luma connected. Return to BeforeHi to see your upcoming events.':
+        'Connection cancelled. Return to BeforeHi to continue.',telegram?config.botUsername:undefined,startParam,true));
+  });
   app.post('/auth/telegram', {bodyLimit: 12_000}, async req => {
     if (!config.botToken) throw problem(503, 'Telegram sign-in is unavailable.');
     await limit('telegram:ip:' + digest(req.ip), 120);
@@ -96,10 +108,20 @@ export async function beforehiApi(app: FastifyInstance, db: Pool, config: Before
       if (body.confirm !== true) throw problem(400, 'Confirm that you want to delete your account.');
       return deleteAccount(db, p, config.botToken);
     });
-    api.get('/calendar/connect', async req => {
+    api.get<{Querystring:{stay?:string}}>('/calendar/connect', async req => {
       const p = principal(req);
       await limit('calendar:connect:' + p.account, 12);
-      return startCalendar(db, p, config);
+      return startCalendar(db, p, config,req.query.stay==='1');
+    });
+    api.post('/connections/luma/start', async req=>{
+      const p=principal(req);
+      await limit('luma:connect:'+p.account,12);
+      return startLuma(db,p,config,fields(req.body??{}).return_to==='settings');
+    });
+    api.post<Id>('/connections/:id/sync', async(req,reply)=>{
+      const p=principal(req);
+      await limit('luma:sync:'+p.account,30);
+      return reply.code(202).send(await requestLumaSync(db,p,idField(req.params.id)));
     });
     api.get('/connections', req => listConnections(db, principal(req).account));
     api.get('/meetings', req => listMeetings(db, principal(req).account));

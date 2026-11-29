@@ -87,7 +87,7 @@ async function collect(db:Pool,owner:string,options:Options) {
        AND j.state IN ('done','partial') AND j.result->>'synthetic' IS DISTINCT FROM 'true' AND (j.connection_id IS NULL OR ${grantActive})
        ORDER BY j.created_at DESC LIMIT 200)
       UNION ALL (SELECT m.id,'calendar',m.title,m.starts_at FROM meetings m JOIN connections c ON c.id=m.connection_id AND c.owner=m.owner
-       WHERE m.owner=$1 AND ${grantActive} ORDER BY abs(extract(epoch FROM m.starts_at-now())) LIMIT 200)
+       WHERE m.owner=$1 AND m.in_upcoming AND ${grantActive} ORDER BY abs(extract(epoch FROM m.starts_at-now())) LIMIT 200)
       UNION ALL (SELECT n.id,'note',concat_ws(' — ',COALESCE(NULLIF(h.title,''),NULLIF(h.subject,''),n.topic_key),n.text),n.created_at
        FROM topic_notes n JOIN topic_threads x USING(owner,topic_key,topic_kind) JOIN threads h ON h.id=x.thread_id AND h.owner=n.owner
        LEFT JOIN briefs b ON b.id::text=COALESCE(x.context->>'brief_id',h.brief_id::text) AND b.owner=n.owner

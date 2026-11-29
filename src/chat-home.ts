@@ -10,6 +10,7 @@ export type HomeCard = {
   title:string;
   source:string;
   detail?:string;
+  registrationLabel?:string;
   startsAt:string;
   timeZone?:string;
   eventUrl?:string;
@@ -18,7 +19,7 @@ export type HomeCard = {
 type Suggestion = { id:'person'|'event'|'meeting'; label:string; draft:Draft };
 const recentWindow = 30 * 86_400_000;
 const normalized = (text:string) => text.trim().toLowerCase().replace(/\s+/gu,' ');
-const calendarSource = (provider:string) => provider==='google_calendar' ? 'Google Calendar' : provider==='ics' ? 'Calendar file' : 'Calendar';
+const calendarSource = (provider:string) => provider==='luma_account' ? 'Luma' : provider==='google_calendar' ? 'Google Calendar' : provider==='ics' ? 'Calendar file' : 'Calendar';
 const dateOrder = (a:string,b:string) => Date.parse(a) - Date.parse(b);
 const lumaSlug = (url?:string) => url?.match(/^https:\/\/(?:luma\.com|lu\.ma)\/([\w-]+)\/?(?:[?#].*)?$/i)?.[1];
 
@@ -38,10 +39,15 @@ export function historyItemKind({question='',brief}:{question?:string;brief:Hist
 }
 
 export function chatHome(meetings:Meeting[],events:HomeEvent[],history:History[],now=Date.now()) {
-  const upcoming:HomeCard[] = meetings.filter(item=>Date.parse(item.starts_at)>=now).map(item=>({
+  const upcoming:HomeCard[] = meetings.filter(item=>Date.parse(item.starts_at)>=now).map(item=>{
+    const registrationLabel=item.registration_status==='waitlisted'?'Waitlisted':item.registration_status==='pending'?'Pending approval':
+      item.registration_status==='unknown'?'RSVP unknown':undefined;
+    return {
     id:'meeting:'+item.id,kind:'calendar',title:item.title,source:calendarSource(item.provider),startsAt:item.starts_at,
-    eventUrl:item.event_url ?? undefined,draft:{text:'Help me prep for '+item.title+'.',context:{meeting_id:item.id}},
-  }));
+    eventUrl:item.event_url ?? undefined,
+    registrationLabel,detail:[registrationLabel,item.location].filter(Boolean).join(' · ')||undefined,
+    draft:{text:item.provider==='luma_account'?'Who should I meet at '+item.title+'?':'Help me prep for '+item.title+'.',context:{meeting_id:item.id}},
+  };});
   for(const event of events) {
     const startsAt=event.starts_at;
     if(!startsAt||!(Date.parse(startsAt)>=now))continue;

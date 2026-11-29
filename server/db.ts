@@ -162,6 +162,31 @@ export async function migrate(db: Pool) {
         GRANT DELETE ON profile_project_exclusions TO beforehi_worker;
       END IF;
     END $$`);
+    const lumaAccounts = await c.query('INSERT INTO beforehi_schema_migrations VALUES (19) ON CONFLICT DO NOTHING RETURNING version');
+    if (lumaAccounts.rowCount) await c.query(`
+      ALTER TABLE connections DROP CONSTRAINT connections_provider_check,
+        ADD CHECK (provider IN ('google_calendar','ics','luma','program','organizer_csv','luma_account'));
+      CREATE UNIQUE INDEX connections_luma_account ON connections(owner) WHERE provider='luma_account' AND active;
+      ALTER TABLE meetings ADD COLUMN registration_status text, ADD COLUMN location text,
+        ADD COLUMN luma_event_id text, ADD COLUMN public_event_url boolean NOT NULL DEFAULT true,
+        ADD COLUMN in_upcoming boolean NOT NULL DEFAULT true;
+      CREATE INDEX meetings_owner_luma_id ON meetings(owner,luma_event_id) WHERE luma_event_id IS NOT NULL;
+      ALTER TABLE oauth_states ADD COLUMN stay_on_calendar boolean NOT NULL DEFAULT false;
+      DO $$ BEGIN
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_worker') THEN
+          GRANT UPDATE (credential) ON connections TO beforehi_worker;
+          GRANT SELECT (registration_status,location,luma_event_id,public_event_url,in_upcoming),
+            INSERT (registration_status,location,luma_event_id,public_event_url,in_upcoming),
+            UPDATE (registration_status,location,luma_event_id,public_event_url,in_upcoming) ON meetings TO beforehi_worker;
+        END IF;
+        IF EXISTS(SELECT FROM pg_roles WHERE rolname='beforehi_api') THEN
+          GRANT SELECT (stay_on_calendar),INSERT (stay_on_calendar) ON oauth_states TO beforehi_api;
+          GRANT SELECT (registration_status,location,luma_event_id,public_event_url,in_upcoming),
+            INSERT (registration_status,location,luma_event_id,public_event_url,in_upcoming),
+            UPDATE (registration_status,location,luma_event_id,public_event_url,in_upcoming) ON meetings TO beforehi_api;
+        END IF;
+      END $$;
+    `);
   });
 }
 

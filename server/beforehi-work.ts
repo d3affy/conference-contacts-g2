@@ -7,6 +7,8 @@ import { briefView, grantActive } from './personal.ts';
 import type { Answer,Evidence } from './personal.ts';
 import { clearGrant, fetchCalendarPage, writeMeetings } from './calendar.ts';
 import type { GoogleConnection } from './calendar.ts';
+import { listLumaPersonalEvents } from './luma-mcp.ts';
+import { lumaAccessToken } from './luma-oauth.ts';
 import { putBrief } from './briefs.ts';
 import { writeSource,personAnswer } from './programme-brief.ts';
 import type { WorkItem } from './briefs.ts';
@@ -375,7 +377,7 @@ async function chatJob(db:Pool,job:WorkItem,config:BeforehiConfig) {
       followups:research.followups ?? [],covered:research.covered, intent:research.intent,event,events,
       focus:research.focus?{event:research.focus.event,person:research.focus.person?{
         ...research.focus.person,brief_id:research.focus.person.brief_id??id}:undefined}:undefined,
-      event_links:research.eventSearch?.links,event_choices:research.eventChoices,
+      event_links:research.eventSearch?.links,event_choices:research.eventChoices,upcoming_choices:research.upcomingChoices,
       ...(groundedPeople.length?{people:groundedPeople}:{}),
       ...((facts.length||ambiguous)?{as_of:evidence.map(item=>item.observed_at).sort().at(-1) ?? observedAt}:{}),
       ...(facts.length?{facts,conversation:research.conversation || undefined,why:research.why,contact:research.contact,
@@ -433,9 +435,36 @@ async function briefJob(db:Pool,job:WorkItem,services:typeof privateWork) {
 }
 
 async function calendarJob(db:Pool,job:WorkItem,config:BeforehiConfig,services:typeof privateWork) {
-  const row = (await db.query<GoogleConnection>(`SELECT id,owner,credential,cursor,revision FROM connections c
-    WHERE c.id=$1 AND c.owner=$2 AND ${grantActive} AND c.provider='google_calendar'`,[job.connection_id,job.owner])).rows[0];
+  const row = (await db.query<GoogleConnection & {provider:string}>(`SELECT id,owner,credential,cursor,revision,provider FROM connections c
+    WHERE c.id=$1 AND c.owner=$2 AND ${grantActive} AND c.provider IN ('google_calendar','luma_account')`,[job.connection_id,job.owner])).rows[0];
   if (!row) return;
+  if(row.provider==='luma_account') {
+    let token=await lumaAccessToken(db,config,row);
+    let events;
+    if(token) {
+      try { events=await listLumaPersonalEvents(token,config.fetcher); }
+      catch(error) {
+        if((error as {status?:number}).status!==401)throw error;
+        token=await lumaAccessToken(db,config,row,token);
+        if(token)events=await listLumaPersonalEvents(token,config.fetcher);
+      }
+    }
+    const snapshot=events;
+    await transaction(db,async c=>{
+      if(!await stillValid(c,job,row.revision))return;
+      if(!snapshot)return clearGrant(c,job.owner,row.id);
+      // Keep the meeting ID for existing Briefs and notes when an RSVP disappears.
+      await c.query(`UPDATE meetings SET in_upcoming=false WHERE connection_id=$1 AND owner=$2
+        AND in_upcoming AND NOT (external_id=ANY($3::text[]))`,[row.id,job.owner,snapshot.map(e=>e.id)]);
+      await writeMeetings(c,job.owner,row.id,snapshot.map(e=>({externalId:e.id,lumaId:e.id,title:e.title,start:e.start,end:e.end??e.start,
+        eventUrl:e.url,location:e.location,registrationStatus:e.status,publicUrl:e.publicUrl,
+        upcoming:!['cancelled','declined','invited'].includes(e.status)})));
+      await c.query("UPDATE connections SET coverage='ready',synced_at=now() WHERE id=$1",[row.id]);
+      await c.query(`UPDATE work_jobs SET lease=NULL,lease_until=NULL,attempts=0,state='queued',stage='Calendar synced',
+        run_after=now()+interval '15 minutes' WHERE id=$1 AND owner=$2 AND lease=$3`,[job.id,job.owner,job.lease]);
+    });
+    return;
+  }
   const step = await services.calendar(row,config);
   await transaction(db,async c => {
     if (!await stillValid(c,job,row.revision)) return;

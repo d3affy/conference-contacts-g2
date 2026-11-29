@@ -24,10 +24,10 @@ export type Brief = { id:string; subject:string; title:string; thread_id?:string
   event_choices?:EventInfo[];
   topic_context?:{kind:'person'|'talk';source?:string};
 } };
-export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null};
+export type Meeting = {id:string;title:string;starts_at:string;ends_at?:string;provider:string;event_url?:string|null;registration_status?:string|null;location?:string|null};
 export type HomeEvent = {event_id?:string;title:string;url:string;starts_at?:string;ends_at?:string;city?:string;timezone?:string;
   source?:EventSource;venue?:string;source_urls?:string[];seen_at:string};
-export type Connection = {id:string;provider:string;coverage:string;luma_url?:string|null};
+export type Connection = {id:string;provider:string;coverage:string;luma_url?:string|null;upcoming_count?:number;synced_at?:string|null;sync_status?:string|null};
 export type BookmarkState = {id:string;brief_id:string;pinned:boolean;upcoming:boolean;version:number};
 export type Bookmark = BookmarkState & {brief:Brief;event?:EventInfo};
 export type BookmarkPage = Page<Bookmark> & {events?:Array<BookmarkState & {event_id:string}>};

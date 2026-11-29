@@ -45,6 +45,13 @@ export const eventSearchTool=tool('search_events',
     limit:{type:'integer',minimum:1,maximum:5,description:'Maximum number of distinct cards when the user specifies a count.'},
     chat_title:toolText('When nameChat is true, give a 2 to 6 word title in the user’s language, under 64 characters.'),
   },['format']);
+export const upcomingTool=tool('list_upcoming',
+  'Read the owner’s private Upcoming events for resolving “my event”, “my meeting”, or a relative date. This is personal context: never copy its title, location, attendees, or other private fields into public search queries. Use this before searching public events when the user refers to their own event.',{
+    from:{type:'string',description:'Inclusive local date, YYYY-MM-DD.'},
+    through:{type:'string',description:'Inclusive local date, YYYY-MM-DD.'},
+    timezone:{type:'string',description:'IANA timezone for interpreting the date window.'},
+    purpose:{type:'string',enum:['identify','list'],description:'Use identify when resolving an event for a follow-up, and list when the user wants their schedule.'},
+  },[]);
 export const researchTools=[
   tool('search_web','Search live public sources using OpenAI Web Search. Returns public source IDs. Useful for a cold person, company, or a new event.',{query}),
   tool('search_exa','Search public professional and organizer pages with Exa. Prefer an exact name plus one public qualifier.',{query}),
