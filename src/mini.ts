@@ -498,11 +498,11 @@ function homeSourceHint(hasUpcoming:boolean) {
   const hasCalendar=Boolean(currentConnection('google_calendar'));
   const luma=currentConnection('luma_account');
   if(hasUpcoming&&(hasCalendar||luma))return '';
-  const title=hasUpcoming?'Sync your upcoming events':'No upcoming events';
+  const title=hasUpcoming?'Sync your upcoming events':luma?.sync_status==='syncing'||luma?.coverage==='pending'?'Checking upcoming events':'No upcoming events';
   const description=luma?lumaAccountStatus(luma):'Connect Luma to sync events you’re attending or hosting.';
   const actions=(!hasCalendar?action('Connect calendar','calendar','','secondary',googleCalendarLogo):'')+
-    (!luma?action('Connect Luma','luma-account','','secondary',lumaLogo):'')+
-    (luma&&hasCalendar?action('Add event by link','source-add','','secondary',lumaLogo):'');
+    (luma?action('Add Luma event','source-add','','secondary',lumaLogo):
+      action('Connect Luma','luma-account','','secondary',lumaLogo));
   return '<div class="home-source-slot"><div><section class="home-source-hint" aria-labelledby="home-source-title"><div class="home-source-copy">'+
     icon(calendarIcon)+'<div><h2 id="home-source-title">'+title+'</h2><p>'+description+'</p></div></div>'+
     '<div class="home-source-actions">'+actions+'</div>'+
